@@ -1,8 +1,11 @@
 //! The commands from outside, on a real repo in a folder of its own.
 
 use serde_json::Value;
+use std::cell::RefCell;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 struct Home(PathBuf);
 
@@ -92,6 +95,38 @@ impl Drop for Home {
     }
 }
 
+/// `python3 -m http.server` on a port of its own.
+struct Server {
+    port: u16,
+    child: RefCell<Child>,
+}
+
+impl Server {
+    fn new(folder: &Path) -> Server {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut python = Command::new("python3");
+        python.args(["-m", "http.server", "--bind", "127.0.0.1", &port.to_string()]);
+        let child = python.current_dir(folder).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < end, "it does not listen");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Server { port, child: child.into() }
+    }
+
+    fn runs(&self) -> bool {
+        self.child.borrow_mut().try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let mut child = self.child.borrow_mut();
+        let _ = child.kill().and_then(|()| child.wait());
+    }
+}
+
 #[test]
 fn sweep_takes_what_can_go_and_undo_brings_it_back() {
     let home = Home::new("sweep");
@@ -164,6 +199,21 @@ fn a_pinned_worktree_is_left_alone() {
     assert_eq!((code, done.exists()), (2, true), "{said}");
     assert_eq!(home.cure(&["unpin", path]).0, 0);
     assert!(home.list().contains(&"can-go: done, merged".into()));
+}
+
+#[test]
+fn stopping_what_is_on_a_port() {
+    let home = Home::new("stop");
+    let (done, open) = (home.worktree("done"), home.worktree("open"));
+    let (first, second, third) = (Server::new(&done), Server::new(&done), Server::new(&open));
+    let (code, said) = home.cure(&["stop", &format!(":{}", first.port), "-n"]);
+    assert_eq!((code, first.runs()), (0, true), "{said}");
+    let (code, said) = home.cure(&["stop", &format!(":{}", first.port), "-y"]);
+    assert_eq!((code, first.runs(), second.runs()), (0, false, true), "{said}");
+    assert!(said.starts_with(&format!("Stopped http.server :{}", first.port)), "{said}");
+    assert_eq!(home.cure(&["stop", &format!(":{}", first.port), "-y"]).0, 3);
+    let (code, said) = home.cure(&["stop", done.to_str().unwrap(), "-y"]);
+    assert_eq!((code, second.runs(), third.runs()), (0, false, true), "{said}");
 }
 
 #[test]

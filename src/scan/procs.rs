@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use table::{Hints, Proc, Slice, Stat};
 
-/// Percent of a core. A watcher that polls stays below this; work does not.
-const BUSY: f32 = 1.5;
+/// What only work adds up to, in seconds of cpu time. See [`work`].
+const WORK: f32 = 0.5;
 
 /// Keeps what is needed between samples: cpu times, last activity.
 #[derive(Default)]
@@ -53,6 +53,8 @@ struct Known {
     ticks: Option<u64>,
     started: Epoch,
     active: Option<Epoch>,
+    /// What its unit has done lately, in seconds of cpu time. Wears off.
+    work: f32,
     origin: Option<(Hints, Slice)>,
     /// For a fork: what it had to itself when it was this large.
     private: Option<(u64, u64)>,
@@ -172,6 +174,7 @@ impl Sampler {
                 ticks: before.as_ref().and_then(|k| k.ticks),
                 started: before.as_ref().map_or(started, |k| k.started),
                 active: before.as_ref().and_then(|k| k.active),
+                work: before.as_ref().map_or(0.0, |k| k.work),
                 origin: None,
                 private: None,
                 seen: 0,
@@ -284,18 +287,23 @@ impl Sampler {
         ports.sort_unstable();
         ports.dedup();
 
-        let cpu = elapsed.map_or(0.0, |e| ticks as f32 / table::tick_rate() as f32 / e * 100.0);
+        let spent = ticks as f32 / table::tick_rate() as f32;
+        let cpu = elapsed.map_or(0.0, |e| spent / e * 100.0);
         let lead_known = &self.known[&lead.pid];
         // Some tools go to a folder of their own (pyright does). What was called
-        // is then still where the work is.
-        let place =
-            [lead.pid, root.pid].map(|p| &self.known[&p]).into_iter().find(|k| k.in_project).unwrap_or(lead_known);
+        // is then still where the work is, or else the agent that uses it.
+        let user = draft.agent.filter(|_| draft.kind == Kind::Lsp).map(|a| self.table[all[a].lead].pid);
+        let place = [Some(lead.pid), Some(root.pid), user].into_iter().flatten().map(|p| &self.known[&p]);
+        let place = place.into_iter().find(|k| k.in_project).unwrap_or(lead_known);
         let started = self.known[&root.pid].started;
         // Kept with every member: the root can end before the rest does.
-        let active = match draft.members.iter().filter_map(|m| self.known[&self.table[*m].pid].active).max() {
-            _ if cpu > BUSY => now,
-            Some(active) => active,
-            None => first_active(lead.pid, lead_known).min(now),
+        let before = || draft.members.iter().map(|m| &self.known[&self.table[*m].pid]);
+        let work = before().map(|k| k.work).fold(0.0, f32::max);
+        let work = elapsed.map_or(0.0, |e| self::work(work, spent, e));
+        let active = match before().filter_map(|k| k.active).max() {
+            _ if work > WORK => now,
+            Some(active) => active.max(last_output(lead.pid)),
+            None => first_active(lead.pid, lead_known),
         };
         let unit = Unit {
             root: ProcId { pid: root.pid, start: root.start },
@@ -306,7 +314,7 @@ impl Sampler {
             members,
             cpu,
             started,
-            active: active.max(started),
+            active: active.min(now).max(started),
             cwd: place.cwd.clone(),
             cwd_gone: place.cwd_gone,
             parent,
@@ -314,6 +322,7 @@ impl Sampler {
         for m in &draft.members {
             if let Some(known) = self.known.get_mut(&self.table[*m].pid) {
                 known.active = Some(unit.active);
+                known.work = work;
             }
         }
         unit
@@ -357,20 +366,21 @@ impl Sampler {
         }
         let root = self.table[draft.root];
         let Some(above) = self.stat(root.ppid).filter(|_| root.ppid != 0) else { return Parent::Somebody };
-        if !is_adopted(&root, &above) {
+        let (hints, slice) = self.origin(root.pid);
+        let is_adopted = is_adopted(&root, &above);
+        // Agents also start things in a tmux of their own, which outlives them. But
+        // what was typed into a shell there is somebody's.
+        let in_a_shell = self.known.get(&above.pid).is_some_and(|k| k.class.role == Role::Shell);
+        if !is_adopted && (in_a_shell || !hints.by_agent) {
             return Parent::Somebody;
         }
-        let (hints, slice) = self.origin(root.pid);
-        if hints.service == Some(root.pid)
-            || slice == Slice::Service
-            || self.known[&self.table[draft.lead].pid].class.role == Role::Daemon
-        {
+        if hints.service == Some(root.pid) || slice == Slice::Service || draft.kind == Kind::Service {
             return Parent::Service;
         }
         // The shell it was started from is still open, or it holds a terminal of
         // its own.
         let leader = if root.sid == root.pid { root.tty != 0 } else { root.sid != 0 && self.stat(root.sid).is_some() };
-        if leader {
+        if is_adopted && leader {
             return Parent::Somebody;
         }
         match self.starter(draft, all, hints) {
@@ -387,7 +397,8 @@ impl Sampler {
         all.iter()
             .filter(|d| d.kind == Kind::Agent && self.table[d.root].start <= root.start)
             .find(|d| match hints.agent {
-                Some(pid) => d.members.iter().any(|m| self.table[*m].pid == pid),
+                // One that is younger has only come by the same number.
+                Some(pid) => d.members.iter().any(|m| self.table[*m].pid == pid && self.table[*m].start <= root.start),
                 // It did not leave its number. One that runs in the same folder
                 // or above it may well be the one.
                 None => {
@@ -429,21 +440,33 @@ fn opened(pid: u32, args: &[String]) -> Option<PathBuf> {
     }
 }
 
+/// Tells work from waiting: seconds of cpu time beyond what a server takes for
+/// just being there, up to now. Watchers poll the whole time, and everything
+/// collects garbage now and then. Neither may look as if somebody were using it.
+fn work(before: f32, spent: f32, elapsed: f32) -> f32 {
+    const WAITING: f32 = 0.02;
+    (before + spent - elapsed * WAITING).clamp(0.0, 2.0 * WORK)
+}
+
 /// When did a process we see for the first time last do something? The kernel
-/// does not say, but its output does: the time its log or terminal was last
-/// written to. Agents are quiet there; Claude Code writes a transcript.
+/// does not say, but its output does. Agents are quiet there; Claude Code writes
+/// a transcript.
 fn first_active(pid: u32, known: &Known) -> Epoch {
+    let transcript = match (&known.cwd, known.class.role, known.class.label.as_ref()) {
+        (Some(cwd), Role::Agent, "claude") => newest_transcript(cwd),
+        _ => 0,
+    };
+    last_output(pid).max(transcript)
+}
+
+/// The time its log or terminal was last written to. 0 if it has none.
+fn last_output(pid: u32) -> Epoch {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let output = std::fs::metadata(format!("/proc/{pid}/fd/1")).ok().filter(|m| {
         let is_terminal = m.file_type().is_char_device() && libc::major(m.rdev()) != 1; // 1 = /dev/null
         m.is_file() || is_terminal
     });
-    let output = output.map_or(0, |m| m.mtime());
-    let transcript = match (&known.cwd, known.class.role, known.class.label.as_ref()) {
-        (Some(cwd), Role::Agent, "claude") => newest_transcript(cwd),
-        _ => 0,
-    };
-    known.started.max(output).max(transcript)
+    output.map_or(0, |m| m.mtime())
 }
 
 fn newest_transcript(cwd: &Path) -> Epoch {
@@ -563,15 +586,8 @@ pub fn start_of(pid: u32) -> Option<u64> {
 }
 
 #[cfg(test)]
-fn everything_below(ids: &[ProcId]) -> Vec<ProcId> {
-    let mut sampler = Sampler::new();
-    sampler.read_table();
-    sampler.below(ids, |_, _| true)
-}
-
-#[cfg(test)]
 mod tests {
-    use super::live::Stage;
+    use super::live::{until, Stage};
     use super::*;
     use std::time::Duration;
 
@@ -581,6 +597,20 @@ mod tests {
             Slice::Service => Parent::Service,
             _ => Parent::Nobody,
         }
+    }
+
+    /// Also one that has nothing to do with what was started first any more.
+    #[test]
+    fn a_stage_leaves_nothing_behind() {
+        let stage = Stage::new();
+        let web = stage.folder("web");
+        stage.detach(&web, "(python3 @/serve.py &)");
+        stage.port(&web);
+        let (units, _) = Sampler::new().sample();
+        let id = units.iter().find(|u| u.cwd.as_deref() == Some(&web)).unwrap().root;
+        std::fs::remove_dir_all(&web).unwrap();
+        drop(stage);
+        assert!(!is_alive(id));
     }
 
     #[test]
@@ -664,6 +694,28 @@ time.sleep(100)\"";
         assert_eq!(joined_since(&[id]).len(), 2);
     }
 
+    /// pyright works from the folder it is installed in, and worktrees often
+    /// share that with the main checkout.
+    #[test]
+    fn a_language_server_is_where_its_user_is() {
+        let stage = Stage::new();
+        let tree = stage.folder("tree");
+        stage.folder("main/node_modules/pyright/dist");
+        for line in [
+            "(cd @/main/node_modules/pyright/dist; exec -a pyright python3 @/wait.py); true",
+            "exec -a claude python3 -c \"import subprocess
+subprocess.run(['pyright', '@/wait.py'], executable='python3', cwd='@/main/node_modules/pyright/dist')\"",
+        ] {
+            let id = stage.detach(&tree, line);
+            let unit = until(|| {
+                let (units, _) = Sampler::new().sample();
+                let ours = |u: &Unit| u.root == id || u.parent == Parent::Agent(id.pid);
+                units.into_iter().find(|u| u.label == "pyright" && ours(u))
+            });
+            assert_eq!(unit.cwd.as_deref(), Some(tree.as_path()), "{line}");
+        }
+    }
+
     #[test]
     fn an_agent_that_left_its_number() {
         let stage = Stage::new();
@@ -675,6 +727,31 @@ time.sleep(100)\"";
         let mut sampler = Sampler::new();
         assert_eq!(stage.unit(&mut sampler, known, |u| u.label == "vite").parent, Parent::Agent(agent.pid));
         assert_eq!(stage.unit(&mut sampler, gone, |u| u.label == "vite").parent, left_alone());
+        // The same for what it has put into a tmux.
+        let tmux = "exec -a tmux python3 -c \"import subprocess
+subprocess.run(['vite', '@/wait.py'], executable='python3', start_new_session=True)\"";
+        for (folder, pid, parent) in [("d", agent.pid, Parent::Agent(agent.pid)), ("e", 4_194_303, left_alone())] {
+            let folder = stage.folder(folder);
+            stage.detach(&folder, &format!("export CLAUDE_PID={pid}; {tmux}"));
+            let found = until(|| {
+                let (units, _) = Sampler::new().sample();
+                units.into_iter().find(|u| u.label == "vite" && u.cwd.as_deref() == Some(&folder))
+            });
+            assert_eq!(found.parent, parent);
+        }
+    }
+
+    #[test]
+    fn an_agent_whose_number_went_to_another_one() {
+        let stage = Stage::new();
+        let wait = "until [ -s pid ]; do sleep .02; done; CLAUDE_PID=$(<pid) exec -a vite python3 @/wait.py";
+        let server = stage.detach(&stage.dir, wait);
+        std::thread::sleep(Duration::from_millis(50));
+        let agent = stage.detach(&stage.dir, "exec -a claude python3 @/wait.py");
+        assert!(agent.start > server.start);
+        stage.unit(&mut Sampler::new(), agent, |u| u.kind == Kind::Agent);
+        std::fs::write(stage.dir.join("pid"), agent.pid.to_string()).unwrap();
+        assert_eq!(stage.unit(&mut Sampler::new(), server, |u| u.label == "vite").parent, left_alone());
     }
 
     /// `kitty` holds a terminal with a shell in it, in which `line` is typed.
@@ -710,6 +787,15 @@ while True: os.read(fd, 4096)";
 
     #[test]
     fn work_is_told_from_waiting() {
+        // Cpu time in each of the samples taken every two seconds, over and over.
+        let is_busy = |spent: &[f32]| {
+            let all = spent.iter().cycle().take(1000);
+            all.scan(0.0, |before, s| { *before = work(*before, *s, 2.0); Some(*before) }).any(|w| w > WORK)
+        };
+        assert!(!is_busy(&[0.03]), "wrangler, which nobody uses");
+        assert!(!is_busy(&[0.0, 0.1, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0]), "flask --debug, now and then");
+        assert!(is_busy(&[0.06]) && is_busy(&[0.0, 0.4, 0.3]), "one that is used");
+
         let stage = Stage::new();
         let id = stage.detach(&stage.dir, "exec -a vite python3 -c 'while True: pass'");
         let idle = stage.detach(&stage.dir, "exec -a vite python3 @/wait.py");
@@ -718,11 +804,25 @@ while True: os.read(fd, 4096)";
         stage.unit(&mut sampler, idle, |u| u.label == "vite");
         let first = stage.unit(&mut sampler, idle, |_| true).active;
         std::thread::sleep(Duration::from_millis(1100));
-        let (units, _) = sampler.sample();
-        let find = |id| units.iter().find(|u| u.root == id).unwrap();
-        assert!(find(id).cpu > 10.0, "{}", find(id).cpu);
-        assert!(find(id).active > find(id).started);
-        assert!(find(idle).cpu < BUSY && find(idle).active == first);
+        let busy = stage.unit(&mut sampler, id, |u| u.active > u.started);
+        assert!(busy.cpu > 10.0, "{}", busy.cpu);
+        assert_eq!(stage.unit(&mut sampler, idle, |_| true).active, first);
+    }
+
+    /// Also while cure is open.
+    #[test]
+    fn output_is_a_sign_of_life() {
+        let stage = Stage::new();
+        let id = stage.detach(&stage.dir, "exec -a vite python3 @/wait.py > log");
+        let mut sampler = Sampler::new();
+        let first = stage.unit(&mut sampler, id, |u| u.label == "vite").active;
+        let log = std::fs::File::options().append(true).open(stage.dir.join("log")).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(60);
+        log.set_modified(later).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        let active = stage.unit(&mut sampler, id, |_| true).active;
+        let later = later.duration_since(UNIX_EPOCH).unwrap().as_secs() as Epoch;
+        assert!(first < active && active < later, "{first} {active} {later}");
     }
 
     #[test]

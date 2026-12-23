@@ -396,8 +396,12 @@ pub fn exe_of(pid: u32) -> String {
 
 /// Is this folder part of somebody's project? Either it is in a git checkout, or
 /// it is gone and was not one of the hidden or system folders programs keep for
-/// themselves. A home folder that is itself a checkout (dotfiles) does not count.
+/// themselves. A home folder that is itself a checkout (dotfiles) does not count,
+/// nor does what is installed in a project.
 pub fn is_project(path: &Path, gone: bool, home: &Path) -> bool {
+    if path.iter().any(|part| part == "node_modules") {
+        return false;
+    }
     let up = || path.ancestors().take_while(|p| *p != home && p.parent().is_some());
     up().any(|p| p.join(".git").exists())
         || (gone && up().next().is_some() && !is_installed(path) && !path.to_string_lossy().contains("/."))
@@ -550,6 +554,7 @@ mod tests {
         let home = tmp.join("home");
         assert!(is_project(&repo.join("web"), false, &home));
         assert!(is_project(&repo.join(".claude/worktrees/gone"), true, &home));
+        assert!(!is_project(&repo.join("node_modules/pyright/dist"), false, &home));
         assert!(!is_project(&home.join("code"), false, &home));
         assert!(is_project(&home.join("code/shop-gone"), true, &home));
         assert!(!is_project(&home.join(".cache/app"), true, &home));
