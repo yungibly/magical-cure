@@ -8,9 +8,9 @@
 use super::bench::{range, surprise, text, Bench, Lines, Names, State};
 use super::command::Answer;
 use super::each;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// How far back we read ahead. What left the base before that is looked at alone.
 const LINE: usize = 10_000;
@@ -42,12 +42,34 @@ struct Deed {
 }
 
 /// What was read ahead for one base.
-pub struct Ahead {
+struct Ahead {
     /// Every commit on its direct line, with how many came after it.
     places: HashMap<String, usize>,
     files: HashSet<Vec<u8>>,
     /// Newest first.
     moments: Vec<Arc<Moment>>,
+    /// The place of the last commit that was read.
+    end: usize,
+}
+
+/// By the commit of the base. If there are too many branches to judge them all in
+/// one go, the next one carries on with this. Let go of with [`forget`].
+static AHEAD: Mutex<BTreeMap<String, Arc<Ahead>>> = Mutex::new(BTreeMap::new());
+
+fn ahead() -> MutexGuard<'static, BTreeMap<String, Arc<Ahead>>> {
+    AHEAD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// It is a lot, and only of use while there are branches in dispute.
+pub fn forget(bases: &[String]) {
+    ahead().retain(|base, _| !bases.contains(base));
+}
+
+impl Ahead {
+    /// None for a fork that we have not read back to.
+    fn place(&self, fork: &str) -> Option<usize> {
+        self.places.get(fork).copied().filter(|place| *place <= self.end)
+    }
 }
 
 impl Moment {
@@ -83,6 +105,10 @@ impl Bench {
     /// Prepare for many branches at once: what the base did to these files since
     /// the oldest of these forks.
     pub fn read_ahead(&self, base: &State, forks: &HashSet<&str>, files: &HashSet<&[u8]>) -> Answer<()> {
+        let old = ahead().get(&base.commit).cloned();
+        if old.is_some_and(|old| files.iter().all(|f| old.files.contains(*f)) && forks.iter().all(|f| old.place(f).is_some())) {
+            return Ok(());
+        }
         let count = format!("--max-count={LINE}");
         let out = text(&self.git.read(["rev-list", "--first-parent", &count, &base.commit])?);
         let line: Vec<&str> = out.lines().collect();
@@ -99,16 +125,16 @@ impl Bench {
             }
         }
         let files = files.iter().map(|f| f.to_vec()).collect();
-        self.ahead().insert(base.commit.clone(), Arc::new(Ahead { places, files, moments }));
+        ahead().insert(base.commit.clone(), Arc::new(Ahead { places, files, moments, end }));
         Ok(())
     }
 
     /// Each time the base changed one of these files since `fork`, newest first.
     pub fn past(&self, base: &State, fork: &str, files: &[&[u8]]) -> Answer<Vec<Arc<Moment>>> {
-        let ahead = self.ahead().get(&base.commit).cloned();
+        let ahead = ahead().get(&base.commit).cloned();
         let ahead = ahead.as_ref().filter(|a| files.iter().all(|f| a.files.contains(*f)));
-        if let Some((ahead, place)) = ahead.and_then(|a| Some((a, a.places.get(fork)?))) {
-            let since = ahead.moments.iter().take_while(|m| m.place < *place);
+        if let Some((ahead, place)) = ahead.and_then(|a| Some((a, a.place(fork)?))) {
+            let since = ahead.moments.iter().take_while(|m| m.place < place);
             return Ok(since.filter(|m| m.in_files(files).next().is_some()).cloned().collect());
         }
         Ok(self.moments(fork, &base.commit, files, ALONE, &Names::new())?.into_iter().map(Arc::new).collect())
@@ -318,6 +344,36 @@ mod tests {
             assert_eq!(found, expected);
         }
         assert!(bench.moment(&start, &start).unwrap().is_none());
+    }
+
+    #[test]
+    fn reading_ahead_leaves_nothing_out() {
+        let kit = Kit::empty();
+        kit.git(&kit.dir, &["init", "-q", "-b", "main", "shop"]);
+        let commits: Vec<String> = (0..6)
+            .map(|i| {
+                write(&kit.shop, ["a", "b"][i % 2], &format!("{i}\n"));
+                kit.commit(&kit.shop, "change")
+            })
+            .collect();
+        let scratch = Scratch::new().unwrap();
+        let bench = Bench::new(&kit.shop.join(".git"), &scratch, &commits[0], Instant::now() + Duration::from_secs(20)).unwrap();
+        let base = State { commit: commits[5].clone(), tree: String::new() };
+        let past = |fork: usize, files: &[&[u8]]| -> Vec<String> {
+            bench.past(&base, &commits[fork], files).unwrap().iter().map(|m| m.state.commit.clone()).collect()
+        };
+        let newest = |from: &[usize]| -> Vec<String> { from.iter().map(|i| commits[*i].clone()).collect() };
+        // First as far back as one branch needs, then for others.
+        bench.read_ahead(&base, &HashSet::from([commits[3].as_str()]), &HashSet::from([&b"a"[..]])).unwrap();
+        for _ in 0..2 {
+            assert_eq!(past(3, &[b"a"]), newest(&[4]));
+            assert_eq!(past(0, &[b"a"]), newest(&[4, 2]));
+            assert_eq!(past(3, &[b"b"]), newest(&[5]));
+            assert_eq!(past(0, &[b"a", b"b"]), newest(&[5, 4, 3, 2, 1]));
+            bench.read_ahead(&base, &HashSet::from([commits[0].as_str()]), &HashSet::from([&b"a"[..], b"b"])).unwrap();
+        }
+        forget(&[base.commit.clone()]);
+        assert!(ahead().get(&base.commit).is_none());
     }
 
     #[test]

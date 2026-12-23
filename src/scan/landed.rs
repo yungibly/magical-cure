@@ -16,7 +16,7 @@
 use super::bench::{Bench, Change, Changed, History, Lines, Own, State};
 use super::command::Answer;
 use super::each;
-use super::past::Seams;
+use super::past::{forget, Seams};
 use crate::model::Commit;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -92,7 +92,11 @@ pub fn fates(bench: &Bench, bases: &[String], heads: &[String], enough: Instant)
     if !disputed.is_empty() && Instant::now() < enough {
         read_ahead(bench, &groups);
         let enough = enough.max(Instant::now() + AT_LEAST);
-        answers.extend(each(&disputed, |one| (Instant::now() < enough).then(|| answer(one))).into_iter().flatten());
+        let judged = each(&disputed, |one| (Instant::now() < enough).then(|| answer(one)));
+        if judged.iter().all(Option::is_some) {
+            forget(&bases);
+        }
+        answers.extend(judged.into_iter().flatten());
     }
 
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());

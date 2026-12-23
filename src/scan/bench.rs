@@ -2,12 +2,10 @@
 //! It does so on our own bench, and the real repo stays as it is.
 
 use super::command::{version, Answer, Git, Scratch, Trouble};
-use super::past::Ahead;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 /// How many commits of the base branch we are willing to compare with one.
@@ -26,8 +24,6 @@ pub struct Bench {
     pub merges: bool,
     /// And do so for a single commit without those before it (2.40 and later).
     pub picks: bool,
-    /// What was read ahead about each base, by its commit.
-    ahead: Mutex<HashMap<String, Arc<Ahead>>>,
 }
 
 /// One state of the base branch.
@@ -74,11 +70,7 @@ impl Bench {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_LITERAL_PATHSPECS", "1");
-        Ok(Bench { git, merges: version() >= (2, 38), picks: version() >= (2, 40), ahead: Mutex::default() })
-    }
-
-    pub(super) fn ahead(&self) -> MutexGuard<'_, HashMap<String, Arc<Ahead>>> {
-        self.ahead.lock().unwrap_or_else(PoisonError::into_inner)
+        Ok(Bench { git, merges: version() >= (2, 38), picks: version() >= (2, 40) })
     }
 
     pub fn is_late(&self) -> bool {
