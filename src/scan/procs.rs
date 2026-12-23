@@ -23,3 +23,10 @@ pub fn is_alive(id: ProcId) -> bool {
     let _ = id;
     todo!("procs")
 }
+
+/// Who is in a folder right now, or below it: the [`Unit::label`] of an agent,
+/// an editor or a shell, in this order.
+pub fn somebody_in(folder: &std::path::Path) -> Option<String> {
+    let _ = folder;
+    todo!("procs")
+}
