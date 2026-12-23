@@ -8,7 +8,7 @@ use crate::act;
 use crate::act::plan::Choices;
 use crate::engine::{Backend, Engine};
 use crate::model::{Freed, Group, Item, Key, Kind, Landed, Plan, Policy, Repo, Unit, Update, What, World};
-use crate::scan::repos::Scope;
+use crate::scan::{self, repos::Scope};
 use crate::triage::{self, ago, amount, bytes, count, tilde};
 use crate::tui;
 use crate::tui::surface::{fit, width};
@@ -101,9 +101,14 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
     let args = Args::parse(args)?;
     // Most of what we know hangs on it: where the repos are, where copies go, and
     // which folder is everybody's.
-    let has_home = std::env::var_os("HOME").is_some_and(|h| std::path::Path::new(&h).is_absolute());
+    let has_home = std::env::var_os("HOME").is_some_and(|h| Path::new(&h).is_absolute());
     if !has_home && !matches!(args.command, "help" | "version") {
         return Err((1, "HOME is not set, so cure does not know where to look.".into()));
+    }
+    // Without git, nothing to be found would look like nothing to clear.
+    let is_pretend = args.demo || matches!(args.command, "help" | "version" | "stop");
+    if !is_pretend && scan::git_version() == (0, 0) {
+        return Err((1, "git does not run here, and cure asks it about everything.".into()));
     }
     match args.command {
         "help" => print(HELP),

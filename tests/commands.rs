@@ -233,4 +233,6 @@ fn a_wrong_word_does_nothing() {
     // Without a home folder it would write its notes into whatever folder this is.
     let lost = Command::new(env!("CARGO_BIN_EXE_cure")).arg("ls").current_dir(&home).env_remove("HOME").output().unwrap();
     assert_eq!((lost.status.code(), lost.stdout.len()), (Some(1), 0));
+    let alone = Command::new(env!("CARGO_BIN_EXE_cure")).arg("ls").current_dir(&home).env("PATH", "/nowhere").output().unwrap();
+    assert_eq!((alone.status.code(), alone.stdout.len()), (Some(1), 0));
 }
