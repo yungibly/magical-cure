@@ -265,8 +265,8 @@ impl Keeping {
     fn add(&mut self, n: usize, name: String, repo: &Repo, what: Thing, commits: &[String]) -> Result<(), String> {
         self.record.kept.push(Kept { n, name, repo: Place(repo.id.clone()), what, removed: false, back: false });
         let refs = format!("{}{n}", refs_of(&self.dir));
-        let hold = commits.iter().enumerate().flat_map(|(i, sha)| format!("create {refs}/{i}\0{sha}\0").into_bytes());
-        let hold = Git::inside(&repo.id).args(["update-ref", "--no-deref", "-z", "--stdin"]).input(hold.collect());
+        let hold: String = commits.iter().enumerate().map(|(i, sha)| format!("create {refs}/{i}\0{sha}\0")).collect();
+        let hold = Git::inside(&repo.id).args(["update-ref", "--no-deref", "-z", "--stdin"]).input(hold.into());
         let failed = |e: io::Error| format!("a copy of it could not be written: {e}");
         let safe = self.write().map_err(failed).and_then(|()| hold.run());
         let safe = safe.and_then(|_| folder::flush(&repo.id).and_then(|()| folder::flush(&self.dir)).map_err(failed));
