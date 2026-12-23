@@ -345,14 +345,13 @@ fn local_files(repo: &Repo, worktree: &Worktree, builds: &[PathBuf]) -> Result<V
     let ignored = Git::at(root)
         .args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])
         .paths()?;
-    // What the main checkout has too is not lost. But without its `.env`, what
-    // comes back would not run. If we could not find out what is only here,
-    // everything might be.
-    let has_too = |path: &Path| {
-        let is_small = |p: PathBuf| fs::symlink_metadata(p).is_ok_and(|a| a.is_file() && a.len() <= 1 << 20);
-        !repo.bare && is_small(root.join(path)) && is_small(repo.main.join(path))
-    };
-    paths.extend(ignored.into_iter().filter(|p| worktree.trouble.is_some() || has_too(p)));
+    // What the main checkout has too is not lost, nor is a link to it. But
+    // without its `.env`, what comes back would not run. And if we could not find
+    // out what is only here, everything might be.
+    let is_link = |path: &Path| fs::symlink_metadata(root.join(path)).is_ok_and(|a| a.is_symlink());
+    let is_small = |p: PathBuf| fs::symlink_metadata(p).is_ok_and(|a| a.is_file() && a.len() <= 1 << 20);
+    let is_in_both = |path: &Path| is_small(root.join(path)) && is_small(repo.main.join(path));
+    paths.extend(ignored.into_iter().filter(|p| worktree.trouble.is_some() || is_link(p) || is_in_both(p)));
 
     let mut files = Vec::new();
     let mut todo: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_relative()).collect();

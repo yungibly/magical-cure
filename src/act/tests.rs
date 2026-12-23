@@ -717,8 +717,9 @@ fn local_files_that_are_not_unique_come_back_too() {
     for checkout in [&lab.main, &w] {
         write(&checkout.join(".env"), "PORT=1");
         write(&checkout.join("src/.env.local"), "PORT=2");
-        write(&checkout.join("node_modules/x"), "installed");
+        write(&checkout.join("target/x"), "built");
     }
+    symlink("../shop/node_modules", w.join("node_modules")).unwrap();
     let unique = |repo: &Repo, path: &Path| inspect(repo, path).map(|w| Worktree { local_files: vec![], ..w });
     let around =
         Around { inspect: &unique, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
@@ -726,7 +727,8 @@ fn local_files_that_are_not_unique_come_back_too() {
     lab.restore();
     assert_eq!(fs::read_to_string(w.join(".env")).unwrap(), "PORT=1");
     assert_eq!(fs::read_to_string(w.join("src/.env.local")).unwrap(), "PORT=2");
-    assert!(!w.join("node_modules").exists());
+    assert_eq!(fs::read_link(w.join("node_modules")).unwrap(), Path::new("../shop/node_modules"));
+    assert!(!w.join("target").exists());
 }
 
 /// The reader names a folder if there are too many files in it to list.
