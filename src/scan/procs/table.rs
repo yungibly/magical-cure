@@ -1,25 +1,24 @@
 //! Reading /proc. What parses takes text, so that it can be tested without one.
 
-use std::fmt::Write;
+use crate::model::ProcId;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// One process, from /proc/PID/stat.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Stat {
-    pub pid: u32,
+    pub id: ProcId,
     pub ppid: u32,
     /// Session. A child shares it with whoever started it, unless it made its own.
     pub sid: u32,
-    /// 0 = no terminal.
-    pub tty: i32,
-    pub comm: Comm,
+    /// It has a terminal.
+    pub on_tty: bool,
+    /// The name the kernel knows it by: 15 bytes at most.
+    pub comm: String,
     /// User and system time, in clock ticks.
     pub ticks: u64,
-    /// See [`crate::model::ProcId::start`].
-    pub start: u64,
     /// Where its arguments are in memory. Random for every program that is
     /// started, so it tells a fork (same as the parent's) from a new program.
     pub args_at: u64,
@@ -30,115 +29,66 @@ pub struct Stat {
     pub kernel: bool,
 }
 
-/// The name the kernel knows a process by: 15 bytes at most.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub struct Comm([u8; 16]);
-
-impl Comm {
-    pub fn new(name: &[u8]) -> Self {
-        let mut comm = Comm::default();
-        let len = name.len().min(16);
-        comm.0[..len].copy_from_slice(&name[..len]);
-        comm
-    }
-
-    pub fn as_str(&self) -> &str {
-        let len = self.0.iter().position(|b| *b == 0).unwrap_or(16);
-        match std::str::from_utf8(&self.0[..len]) {
-            Ok(name) => name,
-            Err(e) => std::str::from_utf8(&self.0[..e.valid_up_to()]).unwrap_or(""),
-        }
-    }
-}
-
-impl std::fmt::Debug for Comm {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.as_str().fmt(f)
-    }
-}
-
 /// The name is in brackets and may itself contain brackets and spaces, so the
-/// numbers are counted from the last closing one.
+/// fields are counted from the last closing one.
 pub fn parse_stat(text: &[u8]) -> Option<Stat> {
     const KERNEL_THREAD: u64 = 0x0020_0000;
     let open = text.iter().position(|b| *b == b'(')?;
     let close = text.iter().rposition(|b| *b == b')')?;
-    let pid = std::str::from_utf8(text.get(..open)?).ok()?.trim().parse().ok()?;
-    let comm = Comm::new(text.get(open + 1..close)?);
-
-    let rest = std::str::from_utf8(text.get(close + 1..)?).ok()?;
-    let mut fields = rest.split_ascii_whitespace();
-    let state = fields.next()?;
-    let mut numbers = [0u64; 45];
-    let mut count = 0;
-    let mut tty = 0;
-    for (slot, field) in numbers.iter_mut().zip(fields) {
-        // The terminal is the only signed one that matters here.
-        if count == 3 {
-            tty = field.parse().unwrap_or(0);
-        }
-        *slot = field.parse().unwrap_or(0);
-        count += 1;
+    let pid = std::str::from_utf8(&text[..open]).ok()?.trim().parse().ok()?;
+    let comm = String::from_utf8_lossy(text.get(open + 1..close)?).into_owned();
+    let rest = std::str::from_utf8(&text[close + 1..]).ok()?;
+    // By their numbers in proc(5), where the state is the third.
+    let mut fields = [""; 49];
+    for (field, text) in fields[3..].iter_mut().zip(rest.split_ascii_whitespace()) {
+        *field = text;
     }
-    if count < 19 {
+    let (state, number) = (fields[3], |n: usize| fields[n].parse().unwrap_or(0u64));
+    if fields[22].is_empty() {
         return None;
     }
     Some(Stat {
-        pid,
-        ppid: numbers[0] as u32,
-        sid: numbers[2] as u32,
-        tty,
+        id: ProcId { pid, start: number(22) },
+        ppid: number(4) as u32,
+        sid: number(6) as u32,
+        on_tty: fields[7] != "0",
         comm,
-        ticks: numbers[10] + numbers[11],
-        start: numbers[18],
-        args_at: numbers[44],
+        ticks: number(14) + number(15),
+        args_at: number(48),
         // The first thread can end before the others do; that is not the end.
-        ended: matches!(state, "X" | "x") || (state == "Z" && numbers[16] <= 1),
+        ended: matches!(state, "X" | "x") || (state == "Z" && number(20) <= 1),
         paused: matches!(state, "T" | "t"),
-        kernel: numbers[5] & KERNEL_THREAD != 0,
+        kernel: number(9) & KERNEL_THREAD != 0,
     })
 }
 
-/// Adds (inode, port) of each listening socket. False once a socket in another
-/// state was seen: the kernel lists the listening ones first.
-pub fn parse_listening(lines: &str, found: &mut Vec<(u64, u16)>) -> bool {
-    for line in lines.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        let (Some(number), Some(local)) = (fields.next(), fields.next()) else { continue };
-        if !number.ends_with(':') {
-            continue; // the heading
+/// (inode, port) of each listening socket. The kernel lists these first.
+pub fn parse_listening(lines: impl Iterator<Item = String>) -> Vec<(u64, u16)> {
+    let mut found = Vec::new();
+    for line in lines.skip(1) {
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        if fields.get(3) != Some(&"0A") {
+            break;
         }
-        if fields.nth(1) != Some("0A") {
-            return false;
-        }
-        let port = local.rsplit(':').next().and_then(|p| u16::from_str_radix(p, 16).ok());
-        let inode = fields.nth(5).and_then(|i| i.parse().ok());
-        if let (Some(port), Some(inode)) = (port, inode) {
-            found.push((inode, port));
-        }
+        let port = fields[1].rsplit(':').next().and_then(|p| u16::from_str_radix(p, 16).ok());
+        let inode = fields.get(9).and_then(|i| i.parse().ok());
+        found.extend(inode.zip(port));
     }
-    true
+    found
 }
 
-/// Sizes in bytes, from /proc/PID/status.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Memory {
-    /// Its own, swapped out or not.
-    pub own: u64,
-    /// Shared memory, e.g. the buffers of a database.
-    pub shared: u64,
-}
-
-pub fn parse_memory(status: &str) -> Memory {
-    let mut memory = Memory::default();
+/// Sizes in bytes, from /proc/PID/status: its own memory, swapped out or not, and
+/// what it shares, e.g. the buffers of a database.
+pub fn parse_memory(status: &str) -> (u64, u64) {
+    let (mut own, mut shared) = (0, 0);
     for line in status.lines() {
         if let Some(v) = line.strip_prefix("RssAnon:").or_else(|| line.strip_prefix("VmSwap:")) {
-            memory.own += kilobytes(v);
+            own += kilobytes(v);
         } else if let Some(v) = line.strip_prefix("RssShmem:") {
-            memory.shared = kilobytes(v);
+            shared = kilobytes(v);
         }
     }
-    memory
+    (own, shared)
 }
 
 /// The part of /proc/PID/smaps_rollup that no other process has mapped.
@@ -274,94 +224,51 @@ fn is_app(name: &str) -> bool {
     name.starts_with("app-") || name.starts_with("user@") || PLACES.iter().any(|p| name.contains(p))
 }
 
-/// Reads files below /proc into one buffer that is used again.
-#[derive(Default)]
-pub struct Proc {
-    path: String,
-    buf: Vec<u8>,
+/// A file of a process.
+pub fn read(pid: u32, file: &str) -> Option<Vec<u8>> {
+    let file = File::open(format!("/proc/{pid}/{file}")).ok()?;
+    let mut bytes = Vec::with_capacity(8192);
+    // `take` also keeps the standard library from asking for the size first,
+    // which /proc does not know.
+    file.take(4 << 20).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
-impl Proc {
-    pub fn read(&mut self, pid: u32, file: &str) -> Option<&[u8]> {
-        self.path.clear();
-        let _ = write!(self.path, "/proc/{pid}/{file}");
-        self.load()
-    }
+pub fn text(pid: u32, file: &str) -> Option<String> {
+    // Making it lossy straight away would take several times as long.
+    Some(String::from_utf8(read(pid, file)?).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
 
-    pub fn text(&mut self, pid: u32, file: &str) -> Option<&str> {
-        self.read(pid, file).and_then(|b| std::str::from_utf8(b).ok())
-    }
+/// Read for every process each time, so it is worth doing without the extra
+/// call that finds the end of a file: a line is never longer than this.
+pub fn stat(pid: u32) -> Option<Stat> {
+    let mut line = [0u8; 1024];
+    let len = File::open(format!("/proc/{pid}/stat")).ok()?.read(&mut line).ok()?;
+    parse_stat(&line[..len])
+}
 
-    /// Read for every process each time, so it is worth doing without the extra
-    /// call that finds the end of a file: a line is never longer than this.
-    pub fn stat(&mut self, pid: u32) -> Option<Stat> {
-        self.path.clear();
-        let _ = write!(self.path, "/proc/{pid}/stat");
-        let mut line = [0u8; 1024];
-        let len = File::open(&self.path).ok()?.read(&mut line).ok()?;
-        parse_stat(&line[..len])
-    }
-
-    fn load(&mut self) -> Option<&[u8]> {
-        self.buf.clear();
-        self.buf.reserve(8192);
-        let file = File::open(&self.path).ok()?;
-        // `take` also keeps the standard library from asking for the size first,
-        // which /proc does not know.
-        file.take(4 << 20).read_to_end(&mut self.buf).ok()?;
-        Some(&self.buf)
-    }
-
-    /// (inode, port) of all listening TCP sockets, sorted.
-    ///
-    /// After the listening ones the kernel walks its whole table of connections,
-    /// which takes about a millisecond on a machine with a lot of memory. Reading
-    /// in small pieces and leaving early saves most of that.
-    pub fn listening(&mut self, found: &mut Vec<(u64, u16)>) {
-        found.clear();
-        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            let Ok(mut file) = File::open(path) else { continue };
-            self.buf.clear();
-            let mut chunk = [0u8; 2048];
-            while let Ok(n @ 1..) = file.read(&mut chunk) {
-                self.buf.extend_from_slice(&chunk[..n]);
-                let whole = self.buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-                if !parse_listening(std::str::from_utf8(&self.buf[..whole]).unwrap_or(""), found) {
-                    break;
-                }
-                self.buf.drain(..whole);
-            }
-        }
-        found.sort_unstable();
-        found.dedup();
-    }
-
-    pub fn meminfo(&mut self) -> (u64, u64) {
-        self.path.clear();
-        self.path.push_str("/proc/meminfo");
-        parse_meminfo(std::str::from_utf8(self.load().unwrap_or(b"")).unwrap_or(""))
-    }
+/// (inode, port) of all listening TCP sockets, sorted.
+///
+/// After the listening ones the kernel walks its whole table of connections,
+/// which takes about a millisecond on a machine with a lot of memory. Reading
+/// in small pieces and leaving early saves most of that.
+pub fn listening() -> Vec<(u64, u16)> {
+    let files = ["/proc/net/tcp", "/proc/net/tcp6"].into_iter().filter_map(|p| File::open(p).ok());
+    let lines = files.map(|f| BufReader::with_capacity(2048, f).lines().map_while(Result::ok));
+    let mut found: Vec<_> = lines.flat_map(parse_listening).collect();
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// The inodes of the sockets a process has open that are also in `wanted`.
-pub fn sockets_of(pid: u32, wanted: &[(u64, u16)], found: &mut Vec<u64>) {
-    found.clear();
-    let Ok(dir) = fs::read_dir(format!("/proc/{pid}/fd")) else { return };
-    for entry in dir.flatten() {
-        let Ok(link) = fs::read_link(entry.path()) else { continue };
-        let inode = link
-            .to_str()
-            .and_then(|l| l.strip_prefix("socket:["))
-            .and_then(|l| l.strip_suffix(']'))
-            .and_then(|l| l.parse().ok());
-        if let Some(inode) = inode {
-            if wanted.binary_search_by_key(&inode, |w| w.0).is_ok() {
-                found.push(inode);
-            }
-        }
-    }
-    found.sort_unstable();
-    found.dedup();
+pub fn sockets_of(pid: u32, wanted: &[(u64, u16)]) -> Vec<u64> {
+    let inode = |link: PathBuf| link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok();
+    let files = fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten();
+    files
+        .filter_map(|f| inode(fs::read_link(f.path()).ok()?))
+        .filter(|inode| wanted.binary_search_by_key(inode, |w| w.0).is_ok())
+        .collect()
 }
 
 /// The folder a process runs in, and whether there is no such folder any more.
@@ -442,17 +349,16 @@ pub fn is_installed(path: &Path) -> bool {
     }
 }
 
-/// The programs a process was started from, nearest first.
-pub fn above(proc: &mut Proc, mut pid: u32) -> Vec<u32> {
-    let mut above = Vec::new();
-    while let Some(parent) = proc.stat(pid).map(|s| s.ppid) {
-        if parent == 0 || above.contains(&parent) {
+/// cure itself and everything it was started from, nearest first.
+pub fn own_line() -> Vec<u32> {
+    let mut line = vec![std::process::id()];
+    while let Some(parent) = line.last().and_then(|pid| stat(*pid)).map(|s| s.ppid) {
+        if parent == 0 || line.contains(&parent) {
             break;
         }
-        above.push(parent);
-        pid = parent;
+        line.push(parent);
     }
-    above
+    line
 }
 
 pub fn owner(pid: u32) -> Option<u32> {
@@ -490,9 +396,9 @@ mod tests {
         let line = b"4242 (a) b (c) S 17 4242 4240 34817 4242 4194304 85 0 0 0 7 5 0 0 20 0 1 0 125310 2928640 365 \
             18446744073709551615 1 2 140727567120096 0 0 0 0 0 0 0 0 0 17 1 0 0 0 0 0 3 4 5 140727567126426 6 7 8 0\n";
         let s = parse_stat(line).unwrap();
-        assert_eq!((s.pid, s.ppid, s.sid, s.tty), (4242, 17, 4240, 34817));
-        assert_eq!(s.comm.as_str(), "a) b (c");
-        assert_eq!((s.ticks, s.start, s.args_at), (12, 125310, 140727567126426));
+        assert_eq!(s.id, ProcId { pid: 4242, start: 125310 });
+        assert_eq!((s.ppid, s.sid, s.on_tty, s.comm.as_str()), (17, 4240, true, "a) b (c"));
+        assert_eq!((s.ticks, s.args_at), (12, 140727567126426));
         assert!(!s.ended && !s.kernel);
     }
 
@@ -514,15 +420,13 @@ mod tests {
             1: 00000000000000000000000001000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 77 1\n\
             2: 0100007F:9999 0100007F:1435 01 00000000:00000000 00:00000000 00000000  1000        0 5 1\n\
             3: 0100007F:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 6 1\n";
-        let mut found = Vec::new();
-        assert!(!parse_listening(text, &mut found));
-        assert_eq!(found, [(31337, 5173), (77, 3000)]);
+        assert_eq!(parse_listening(text.lines().map(String::from)), [(31337, 5173), (77, 3000)]);
     }
 
     #[test]
     fn memory() {
         let status = "Name:\tnode\nVmRSS:\t 900 kB\nRssAnon:\t     100 kB\nRssFile:\t 700 kB\nRssShmem:\t 7 kB\nVmSwap:\t 20 kB\n";
-        assert_eq!(parse_memory(status), Memory { own: 120 * 1024, shared: 7 * 1024 });
+        assert_eq!(parse_memory(status), (120 * 1024, 7 * 1024));
         assert_eq!(parse_private("Rss: 900 kB\nPrivate_Clean: 5 kB\nPrivate_Dirty: 3 kB\nSwapPss: 1 kB\n"), 4096);
         assert_eq!(parse_meminfo("MemTotal: 10 kB\nMemFree: 1 kB\nMemAvailable: 4 kB\n"), (10240, 6144));
     }

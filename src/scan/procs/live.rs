@@ -48,7 +48,7 @@ impl Stage {
             .output()
             .unwrap();
         let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        table::Proc::default().stat(pid).map(|s| ProcId { pid, start: s.start }).unwrap()
+        table::stat(pid).unwrap().id
     }
 
     /// The unit with this process in it, once `ready` says yes.
