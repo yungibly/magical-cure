@@ -292,8 +292,14 @@ impl Proc {
         self.read(pid, file).and_then(|b| std::str::from_utf8(b).ok())
     }
 
+    /// Read for every process each time, so it is worth doing without the extra
+    /// call that finds the end of a file: a line is never longer than this.
     pub fn stat(&mut self, pid: u32) -> Option<Stat> {
-        self.read(pid, "stat").and_then(parse_stat)
+        self.path.clear();
+        let _ = write!(self.path, "/proc/{pid}/stat");
+        let mut line = [0u8; 1024];
+        let len = File::open(&self.path).ok()?.read(&mut line).ok()?;
+        parse_stat(&line[..len])
     }
 
     fn load(&mut self) -> Option<&[u8]> {

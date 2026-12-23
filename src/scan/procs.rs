@@ -180,7 +180,9 @@ impl Sampler {
         }
         let Some(known) = self.known.get_mut(&stat.pid) else { return };
         known.seen = self.looks;
-        if !matches!(known.class.role, Role::Outside | Role::Part) {
+        // Of the many programs that are nothing of ours, once is enough.
+        let settled = known.class.role == Role::Unknown && known.sockets.is_some() && known.port.is_none();
+        if !settled && !matches!(known.class.role, Role::Outside | Role::Part) {
             let (cwd, gone) = match &known.opened {
                 Some(folder) => (Some(folder.clone()), false),
                 None => table::cwd_of(stat.pid),
@@ -808,10 +810,18 @@ time.sleep(100)\"";
         }
         std::thread::sleep(Duration::from_secs(4));
         let mut sampler = Sampler::new();
+        // Cpu time, so that it means something on a busy machine too.
+        let spent = || {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `t` is valid for writing for the length of the call.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+            Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+        };
         let mut time = |what: &str| {
-            let start = Instant::now();
+            let (start, cpu) = (Instant::now(), spent());
             let units = sampler.sample().0.len();
-            println!("{what}: {:?}, {} processes, {units} units", start.elapsed(), sampler.table.len());
+            let (wall, cpu) = (start.elapsed(), spent() - cpu);
+            println!("{what}: {cpu:?} of cpu, {wall:?} in all, {} processes, {units} units", sampler.table.len());
         };
         time("first");
         for _ in 0..5 {
