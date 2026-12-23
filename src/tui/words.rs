@@ -30,16 +30,6 @@ pub fn count(n: usize, one: &str) -> String {
     }
 }
 
-/// `460 MB of disk and 1.0 GB of memory`. Empty if both are nothing.
-pub fn amount(disk: u64, memory: u64) -> String {
-    match (disk, memory) {
-        (0, 0) => String::new(),
-        (d, 0) => format!("{} of disk", bytes(d)),
-        (0, m) => format!("{} of memory", bytes(m)),
-        (d, m) => format!("{} of disk and {} of memory", bytes(d), bytes(m)),
-    }
-}
-
 // ------------------------------------------------------------- opened rows
 
 /// What to say about a row when it is opened, in at most `room` lines.

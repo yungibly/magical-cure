@@ -6,7 +6,7 @@ use super::surface::{fit, width, Style, Surface};
 use super::theme::Theme;
 use super::words::{self, Tone};
 use crate::model::{Group, Item, Key, Kind, Unit, What};
-use crate::triage::{ago, bytes};
+use crate::triage::{ago, amount, bytes};
 use crossterm::event::KeyCode;
 use std::borrow::Cow;
 
@@ -271,12 +271,14 @@ impl Canvas<'_> {
             self.cursor(f, y);
         }
         let t = self.t;
-        let chosen = app.is_lit(&item.key);
+        let chosen = app.is_chosen(&item.key);
         let now = app.run.as_ref().and_then(|r| r.now.as_ref()).is_some_and(|k| is_about(k, &item.key));
         // With a question open, only what it is about is lit.
-        let aside = app.sheet.is_some() && !chosen;
+        let aside = app.sheet.is_some() && !app.is_asked(&item.key);
         let or_faint = |s: Style| if aside { t.faint } else { s };
-        if chosen || now {
+        if now {
+            self.s.put(f.x - 2, y, app.magic.mark(app.time), if on { t.rose.on(t.row) } else { t.rose });
+        } else if chosen {
             self.s.text(f.x - 2, y, 1, "✦", t.rose);
         } else if is_pinned(app, &item.key) {
             self.s.text(f.x - 2, y, 1, "♡", t.faint);
@@ -382,7 +384,7 @@ impl Canvas<'_> {
         }
         let t = self.t;
         let key = Key::Unit(u.root);
-        if app.is_lit(&key) {
+        if app.is_chosen(&key) {
             self.s.text(f.x - 2, y, 1, "✦", t.rose);
         }
         if first {
@@ -485,7 +487,7 @@ impl Canvas<'_> {
         let used = self.s.text(x, y, f.w, &words::question(plan), t.text.bold());
         let disk = plan.steps.iter().map(|s| s.disk).sum();
         let memory = plan.steps.iter().map(|s| s.memory).sum();
-        let mut back = words::amount(disk, memory);
+        let mut back = amount(disk, memory).unwrap_or_default();
         if used + width(&back) + 3 > f.w {
             back = back.replace(" of disk", "").replace(" of memory", "");
         }
@@ -829,8 +831,8 @@ impl Cols {
 /// `merged, but vite :5174 is in use`: with the program in the next column, its
 /// name is not said twice.
 fn without_name(reason: &str) -> Cow<'_, str> {
-    let named = reason.strip_suffix(" is in use").and_then(|r| r.split_once(", but "));
-    named.map_or(reason.into(), |(state, _)| format!("{state}, but in use").into())
+    let named = [" is in use", " is in it"].iter().find_map(|end| reason.strip_suffix(end)).and_then(|r| r.split_once(", but "));
+    named.map_or(reason.into(), |(state, _)| format!("{state}, in use").into())
 }
 
 /// `4 commits, 2 unsaved files` says the same without its last word, and `merged,

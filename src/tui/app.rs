@@ -261,20 +261,19 @@ impl App {
         self.leaving.contains(key)
     }
 
-    /// Is it in the plan that is being asked about, or that is under way?
-    pub fn is_chosen(&self, key: &Key) -> bool {
-        let asked = self.sheet.as_ref().is_some_and(|s| {
+    /// Is it in the plan that is being asked about?
+    pub fn is_asked(&self, key: &Key) -> bool {
+        self.sheet.as_ref().is_some_and(|s| {
             s.plan.steps.iter().any(|step| {
                 is_about(&step.key, key) || matches!(key, Key::Unit(id) if step.stops.iter().any(|s| s.root == *id))
             })
-        });
-        asked || self.is_under_way(key)
+        })
     }
 
-    /// Is somebody about to do something with it, or asked whether to? A mark on
-    /// what a question is not about says nothing while it is open.
-    pub fn is_lit(&self, key: &Key) -> bool {
-        self.is_chosen(key) || self.sheet.is_none() && self.marks.contains(key)
+    /// Has it got the sign of being cleared? A mark on what a question is not
+    /// about says nothing while it is open.
+    pub fn is_chosen(&self, key: &Key) -> bool {
+        self.is_asked(key) || self.is_under_way(key) || self.sheet.is_none() && self.marks.contains(key)
     }
 
     /// Is it waiting for its turn?
@@ -374,8 +373,10 @@ impl App {
     /// Tell the time: seconds since the start, and the date.
     pub fn tick(&mut self, time: f64, date: Epoch) {
         let moving = self.magic.is_moving(self.time);
+        let is_clearing = self.run.as_ref().is_some_and(|r| r.now.is_some());
+        let twinkles = is_clearing && self.magic.mark(self.time) != self.magic.mark(time);
         self.time = time;
-        if moving {
+        if moving || twinkles {
             self.dirty = true;
         }
         if self.notice.as_ref().is_some_and(|n| time >= n.until) {
@@ -723,7 +724,7 @@ impl App {
     /// open, that of something it is about.
     fn anchor(&self) -> usize {
         let at = self.spot.as_ref().and_then(|s| self.line_of(s)).unwrap_or(0);
-        let on = |line: &Line| matches!(line, Line::Row(i) if self.is_chosen(&self.rows[*i].key));
+        let on = |line: &Line| matches!(line, Line::Row(i) if self.is_asked(&self.rows[*i].key));
         if self.sheet.is_none() || self.lines.get(at).is_some_and(on) {
             return at;
         }

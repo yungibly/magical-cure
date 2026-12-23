@@ -506,7 +506,7 @@ fn a_program_is_not_named_twice_on_a_row() {
     }
     let s = Stage::new(world, (140, 45));
     let row = |s: &Stage| s.screen().lines().find(|l| l.contains("fix-cart-rounding")).unwrap().to_string();
-    assert!(row(&s).contains("merged, but in use"), "{}", s.screen());
+    assert!(row(&s).contains("merged, in use"), "{}", s.screen());
     assert_eq!(row(&s).matches("vite").count(), 1);
 }
 
