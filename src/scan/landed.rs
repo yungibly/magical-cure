@@ -13,10 +13,10 @@
 //! Saying "landed" of something that has not is the worst mistake cure can make.
 //! Whatever is not proven is open.
 
-use super::bench::{Bench, Change, Changed, History, Lines, Own, State};
+use super::bench::{Bench, Change, Changed, History, Lines, Names, Own, State};
 use super::command::Answer;
 use super::each;
-use super::past::{forget, Seams};
+use super::past::{forget, Seams, SINGLE};
 use crate::model::Commit;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -476,8 +476,8 @@ fn is_missing(bench: &Bench, state: &State, look: &Look, rest: &Rest) -> Answer<
 fn has_landed_by_patch(bench: &Bench, base: &State, fork: &str, look: &Look) -> Answer<bool> {
     let start = look.parent.as_deref().unwrap_or(fork);
     let files: Vec<&[u8]> = look.change.paths().collect();
-    let theirs = bench.patches(base, fork, &files)?;
-    if !bench.patch(start, &look.head)?.is_some_and(|ours| ours.was_done_in(&theirs)) {
+    let theirs = bench.moments(SINGLE, fork, &base.commit, &files, &Names::new())?;
+    if !bench.moment(start, &look.head)?.is_some_and(|ours| ours.was_done_in(&theirs)) {
         return Ok(false);
     }
     // Somebody may have taken it back by hand, if only in part. Then some file in
