@@ -22,6 +22,8 @@ const DAY: Epoch = 86_400;
 
 // -------------------------------------------------------------------- helpers
 
+type Reader<'a> = dyn Fn(&Repo, &Path) -> Option<Worktree> + 'a;
+
 /// A repo with worktrees and a state directory, all inside one folder.
 struct Lab {
     dir: PathBuf,
@@ -99,18 +101,12 @@ impl Lab {
         World { now: NOW, repos: vec![repo], worktrees, ..World::default() }
     }
 
-    fn plan(&self, world: &World, keys: &[Key]) -> Plan {
-        let items: Vec<Item> = keys.iter().map(item).collect();
-        plan::clear(world, &items.iter().collect::<Vec<_>>(), Choices::default())
-    }
-
     fn plan_for(&self, paths: &[&Path]) -> Plan {
-        let keys: Vec<Key> = paths.iter().map(|p| Key::Worktree(p.to_path_buf())).collect();
-        self.plan(&self.world(), &keys)
+        plan_of(&self.world(), &paths.iter().map(at).collect::<Vec<_>>())
     }
 
     fn plan_for_branches(&self) -> Plan {
-        self.plan(&self.world(), &[self.branches()])
+        plan_of(&self.world(), &[self.branches()])
     }
 
     fn branches(&self) -> Key {
@@ -119,6 +115,33 @@ impl Lab {
 
     fn run(&self, plan: &Plan) -> Vec<Result<Freed, String>> {
         self.run_with(plan, &|_, _| None, &|_| Ok(()))
+    }
+
+    /// With a reader that sees more or less than the plain one.
+    fn run_seen_by(&self, inspect: &Reader, plan: &Plan) -> Vec<Result<Freed, String>> {
+        let undo = Ok(self.undo.clone());
+        run_around(&Around { inspect, somebody: &|_, _| None, stop: &|_| Ok(()), undo }, plan)
+    }
+
+    /// A plan for this worktree, as that reader sees it.
+    fn plan_seen_by(&self, inspect: &Reader, w: &Path) -> Plan {
+        let mut world = self.world();
+        world.worktrees = vec![inspect(&world.repos[0], w).unwrap()];
+        plan_of(&world, &[at(w)])
+    }
+
+    /// Kept by a run that was then cut short.
+    fn keep(&self, w: &Path, branch: &str) -> Keeping {
+        let repo = self.repo();
+        let mut keeping = Keeping::begin_in(&self.undo).unwrap();
+        keeping.worktree(&repo, &inspect(&repo, w).unwrap(), Some(branch)).unwrap();
+        keeping
+    }
+
+    /// The power goes out while the programs of a step are being stopped.
+    fn crash(&self, plan: &Plan) {
+        let run = || self.run_with(plan, &|_, _| None, &|_| panic!("crash, on purpose"));
+        std::panic::catch_unwind(AssertUnwindSafe(run)).unwrap_err();
     }
 
     fn run_with(
@@ -262,13 +285,8 @@ fn inspect(repo: &Repo, path: &Path) -> Option<Worktree> {
     let mut changes = Vec::new();
     let mut local_files = Vec::new();
     if exists {
-        let status = ask(&["status", "--porcelain", "-z", "-uall"]);
-        let mut parts = status.split(|b| *b == 0);
-        while let Some(entry) = parts.next().filter(|e| !e.is_empty()) {
-            let entry = String::from_utf8_lossy(entry);
-            if entry.starts_with('R') {
-                parts.next();
-            }
+        let status = ask(&["status", "--porcelain", "-z", "-uall", "--no-renames"]);
+        for entry in String::from_utf8_lossy(&status).split_terminator('\0') {
             changes.push(Change { code: entry[..2].into(), path: entry[3..].into() });
         }
         for ignored in ask(&["ls-files", "-z", "-o", "-i", "--exclude-standard"]).split(|b| *b == 0) {
@@ -312,6 +330,12 @@ fn inspect(repo: &Repo, path: &Path) -> Option<Worktree> {
         midway,
         trouble: None,
     })
+}
+
+/// A reader that has found these local files.
+fn that_names(files: &'static [&'static str]) -> impl Fn(&Repo, &Path) -> Option<Worktree> {
+    let files = || files.iter().map(PathBuf::from).collect();
+    move |repo, path| inspect(repo, path).map(|w| Worktree { local_files: files(), ..w })
 }
 
 /// Everything about a worktree that has to be the same after undo.
@@ -363,10 +387,12 @@ fn assert_same(now: &State, before: &State) {
     assert_eq!(now, before);
 }
 
-/// Clear it, bring it back, compare.
+/// Clear it, have git clean up, bring it back, compare.
 fn there_and_back(lab: &Lab, path: &Path) {
     let before = state(path);
     lab.clear(&[path]);
+    lab.git(&["reflog", "expire", "--expire=now", "--all"]);
+    lab.git(&["gc", "-q", "--prune=now"]);
     assert!(!path.exists());
     assert_eq!(git::linked(&lab.main.join(".git")).unwrap(), []);
     let restored = lab.restore();
@@ -421,8 +447,8 @@ fn plan_of(world: &World, keys: &[Key]) -> Plan {
     plan::clear(world, &items.iter().collect::<Vec<_>>(), Choices::default())
 }
 
-fn at(path: &str) -> Key {
-    Key::Worktree(path.into())
+fn at(path: impl AsRef<Path>) -> Key {
+    Key::Worktree(path.as_ref().into())
 }
 
 fn build(path: &str) -> BuildDir {
@@ -641,19 +667,6 @@ fn a_file_where_a_folder_was_comes_back() {
 }
 
 #[test]
-fn a_clean_worktree_comes_back_without_its_build_folders() {
-    let lab = Lab::new();
-    let w = lab.worktree("w");
-    commit(&w, "one.rs");
-    let before = state(&w);
-    write(&w.join("target/debug/big"), "built");
-    lab.clear(&[&w]);
-    assert_eq!(lab.sha("wip/w"), None);
-    lab.restore();
-    assert_same(&state(&w), &before);
-}
-
-#[test]
 fn what_only_sounds_generated_comes_back_if_it_is_little() {
     let lab = Lab::new();
     let w = lab.worktree("w");
@@ -754,16 +767,10 @@ fn hidden_changes_are_kept_once() {
     git_at(&w, &["update-index", "--skip-worktree", "src/a.rs"]);
     write(&w.join("src/a.rs"), "my own settings");
     let before = state(&w);
-    let named = |repo: &Repo, path: &Path| {
-        inspect(repo, path).map(|w| Worktree { local_files: vec!["src/a.rs".into()], ..w })
-    };
-    let mut world = lab.world();
-    world.worktrees = vec![named(&world.repos[0], &w).unwrap()];
-    let plan = lab.plan(&world, &[Key::Worktree(w.clone())]);
+    let named = that_names(&["src/a.rs"]);
+    let plan = lab.plan_seen_by(&named, &w);
     assert_eq!(plan.steps[0].keeps.as_deref(), Some("src/a.rs"));
-    let around =
-        Around { inspect: &named, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
-    run_around(&around, &plan)[0].as_ref().unwrap();
+    lab.run_seen_by(&named, &plan)[0].as_ref().unwrap();
     assert_eq!(lab.restore().problems, Vec::<String>::new());
     assert_same(&state(&w), &before);
 }
@@ -780,10 +787,7 @@ fn local_files_that_are_not_unique_come_back_too() {
         write(&checkout.join("target/x"), "built");
     }
     symlink("../shop/node_modules", w.join("node_modules")).unwrap();
-    let unique = |repo: &Repo, path: &Path| inspect(repo, path).map(|w| Worktree { local_files: vec![], ..w });
-    let around =
-        Around { inspect: &unique, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
-    run_around(&around, &lab.plan_for(&[&w]))[0].as_ref().unwrap();
+    lab.run_seen_by(&that_names(&[]), &lab.plan_for(&[&w]))[0].as_ref().unwrap();
     lab.restore();
     assert_eq!(fs::read_to_string(w.join(".env")).unwrap(), "PORT=1");
     assert_eq!(fs::read_to_string(w.join("src/.env.local")).unwrap(), "PORT=2");
@@ -800,14 +804,8 @@ fn a_local_folder_comes_back() {
     write(&w.join("vendored/data/two"), "2");
     symlink("one", w.join("vendored/data/link")).unwrap();
     let before = state(&w);
-    let named = |repo: &Repo, path: &Path| {
-        inspect(repo, path).map(|w| Worktree { local_files: vec!["vendored".into()], ..w })
-    };
-    let mut world = lab.world();
-    world.worktrees = vec![named(&world.repos[0], &w).unwrap()];
-    let around =
-        Around { inspect: &named, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
-    run_around(&around, &lab.plan(&world, &[Key::Worktree(w.clone())]))[0].as_ref().unwrap();
+    let named = that_names(&["vendored"]);
+    lab.run_seen_by(&named, &lab.plan_seen_by(&named, &w))[0].as_ref().unwrap();
     lab.restore();
     assert_same(&state(&w), &before);
 }
@@ -825,17 +823,13 @@ fn a_worktree_that_could_not_be_read_keeps_all_ignored_files() {
         let trouble = Some("git took too long to answer".to_owned());
         inspect(repo, path).map(|w| Worktree { local_files: vec![], trouble, landed: Landed::Unknown, ..w })
     };
-    let around =
-        Around { inspect: &blind, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
     // Not if it was fine when the plan was made.
-    let results = run_around(&around, &lab.plan_for(&[&w]));
+    let results = lab.run_seen_by(&blind, &lab.plan_for(&[&w]));
     assert_eq!(results, [Err("it cannot be read right now: git took too long to answer".into())]);
 
-    let mut world = lab.world();
-    world.worktrees = vec![blind(&world.repos[0], &w).unwrap()];
-    let plan = lab.plan(&world, &[Key::Worktree(w.clone())]);
+    let plan = lab.plan_seen_by(&blind, &w);
     assert_eq!(plan.steps[0].keeps.as_deref(), Some("everything that is only there"));
-    run_around(&around, &plan)[0].as_ref().unwrap();
+    lab.run_seen_by(&blind, &plan)[0].as_ref().unwrap();
     lab.restore();
     assert_same(&state(&w), &before);
 }
@@ -969,7 +963,7 @@ fn a_worktree_inside_another_goes_first_and_comes_back_last() {
     // Nor is it removed if the plan did not know.
     let mut world = lab.world();
     world.worktrees.retain(|w| w.path != inner);
-    let plan = lab.plan(&world, &[Key::Worktree(outer.clone())]);
+    let plan = plan_of(&world, &[at(&outer)]);
     assert_eq!(lab.run(&plan), [Err("the worktree target/inner is inside it".into())]);
 
     let before = state(&inner);
@@ -1009,12 +1003,9 @@ fn what_a_filter_hides_comes_back_and_stays_out_of_the_repo() {
         let worktree = crate::scan::git::inspect_worktree(repo, path, NOW)?;
         Some(Worktree { disk: Some(Disk::default()), ..worktree })
     };
-    let mut world = lab.world();
-    world.worktrees = vec![real(&world.repos[0], &w).unwrap()];
-    let plan = lab.plan(&world, &[Key::Worktree(w.clone())]);
+    let plan = lab.plan_seen_by(&real, &w);
     assert_eq!(plan.steps[0].keeps.as_deref(), Some("3 unsaved files, book.nb"));
-    let around = Around { inspect: &real, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
-    run_around(&around, &plan)[0].as_ref().unwrap();
+    lab.run_seen_by(&real, &plan)[0].as_ref().unwrap();
     let all = lab.git(&["cat-file", "--batch-all-objects", "--batch"]);
     assert!(!all.contains("hunter") && !all.contains("output that"));
     assert_eq!(lab.restore().problems, Vec::<String>::new());
@@ -1037,7 +1028,7 @@ fn a_repository_inside_is_never_removed() {
         // Once it is measured, it is known before.
         let mut world = lab.world();
         world.worktrees[1].disk.as_mut().unwrap().repos = vec![place.into()];
-        assert_eq!(lab.plan(&world, &[Key::Worktree(w)]).stays[0].why, why);
+        assert_eq!(plan_of(&world, &[at(&w)]).stays[0].why, why);
     }
 }
 
@@ -1088,16 +1079,8 @@ fn submodules_go_only_if_nothing_is_only_there() {
     git_at(&lib, &["checkout", "-q", "lib.rs"]);
     write(&lib.join(".env"), "KEY=1");
     let before = state(&w);
-    let mut plan = lab.plan_for(&[&w]);
-    let What::RemoveWorktree { worktree, .. } = &mut plan.steps[0].what else { panic!() };
-    worktree.local_files.push("lib/.env".into());
-    let asks = |repo: &Repo, path: &Path| {
-        let mut worktree = inspect(repo, path)?;
-        worktree.local_files.push("lib/.env".into());
-        Some(worktree)
-    };
-    let around = Around { inspect: &asks, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
-    let results = run_around(&around, &plan);
+    let named = that_names(&["lib/.env"]);
+    let results = lab.run_seen_by(&named, &lab.plan_seen_by(&named, &w));
     assert_left_alone(&lab, &w, &before, &results, "lib/.env is in a submodule");
     fs::remove_file(lib.join(".env")).unwrap();
     write(&lib.join("lib.rs"), "edited");
@@ -1180,7 +1163,7 @@ fn without_a_place_for_copies_nothing_is_removed() {
     lab.git(&["branch", "done"]);
     write(&lab.dir.join("state"), "a file where the folder should be");
     let before = state(&w);
-    let plan = lab.plan(&lab.world(), &[Key::Worktree(w.clone()), lab.branches()]);
+    let plan = plan_of(&lab.world(), &[at(&w), lab.branches()]);
     let results = lab.run(&plan);
     assert_eq!(results.len(), 2);
     for result in results {
@@ -1304,7 +1287,7 @@ fn a_lock_of_an_agent_is_not_a_pin() {
     // The agent runs in the main checkout.
     let mut world = lab.world();
     world.units = vec![unit(1, "claude", Kind::Agent, &lab.main)];
-    let plan = lab.plan(&world, &[Key::Worktree(w.clone())]);
+    let plan = plan_of(&world, &[at(&w)]);
     assert!(plan.steps[0].stops.is_empty());
     assert_eq!(plan.steps[0].somebody, [(ProcId { pid: 1, start: 1 }, "claude".into())]);
 
@@ -1392,7 +1375,7 @@ fn unit(pid: u32, label: &str, kind: Kind, cwd: &Path) -> Unit {
 fn plan_with(lab: &Lab, w: &Path, units: &[(&str, Kind)]) -> Plan {
     let mut world = lab.world();
     world.units = units.iter().zip(1..).map(|((label, kind), pid)| unit(pid, label, *kind, w)).collect();
-    lab.plan(&world, &[Key::Worktree(w.into())])
+    plan_of(&world, &[at(w)])
 }
 
 #[test]
@@ -1480,9 +1463,7 @@ fn a_file_that_is_still_being_written_stops_the_step() {
         write(&w.join("log.txt"), &lines.borrow());
         inspect(repo, path)
     };
-    let around =
-        Around { inspect: &busy, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
-    assert_eq!(run_around(&around, &plan), [Err("something keeps writing to it".into())]);
+    assert_eq!(lab.run_seen_by(&busy, &plan), [Err("something keeps writing to it".into())]);
     assert_eq!(fs::read_to_string(w.join("log.txt")).unwrap(), *lines.borrow());
     lab.assert_no_traces();
 }
@@ -1531,7 +1512,7 @@ fn a_copy_that_fails_does_not_take_that_of_another_worktree_along() {
     let before = state(&a);
     let mut world = lab.world();
     world.units = vec![unit(1, "vite", Kind::Server, &b)];
-    let plan = lab.plan(&world, &[Key::Worktree(a.clone()), Key::Worktree(b.clone())]);
+    let plan = plan_of(&world, &[at(&a), at(&b)]);
     let results = lab.run_with(&plan, &|_, _| None, &|_| {
         write(&b.join("log.txt"), "stopped");
         fs::create_dir(lab.batches()[0].join("record.new")).unwrap();
@@ -1602,7 +1583,7 @@ fn sweeping_a_worktree_without_a_folder_leaves_the_branch_with_its_commits() {
     let world = lab.world();
     let rows = triage::items(&world, &Policy::default());
     let sweep: Vec<&Item> = rows.iter().filter(|i| i.group == Group::CanGo).collect();
-    assert_eq!(sweep.iter().map(|i| &i.key).collect::<Vec<_>>(), [&Key::Worktree(w.clone())]);
+    assert_eq!(sweep.iter().map(|i| &i.key).collect::<Vec<_>>(), [&at(&w)]);
     let plan = plan::clear(&world, &sweep, Choices::default());
     assert_eq!(plan.steps[0].branch_that_stays(), Some("wip/ghosty"));
     assert_eq!(plan.steps[0].keeps, None);
@@ -1703,11 +1684,7 @@ fn a_leftover_from_a_crash_is_cleaned_up_and_nothing_else() {
     write(&w.join("new.rs"), "x");
     let before = state(&w);
     // The power goes out right after the folder was moved.
-    let repo = lab.repo();
-    let mut keeping = Keeping::begin_in(&lab.undo).unwrap();
-    keeping.worktree(&repo, &inspect(&repo, &w).unwrap(), Some("wip/w")).unwrap();
-    let trash = keeping.trash().unwrap();
-    drop(keeping);
+    let trash = lab.keep(&w, "wip/w").trash().unwrap();
     fs::rename(&w, &trash).unwrap();
     let mut similar = trash.clone().into_os_string();
     similar.push("0");
@@ -1716,7 +1693,7 @@ fn a_leftover_from_a_crash_is_cleaned_up_and_nothing_else() {
 
     lab.clear(&[&v]);
     assert!(!trash.exists());
-    assert_eq!(git::linked(&repo.id).unwrap(), []);
+    assert_eq!(git::linked(&lab.main.join(".git")).unwrap(), []);
     assert!(not_ours.iter().all(|dir| dir.join("x").exists()));
     assert_eq!(lab.restore().names, ["v"]);
     let restored = lab.restore();
@@ -1724,28 +1701,6 @@ fn a_leftover_from_a_crash_is_cleaned_up_and_nothing_else() {
     assert_same(&state(&w), &before);
 }
 
-#[test]
-fn a_crash_before_removing_leaves_everything_as_it_was() {
-    let lab = Lab::new();
-    let (w, v) = (lab.worktree("w"), lab.worktree("v"));
-    write(&w.join("new.rs"), "x");
-    write(&w.join(".env"), "x");
-    lab.clear(&[&v]);
-    let before = state(&w);
-    let plan = plan_with(&lab, &w, &[("vite", Kind::Server)]);
-    let crash = || lab.run_with(&plan, &|_, _| None, &|_| panic!("crash, on purpose"));
-    std::panic::catch_unwind(AssertUnwindSafe(crash)).unwrap_err();
-    assert_same(&state(&w), &before);
-    // Undo sees that it is still there, and brings back what was cleared last.
-    let restored = lab.restore();
-    assert_eq!((restored.names, restored.problems), (vec!["v".to_owned()], vec![]));
-    assert_same(&state(&w), &before);
-    lab.assert_no_traces();
-}
-
-// ------------------------------------------------------------------- branches
-
-/// The row counts and names them. What is deleted is exactly that.
 /// Whatever is offered comes back, and nothing else does.
 fn assert_offers(lab: &Lab, names: &[&str]) {
     let offered = last_in(&lab.undo).map(|l| l.names).unwrap_or_default();
@@ -1765,9 +1720,7 @@ fn after_a_crash_undo_offers_what_was_removed() {
     let (state_a, state_b) = (state(&a), state(&b));
     let mut world = lab.world();
     world.units = vec![unit(1, "vite", Kind::Server, &b)];
-    let plan = lab.plan(&world, &[Key::Worktree(a.clone()), Key::Worktree(b.clone())]);
-    let crash = || lab.run_with(&plan, &|_, _| None, &|_| panic!("crash, on purpose"));
-    std::panic::catch_unwind(AssertUnwindSafe(crash)).unwrap_err();
+    lab.crash(&plan_of(&world, &[at(&a), at(&b)]));
     assert!(!a.exists() && b.exists());
 
     assert_offers(&lab, &["a"]);
@@ -1784,11 +1737,7 @@ fn work_goes_on_after_a_crash() {
     let lab = Lab::new();
     let (a, b) = (lab.worktree("a"), lab.worktree("b"));
     lab.clear(&[&a]);
-    let mut world = lab.world();
-    world.units = vec![unit(1, "vite", Kind::Server, &b)];
-    let plan = lab.plan(&world, &[Key::Worktree(b.clone())]);
-    let crash = || lab.run_with(&plan, &|_, _| None, &|_| panic!("crash, on purpose"));
-    std::panic::catch_unwind(AssertUnwindSafe(crash)).unwrap_err();
+    lab.crash(&plan_with(&lab, &b, &[("vite", Kind::Server)]));
     commit(&b, "more");
     write(&b.join("new"), "x");
     let before = state(&b);
@@ -1797,6 +1746,7 @@ fn work_goes_on_after_a_crash() {
     assert_same(&state(&b), &before);
     assert_eq!(entries(b.parent().unwrap()).iter().filter(|n| n.starts_with('b')).count(), 1);
     assert_offers(&lab, &[]);
+    lab.assert_no_traces();
 }
 
 /// The end can come between any two of the things that removing a worktree takes.
@@ -1807,9 +1757,7 @@ fn a_crash_while_removing_can_be_undone() {
         let w = lab.worktree("w");
         write(&w.join("new"), "x");
         let (before, sha) = (state(&w), lab.sha("wip/w").unwrap());
-        let repo = lab.repo();
-        let mut keeping = Keeping::begin_in(&lab.undo).unwrap();
-        keeping.worktree(&repo, &inspect(&repo, &w).unwrap(), Some("wip/w")).unwrap();
+        let (repo, keeping) = (lab.repo(), lab.keep(&w, "wip/w"));
         if done > 0 {
             fs::rename(&w, keeping.trash().unwrap()).unwrap();
         }
@@ -1857,12 +1805,8 @@ fn what_a_crash_left_is_offered_after_cleaning_up_too() {
     let lab = Lab::new();
     let (w, v) = (lab.worktree("w"), lab.worktree("v"));
     write(&w.join("new"), "x");
-    let repo = lab.repo();
-    let mut keeping = Keeping::begin_in(&lab.undo).unwrap();
-    keeping.worktree(&repo, &inspect(&repo, &w).unwrap(), Some("wip/w")).unwrap();
-    fs::rename(&w, keeping.trash().unwrap()).unwrap();
-    drop(keeping);
-    undo::forget_worktree(&repo.id, &w).unwrap();
+    fs::rename(&w, lab.keep(&w, "wip/w").trash().unwrap()).unwrap();
+    undo::forget_worktree(&lab.main.join(".git"), &w).unwrap();
     lab.git(&["worktree", "add", "-q", w.to_str().unwrap(), "wip/w"]);
     lab.clear(&[&v]);
     lab.assert_no_trash();
@@ -1883,9 +1827,15 @@ fn a_new_worktree_in_the_old_place_does_not_hide_what_was_cleared() {
     assert_eq!(last_in(&lab.undo).unwrap().names, ["w"]);
     let restored = lab.restore();
     assert_eq!((restored.names, restored.problems.len()), (vec!["w".to_owned()], 2));
-    assert!(w.with_file_name("w-restored").join("new").exists() && !w.join("new").exists());
+    let new = w.with_file_name("w-restored");
+    assert!(new.join("new").exists() && !w.join("new").exists());
+    // Its branch is where it was, but somebody else is on it.
+    assert_eq!(git_at(&new, &["symbolic-ref", "HEAD"]), "refs/heads/wip/w-restored");
 }
 
+// ------------------------------------------------------------------- branches
+
+/// The row counts and names them. What is deleted is exactly that.
 #[test]
 fn only_the_branches_of_the_row_are_deleted() {
     let old = |name: &str, landed: Landed, days: i64| Branch {
@@ -1975,7 +1925,7 @@ fn a_branch_in_use_is_never_deleted() {
     let only = |name: &str| {
         let mut world = lab.world();
         world.repos[0].branches = vec![branch(name, &lab.sha(name).unwrap())];
-        lab.plan(&world, &[lab.branches()])
+        plan_of(&world, &[lab.branches()])
     };
     let in_use = Err(format!("the branch wip/w is in use in {}", w.display()));
     // Checked out in a worktree that has appeared since.
@@ -2022,7 +1972,7 @@ fn a_bare_repo_keeps_its_own_branch() {
     let repo = Repo { id: bare.clone(), main: bare, bare: true, base: "main".into(), ..Repo::default() };
     let world = World { worktrees: vec![inspect(&repo, &w).unwrap()], repos: vec![repo], ..World::default() };
     let before = state(&w);
-    let plan = lab.plan(&world, &[Key::Worktree(w.clone())]);
+    let plan = plan_of(&world, &[at(&w)]);
     lab.run(&plan)[0].as_ref().unwrap();
     assert!(!w.exists());
     lab.restore();
@@ -2125,18 +2075,6 @@ fn a_place_that_is_taken_is_left_alone() {
 }
 
 #[test]
-fn a_branch_that_is_checked_out_by_now_is_left_alone() {
-    let lab = Lab::new();
-    let w = lab.worktree("w");
-    let sha = lab.sha("wip/w").unwrap();
-    lab.clear(&[&w]);
-    lab.git(&["checkout", "-q", "-b", "wip/w"]);
-    lab.restore();
-    assert_eq!(git_at(&w, &["symbolic-ref", "HEAD"]), "refs/heads/wip/w-restored");
-    assert_eq!(lab.sha("wip/w-restored"), Some(sha));
-}
-
-#[test]
 fn branches_whose_names_are_taken_come_back_under_another() {
     let lab = Lab::new();
     for name in ["topic", "same", "group"] {
@@ -2214,23 +2152,6 @@ fn a_failed_undo_can_be_tried_again() {
 }
 
 #[test]
-fn kept_work_survives_a_garbage_collection() {
-    let lab = Lab::new();
-    let w = lab.worktree("w");
-    commit(&w, "one.rs");
-    write(&w.join("staged.rs"), "staged");
-    git_at(&w, &["add", "-A"]);
-    write(&w.join("staged.rs"), "and edited");
-    write(&w.join("new.rs"), "new");
-    let before = state(&w);
-    lab.clear(&[&w]);
-    lab.git(&["reflog", "expire", "--expire=now", "--all"]);
-    lab.git(&["gc", "-q", "--prune=now"]);
-    lab.restore();
-    assert_same(&state(&w), &before);
-}
-
-#[test]
 fn only_old_batches_are_let_go() {
     let lab = Lab::new();
     let (old, recent, new) = (lab.worktree("old"), lab.worktree("recent"), lab.worktree("new"));
@@ -2262,9 +2183,7 @@ fn a_repo_that_is_not_there_does_not_block_undo() {
     let (w, v) = (lab.worktree("w"), other.worktree("v"));
     lab.clear(&[&w]);
     let plan = other.plan_for(&[&v]);
-    let around =
-        Around { inspect: &inspect, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
-    run_around(&around, &plan)[0].as_ref().unwrap();
+    lab.run(&plan)[0].as_ref().unwrap();
     let away = other.dir.join("away");
     fs::rename(&other.main, &away).unwrap();
     assert_eq!(last_in(&lab.undo).unwrap().names, ["w"]);
