@@ -750,6 +750,8 @@ fn carry_out(world: &World, items: &[Item], args: &Args, doubts: &[String]) -> R
             let (option, effect) = match (doubts.is_empty(), args.command) {
                 (true, _) => ("-y", "do it"),
                 (false, "stop") => ("--force", "stop it anyway"),
+                // Programs and build files do not come back.
+                (false, _) if t.worktrees == 0 => ("--force", "do it anyway"),
                 (false, _) => ("--force", "clear it anyway; `cure undo` can bring it back"),
             };
             return Err((2, format!("Nothing was done. Add {option} to {effect}.")));
