@@ -448,7 +448,7 @@ fn table(world: &World, items: &[Item], room: usize, paint: Paint) -> String {
         out += if kept { "♡ " } else { "  " };
         out += &line(cells, &|c, t| match c {
             NAME | RUNNING => t.into(),
-            REASON if item.careful => paint.amber(t),
+            REASON if item.careful && item.group != Group::Kept => paint.amber(t),
             REASON => t.into(),
             _ => paint.faint(t),
         });
