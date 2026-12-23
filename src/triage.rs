@@ -840,4 +840,4 @@ fn first_line(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
