@@ -32,11 +32,13 @@ These are the product. A change that breaks one is a bug, however nice it looks.
 
 - **"Can go" means nothing is lost.** All of its commits are in the base branch
   (merged, squashed or cherry-picked), nothing is uncommitted, no hand-made
-  ignored files (`.env`, a database) differ from the main checkout, and nobody
-  is using it. In doubt, it is not in this group, and the row says what the
-  doubt is. If git fails, that is a doubt.
+  ignored files (`.env`, a database) differ from the main checkout, no filter
+  hides a change from git (nbstripout: the output of a notebook), no other repo
+  is inside, and nobody is using it. In doubt, it is not in this group, and the
+  row says what the doubt is. If git fails, that is a doubt.
 - **Clearing a worktree or a branch can be undone.** Before removing, cure
-  keeps the commits, the uncommitted files and the hand-made ignored files.
+  keeps the commits, the uncommitted files and the hand-made ignored files. What
+  git ignores or filters may be secret, so it is kept outside of the repo.
   `u` brings back the last clearing. If the copy cannot be made, nothing is
   removed.
 - **A worktree with somebody in it is never swept.** A live agent, an editor, or

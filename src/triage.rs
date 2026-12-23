@@ -216,6 +216,10 @@ impl<'a> Look<'a> {
         if let Some(inner) = self.inside(w) {
             return not_yet(format!("{done}, but {inner} is inside it"), false);
         }
+        if let Some([repo, more @ ..]) = w.disk.as_ref().map(|d| d.repos.as_slice()) {
+            let more = if more.is_empty() { String::new() } else { format!(" and {} more", more.len()) };
+            return not_yet(format!("{done}, but has another repo inside: {repo}{more}"), false);
+        }
         Verdict { group: Group::CanGo, reason: done.into(), careful: false }
     }
 

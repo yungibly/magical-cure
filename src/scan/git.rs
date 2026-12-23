@@ -3,7 +3,7 @@
 use super::bench::Bench;
 use super::command::{version, Answer, Git, Scratch, Trouble};
 use super::landed::{fates, Fate};
-use super::{canonical, each, local};
+use super::{canonical, each, filters, local};
 use crate::model::{Branch, Change, Commit, Epoch, Landed, Repo, Worktree};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -103,6 +103,8 @@ struct Survey {
     heads: Vec<(String, String, Epoch)>,
     /// The commits of the base branch here and at its remotes.
     bases: Vec<String>,
+    /// What [`filters::names`] says.
+    filters: HashSet<Vec<u8>>,
     until: Instant,
 }
 
@@ -123,12 +125,14 @@ struct Record {
 impl Survey {
     fn read(id: &Path, until: Instant) -> Answer<Survey> {
         let git = Git::git_dir(id, until);
-        let (refs, list) = std::thread::scope(|scope| {
+        let (refs, filters, list) = std::thread::scope(|scope| {
             let refs = scope.spawn(|| read_refs(&git));
+            let filters = scope.spawn(|| filters::names(&git));
             let list = read_worktree_list(&git);
-            (refs.join(), list)
+            (refs.join(), filters.join(), list)
         });
         let refs = refs.map_err(|_| Trouble("its branches could not be read".into()))??;
+        let filters = filters.map_err(|_| Trouble("its settings could not be read".into()))??;
         let mut list = list?;
         if list.is_empty() {
             return Err(Trouble("git lists no checkout for it".into()));
@@ -167,6 +171,7 @@ impl Survey {
             records,
             heads: refs.heads,
             bases,
+            filters,
             until,
         })
     }
@@ -342,13 +347,13 @@ impl Survey {
         let root = &record.path;
         let mut files = Files { exists: true, ..Files::default() };
         let worktrees: Vec<PathBuf> = self.records.iter().map(|r| r.path.clone()).collect();
-        let (changes, ignored) = status(git)?;
-        files.changes = changes;
-        files.changes.retain(|change| !worktrees.contains(&root.join(path_from(change.path.as_bytes()))));
+        let mut status = status(git)?;
+        status.0.retain(|change| !worktrees.contains(&root.join(path_from(change.path.as_bytes()))));
         if !record.is_main {
             let main = (!self.repo.bare).then_some(self.repo.main.as_path());
-            (files.local, files.trouble) = self.unmentioned(root, git, &ignored, main, &worktrees, scratch)?;
+            (files.local, files.trouble) = self.unmentioned(root, git, &status, main, &worktrees, scratch)?;
         }
+        files.changes = status.0;
         Ok(files)
     }
 
@@ -358,20 +363,27 @@ impl Survey {
         &self,
         root: &Path,
         git: &Git,
-        ignored: &[PathBuf],
+        (changes, ignored): &(Vec<Change>, Vec<PathBuf>),
         main: Option<&Path>,
         worktrees: &[PathBuf],
         scratch: &Scratch,
     ) -> Answer<(Vec<PathBuf>, Option<Trouble>)> {
-        let index = git.read(["ls-files", "-s", "-v", "-z"])?;
-        let index = Index::parse(&index);
+        let listed = git.read(["ls-files", "-s", "-v", "-z"])?;
+        let index = Index::parse(&listed);
         let mut found = local::hand_made(root, ignored, main, worktrees, &index.folders);
         let mut trouble = None;
+        // A worktree has the settings of its repo, and rarely some of its own. A
+        // submodule has all of its own.
+        let has_own = |dir: PathBuf| dir.join("config.worktree").exists() || dir.join("config").exists();
+        let own = read_link_file(&root.join(".git")).is_none_or(has_own).then(|| filters::names(git)).transpose()?;
+        let mut altered = filters::altered(root, git, &listed, own.as_ref().unwrap_or(&self.filters))?;
+        altered.retain(|path| !changes.iter().any(|c| Path::new(&c.path) == path) && !local::is_same_in(main, root, path));
+        found.extend(altered);
         // Files git was told to stop looking at: it would never mention a change in them.
         let hidden = index.hidden.into_iter().filter(|(path, _)| root.join(path).is_file()).collect::<Vec<_>>();
         for (path, sha) in hidden {
             let now = git.read([OsStr::new("hash-object"), OsStr::new("--"), path.as_os_str()])?;
-            if now.trim_ascii() != sha.as_bytes() && !local::is_same_in(main, root, &path) {
+            if now.trim_ascii() != sha.as_bytes() && !local::is_same_in(main, root, &path) && !found.contains(&path) {
                 found.push(path);
             }
         }
@@ -385,7 +397,7 @@ impl Survey {
                 trouble = Some(Trouble(format!("commits in {} that were never pushed", path.display())));
             }
             let main = main.map(|m| m.join(path));
-            let (its, more) = self.unmentioned(&there, &inner, &status(&inner)?.1, main.as_deref(), &[], scratch)?;
+            let (its, more) = self.unmentioned(&there, &inner, &status(&inner)?, main.as_deref(), &[], scratch)?;
             found.extend(its.iter().map(|p| path.join(p)));
             trouble = trouble.or(more);
         }
@@ -648,6 +660,9 @@ fn midway(git_dir: &Path) -> Option<(String, Option<String>)> {
         ("cherry-pick", None)
     } else if has("REVERT_HEAD") {
         ("revert", None)
+    } else if has("sequencer") {
+        // Between two of several.
+        ("cherry-pick", None)
     } else if has("BISECT_LOG") {
         ("bisect", branch("BISECT_START"))
     } else {

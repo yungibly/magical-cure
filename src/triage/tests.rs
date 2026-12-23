@@ -34,7 +34,7 @@ pub fn worktree(name: &str) -> Worktree {
         commits: vec![],
         local_files: vec![],
         touched: NOW - 2 * DAY,
-        disk: Some(Disk { total: 50 * MB, builds: vec![] }),
+        disk: Some(Disk { total: 50 * MB, builds: vec![], repos: vec![] }),
         midway: None,
         trouble: None,
     }
@@ -390,6 +390,16 @@ fn the_folder_cure_was_started_in_is_not_swept() {
 }
 
 #[test]
+fn a_worktree_with_another_repo_in_it_waits() {
+    let holding = |repos: &[&str]| {
+        with("x", |w| w.disk.as_mut().unwrap().repos = repos.iter().map(|r| r.to_string()).collect())
+    };
+    let says = |repos: &[&str]| all(&world(vec![holding(repos)], vec![]));
+    assert_eq!(says(&["vendor/foo"]), ["x | in progress: merged, but has another repo inside: vendor/foo"]);
+    assert_eq!(says(&["a", "b", "c"]), ["x | in progress: merged, but has another repo inside: a and 2 more"]);
+}
+
+#[test]
 fn a_worktree_around_another_one_waits() {
     let inner = with("inner", |w| {
         w.path = format!("{X}/.claude/worktrees/inner").into();
@@ -517,7 +527,7 @@ fn builds(dirs: &[(&str, u64, i64)]) -> Option<Disk> {
             touched: NOW - days * DAY,
         })
         .collect();
-    Some(Disk { total: 9000 * MB, builds })
+    Some(Disk { total: 9000 * MB, builds, repos: vec![] })
 }
 
 #[test]
@@ -656,7 +666,7 @@ fn names_tell_rows_apart() {
 
 #[test]
 fn order() {
-    let sized = |name: &str, mb: u64| with(name, |w| w.disk = Some(Disk { total: mb * MB, builds: vec![] }));
+    let sized = |name: &str, mb: u64| with(name, |w| w.disk = Some(Disk { total: mb * MB, builds: vec![], repos: vec![] }));
     let quiet = |name: &str, days| with(name, |w| {
         (w.landed, w.touched) = (Landed::Open { ahead: 1 }, NOW - days * DAY)
     });

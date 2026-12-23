@@ -47,6 +47,7 @@ pub fn measure(checkout: &Path, nested: &[PathBuf]) -> Disk {
         todo: Mutex::new((vec![Folder { path: checkout.to_path_buf(), beside: vec![], build: None, foreign: false }], 0)),
         more: Condvar::new(),
         builds: Mutex::new(vec![]),
+        repos: Mutex::new(vec![]),
     };
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(4);
     let tallies: Vec<Tally> = std::thread::scope(|scope| {
@@ -85,30 +86,35 @@ pub fn measure(checkout: &Path, nested: &[PathBuf]) -> Disk {
             (!build.spoiled && bytes >= WORTH_NAMING).then_some((build, bytes, touched))
         })
         .collect();
-    keep_certain(checkout, &mut builds);
+    let mut repos = walk.repos.into_inner().unwrap_or_default();
+    keep_certain(checkout, &mut builds, &mut repos);
+    repos.sort();
+    // One in another one goes without saying.
+    repos.dedup_by(|inner, outer| inner.starts_with(outer));
+    let name = |path: &Path| path.strip_prefix(checkout).unwrap_or(path).to_string_lossy().into_owned();
     let mut builds: Vec<BuildDir> = builds
         .into_iter()
-        .map(|(build, bytes, touched)| {
-            let name = build.path.strip_prefix(checkout).unwrap_or(&build.path).to_string_lossy().into_owned();
-            BuildDir { path: build.path, name, bytes, touched }
-        })
+        .map(|(build, bytes, touched)| BuildDir { name: name(&build.path), path: build.path, bytes, touched })
         .collect();
     builds.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.name.cmp(&b.name)));
-    Disk { total: sum.total, builds }
+    Disk { total: sum.total, builds, repos: repos.iter().map(|r| name(r)).collect() }
 }
 
-/// Leave out what git tracks, and what is only a build folder if git ignores it.
-/// If git does not answer, nothing is certain.
-fn keep_certain(checkout: &Path, builds: &mut Vec<(Build, u64, Epoch)>) {
-    if builds.is_empty() {
+/// Leave out what git tracks, submodules among it, and what is only a build
+/// folder if git ignores it. If git does not answer, no build folder is certain,
+/// and every repo is one.
+fn keep_certain(checkout: &Path, builds: &mut Vec<(Build, u64, Epoch)>, repos: &mut Vec<PathBuf>) {
+    if builds.is_empty() && repos.is_empty() {
         return;
     }
     let ask = || -> Answer<(Vec<u8>, HashSet<PathBuf>)> {
         let scratch = Scratch::new()?;
         let git = Git::checkout(checkout, &scratch, Instant::now() + Duration::from_secs(20));
-        let paths = || builds.iter().map(|(b, ..)| b.path.as_os_str());
-        let tracked = git.clone().env("GIT_LITERAL_PATHSPECS", "1").read(["ls-files", "-z", "--full-name", "--"].map(OsStr::new).into_iter().chain(paths()))?;
-        let input: Vec<u8> = paths().flat_map(|p| [p.as_bytes(), b"\0"].concat()).collect();
+        let ours = || builds.iter().map(|(b, ..)| b.path.as_os_str());
+        let paths = ours().chain(repos.iter().map(|r| r.as_os_str()));
+        let list = ["ls-files", "-z", "--full-name", "--recurse-submodules", "--"].map(OsStr::new);
+        let tracked = git.clone().env("GIT_LITERAL_PATHSPECS", "1").read(list.into_iter().chain(paths))?;
+        let input: Vec<u8> = ours().flat_map(|p| [p.as_bytes(), b"\0"].concat()).collect();
         let ignored = match git.run(["check-ignore", "-z", "--stdin"], &input)? {
             // 1 if none of them is ignored.
             (0 | 1, ignored, _) => ignored,
@@ -122,9 +128,9 @@ fn keep_certain(checkout: &Path, builds: &mut Vec<(Build, u64, Epoch)>) {
         return;
     };
     let tracked: Vec<PathBuf> = tracked.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| checkout.join(OsStr::from_bytes(p))).collect();
-    builds.retain(|(build, ..)| {
-        (build.certain || ignored.contains(&build.path)) && !tracked.iter().any(|t| t.starts_with(&build.path))
-    });
+    let is_tracked = |path: &Path| tracked.iter().any(|t| t.starts_with(path));
+    builds.retain(|(build, ..)| (build.certain || ignored.contains(&build.path)) && !is_tracked(&build.path));
+    repos.retain(|repo| !is_tracked(repo));
 }
 
 // ----------------------------------------------------------------------- walk
@@ -137,6 +143,8 @@ struct Walk<'a> {
     todo: Mutex<(Vec<Folder>, usize)>,
     more: Condvar,
     builds: Mutex<Vec<Build>>,
+    /// Folders with a `.git` of their own.
+    repos: Mutex<Vec<PathBuf>>,
 }
 
 struct Folder {
@@ -221,6 +229,11 @@ impl Walk<'_> {
         }
         if let (Some((build, _)), true) = (build, is_repo) {
             self.builds.lock().unwrap()[build].spoiled = true;
+        }
+        // What git keeps for itself is left to git.
+        let in_git = || folder.path.strip_prefix(self.root).is_ok_and(|p| p.iter().any(|name| name == ".git"));
+        if is_repo && !in_git() {
+            self.repos.lock().unwrap().push(folder.path.clone());
         }
 
         let known: Vec<&str> = BUILDS_BESIDE.iter().flat_map(|(_, files)| files.iter().copied()).collect();
@@ -342,6 +355,28 @@ mod tests {
         assert!(disk.total > disk.builds_total() + 10 * MB as u64);
         assert_eq!(disk.builds[1].path, root.join("engine/target"));
         assert!(disk.builds[1].touched > 0);
+        assert_eq!(disk.repos, ["clone", "out/clone"]);
+    }
+
+    #[test]
+    fn a_submodule_is_no_other_repo() {
+        let kit = Kit::new();
+        for name in ["deep", "library"] {
+            kit.git(&kit.dir, &["clone", "-q", "shop", name]);
+        }
+        kit.git(&kit.dir.join("library"), &["submodule", "add", "-q", "../deep", "lib/deep"]);
+        kit.commit(&kit.dir.join("library"), "deep");
+        kit.git(&kit.shop, &["submodule", "add", "-q", "../library", "library"]);
+        kit.commit(&kit.shop, "library");
+        let path = kit.worktree("feature");
+        kit.git(&path, &["submodule", "update", "-q", "--init", "--recursive"]);
+        assert!(path.join("library/lib/deep/.git").exists());
+        assert_eq!(measure(&path, &[]).repos, [""; 0]);
+        // Somebody's clone, and one more in it.
+        for place in ["library/vendor/foo", "library/vendor/foo/x", "library/vendor/foo-bar"] {
+            kit.git(&path, &["init", "-q", place]);
+        }
+        assert_eq!(measure(&path, &[]).repos, ["library/vendor/foo", "library/vendor/foo-bar"]);
     }
 
     #[test]
