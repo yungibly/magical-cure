@@ -444,7 +444,7 @@ fn table(world: &World, items: &[Item], room: usize, paint: Paint) -> String {
             group = Some(item.group);
         }
         let kept = item.group == Group::Kept
-            && matches!(&item.key, Key::Worktree(p) if world.worktree(p).is_some_and(|w| w.pinned.is_some()));
+            && matches!(&item.key, Key::Worktree(p) if world.worktree(p).is_some_and(|w| w.pin().is_some()));
         out += if kept { "♡ " } else { "  " };
         out += &line(cells, &|c, t| match c {
             NAME | RUNNING => t.into(),
@@ -833,7 +833,7 @@ fn ancestors() -> HashSet<u32> {
 
 fn pinned(world: &World, item: &Item) -> Option<String> {
     let Key::Worktree(path) = &item.key else { return None };
-    let why = world.worktree(path)?.pinned.as_ref()?;
+    let why = world.worktree(path)?.pin()?;
     let why = clean(why.trim());
     let why = if why.is_empty() { String::new() } else { format!(" ({why})") };
     Some(format!("{} is pinned{why}. `cure unpin {}` first.", item.name, item.name))
@@ -1060,12 +1060,12 @@ fn pin(args: &Args, on: bool) -> Result<i32, Fail> {
     if w.is_main {
         return Err((2, format!("{name} is a main checkout. cure never removes those.")));
     }
-    if w.pinned.is_some() == on {
+    if w.pin().is_some() == on {
         print(&format!("{name} is {}.\n", if on { "pinned already" } else { "not pinned" }));
         return Ok(0);
     }
-    let main = world.repo(&w.repo).map(|r| r.main.clone()).unwrap_or_default();
-    act::run::pin(&main, path, on).map_err(|why| (1, format!("That did not work: {why}")))?;
+    let repo = world.repo(&w.repo).ok_or((1, format!("The repo of {name} is gone.")))?;
+    crate::engine::pin(repo, w, on).map_err(|why| (1, format!("That did not work: {why}")))?;
     print(&if on {
         format!("{name} is pinned. cure leaves it alone until `cure unpin {name}`.\n")
     } else {

@@ -120,7 +120,7 @@ impl<'a> Look<'a> {
             let home = home(self.world, unit);
             let around = home.and_then(|w| homes.get(&w.path)).copied();
             // A pin covers what runs in there: the demo needs its server.
-            let pinned = home.is_some_and(|w| w.pinned.is_some());
+            let pinned = home.is_some_and(|w| w.pin().is_some());
             let own = self
                 .alone(unit)
                 .filter(|v| !pinned && around.is_none_or(|group| v.group < group));
@@ -172,7 +172,7 @@ impl<'a> Look<'a> {
             return self.judge_missing(w, company, still);
         }
         let work = work(w);
-        if let Some(why) = &w.pinned {
+        if let Some(why) = w.pin() {
             let reason = if why.trim().is_empty() { "pinned".into() } else { first_line(why) };
             return Verdict { group: Group::Kept, reason, careful: work.is_some() };
         }
@@ -220,7 +220,7 @@ impl<'a> Look<'a> {
     fn judge_missing(&self, w: &Worktree, company: Option<Company>, still: Group) -> Verdict {
         let loose = !w.landed.is_safe() && w.branch.is_none();
         let gone = "folder is gone";
-        let (group, reason) = if let Some(why) = &w.pinned {
+        let (group, reason) = if let Some(why) = w.pin() {
             // Pinning is how git is told that a folder is on a disk that comes and goes.
             let why = first_line(why);
             (Group::Kept, if why.is_empty() { format!("pinned, {gone}") } else { format!("{why}, {gone}") })
@@ -246,6 +246,18 @@ impl<'a> Look<'a> {
         let here = self.world.worktree_at(&self.world.here).is_some_and(|h| h.path == w.path);
         if here {
             return Some(Company { who: "you are here".into(), is_agent: false, active: now });
+        }
+        if let Some(pid) = w.locked_by() {
+            let holds = |u: &&Unit| u.members.iter().any(|m| m.id.pid == pid);
+            if let Some(agent) = self.world.units.iter().find(holds) {
+                let who = format!("{} is in it", agent.label);
+                return Some(Company { who, is_agent: true, active: agent.active });
+            }
+            // We do not see everything, for example what runs in a container.
+            if now - w.touched < HOUR {
+                let who = "an agent has locked it".into();
+                return Some(Company { who, is_agent: true, active: w.touched });
+            }
         }
         let rank = |u: &Unit| match u.kind {
             Kind::Agent => 0,
@@ -298,7 +310,7 @@ impl<'a> Look<'a> {
         w.is_main
             || (w.landed == Landed::Base
                 && w.exists
-                && w.pinned.is_none()
+                && w.pin().is_none()
                 && work(w).is_none()
                 && self.world.repo(&w.repo).is_some_and(|r| r.bare))
     }
@@ -673,7 +685,7 @@ pub fn running(world: &World, items: &[Item]) -> Vec<Row> {
             let home = home(world, u);
             let around = home.and_then(|w| groups.get(&Key::Worktree(w.path.clone())));
             let own = groups.get(&Key::Unit(u.root)).filter(|g| **g != Group::InProgress);
-            let pinned = home.is_some_and(|w| w.pinned.is_some());
+            let pinned = home.is_some_and(|w| w.pin().is_some());
             let goes = around == Some(&Group::CanGo);
             let alone = !pinned && u.kind != Kind::Agent && look.alone(u).is_some();
             let left = goes || own.is_some() || alone;
