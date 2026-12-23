@@ -543,7 +543,7 @@ fn plans_and_results_in_words() {
 
     let outcome = |step: &Step, result| Outcome { key: step.key.clone(), name: step.name.clone(), result };
     let fine = |step: &Step| outcome(step, Ok(Freed { disk: step.disk, memory: step.memory, undoable: false }));
-    let failed = |step: &Step| outcome(step, Err("changed since you looked: 2 new files".into()));
+    let failed = |step: &Step| outcome(step, Err("2 new files since you looked".into()));
     let s = &plan.steps;
     let says = |outcomes: &[Outcome]| plan.result(outcomes);
     assert_eq!(says(&[fine(&s[1])]), "b cleared, 100 MB back.");
@@ -556,7 +556,7 @@ fn plans_and_results_in_words() {
     assert_eq!(says(&[fine(&s[3])]), "1 branch deleted.");
     assert_eq!(
         says(&[fine(&s[1]), failed(&s[2])]),
-        "b cleared, 100 MB back. c could not be cleared: changed since you looked: 2 new files."
+        "b cleared, 100 MB back. c could not be cleared: 2 new files since you looked."
     );
     assert_eq!(says(&[failed(&s[1]), failed(&s[2])]), "2 could not be cleared.");
 }
@@ -1086,33 +1086,33 @@ fn meanwhile(why: &str, happens: impl Fn(&Lab, &Path)) {
 
 #[test]
 fn new_files_stop_the_step() {
-    meanwhile("changed since you looked: 2 new files", |_, w| {
+    meanwhile("2 new files since you looked", |_, w| {
         write(&w.join("new.rs"), "x");
         write(&w.join("src/a.rs"), "edited");
     });
-    meanwhile("changed since you looked: 1 new file", |_, w| write(&w.join(".env"), "x"));
+    meanwhile("1 new file since you looked", |_, w| write(&w.join(".env"), "x"));
 }
 
 #[test]
 fn new_commits_stop_the_step() {
-    meanwhile("its last commit is a different one", |_, w| {
+    meanwhile("its last commit is a new one since you looked", |_, w| {
         git_at(w, &["commit", "-q", "--allow-empty", "-m", "more"]);
     });
 }
 
 #[test]
 fn another_branch_stops_the_step() {
-    meanwhile("it is on another branch", |_, w| {
+    meanwhile("it has changed to another branch since you looked", |_, w| {
         git_at(w, &["checkout", "-q", "-b", "other"]);
     });
-    meanwhile("it is on another branch", |_, w| {
+    meanwhile("it has changed to another branch since you looked", |_, w| {
         git_at(w, &["checkout", "-q", "--detach"]);
     });
 }
 
 #[test]
 fn a_new_pin_stops_the_step() {
-    meanwhile("it was pinned", |lab, w| pin(&lab.main, w, true).unwrap());
+    meanwhile("it was pinned since you looked", |lab, w| pin(&lab.main, w, true).unwrap());
 }
 
 #[test]
@@ -1131,7 +1131,7 @@ fn a_link_in_the_path_stops_the_step() {
     let plan = lab.plan_for(&[&w]);
     fs::rename(lab.dir.join("group"), lab.dir.join("elsewhere")).unwrap();
     symlink("elsewhere", lab.dir.join("group")).unwrap();
-    assert_eq!(lab.run(&plan), [Err("changed since you looked: there is a link in its path".into())]);
+    assert_eq!(lab.run(&plan), [Err("a link has appeared in its path since you looked".into())]);
     assert!(lab.dir.join("elsewhere/w/src/a.rs").exists());
 }
 
@@ -1145,16 +1145,16 @@ fn a_folder_that_came_back_or_went_stops_the_step() {
     fs::rename(&aside, &w).unwrap();
     let before = state(&w);
     let results = lab.run(&plan);
-    assert_left_alone(&lab, &w, &before, &results, "its folder is back");
+    assert_left_alone(&lab, &w, &before, &results, "its folder is back since you looked");
 
     let plan = lab.plan_for(&[&w]);
     fs::rename(&w, &aside).unwrap();
-    assert_eq!(lab.run(&plan), [Err("changed since you looked: its folder is gone".into())]);
+    assert_eq!(lab.run(&plan), [Err("its folder is gone since you looked".into())]);
     // Another worktree in its place.
     lab.git(&["worktree", "add", "-q", "--detach", "-f", w.to_str().unwrap()]);
     let before = state(&w);
     let results = lab.run(&plan);
-    assert_left_alone(&lab, &w, &before, &results, "it is on another branch");
+    assert_left_alone(&lab, &w, &before, &results, "it has changed to another branch since you looked");
 }
 
 #[test]
@@ -1164,7 +1164,7 @@ fn somebody_new_stops_the_step() {
     let before = state(&w);
     let plan = lab.plan_for(&[&w]);
     let results = lab.run_with(&plan, &|_, _| Some("claude".into()), &|_| panic!("nobody to stop"));
-    assert_left_alone(&lab, &w, &before, &results, "claude is at work in it");
+    assert_left_alone(&lab, &w, &before, &results, "claude is in it now");
 }
 
 fn unit(pid: u32, label: &str, kind: Kind, cwd: &Path) -> Unit {
@@ -1213,7 +1213,7 @@ fn an_agent_in_the_plan_is_stopped_but_a_second_one_is_not() {
         second.get().then(|| "claude".to_owned())
     };
     let results = lab.run_with(&plan, &who, &stop);
-    assert_left_alone(&lab, &w, &before, &results, "claude is at work in it");
+    assert_left_alone(&lab, &w, &before, &results, "claude is in it now");
 
     let results = lab.run_with(&plan, &|_, _| None, &stop);
     assert_eq!(results, [Ok(Freed { disk: 5000, memory: 10, undoable: true })]);
@@ -1260,7 +1260,7 @@ fn a_new_file_from_a_stopped_program_is_not_removed() {
         write(&w.join("crash-report.txt"), "read me");
         Ok(())
     });
-    assert_eq!(results, [Err("changed since you looked: 1 new file".into())]);
+    assert_eq!(results, [Err("1 new file since you looked".into())]);
     assert!(w.join("crash-report.txt").exists());
     lab.assert_no_traces();
 }
@@ -1556,7 +1556,7 @@ fn a_branch_that_moved_is_kept_and_so_are_its_neighbours() {
     commit(&lab.main, "new.rs");
     lab.git(&["branch", "-f", "moving"]);
     let results = lab.run(&plan);
-    assert_eq!(results, [Err("changed since you looked: the branch moving has moved".into())]);
+    assert_eq!(results, [Err("the branch moving has moved since you looked".into())]);
     assert!(lab.sha("done").is_some() && lab.sha("moving") == lab.sha("main"));
     lab.assert_no_traces();
     // Also if it moves at the last moment: git itself refuses, all or nothing.

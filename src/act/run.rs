@@ -36,8 +36,8 @@ pub fn run(plan: &Plan, send: &mut dyn FnMut(Update)) {
 pub(super) struct Around<'a> {
     /// Read a worktree again.
     pub inspect: &'a dyn Fn(&Repo, &Path) -> Option<Worktree>,
-    /// The name of an agent or editor that is at work in a folder, leaving out
-    /// these units.
+    /// The name of an agent, an editor or a shell in a folder, leaving out these
+    /// units.
     pub somebody: &'a dyn Fn(&Path, &[ProcId]) -> Option<String>,
     pub stop: &'a dyn Fn(&Stop) -> Result<(), String>,
     /// Where copies are kept.
@@ -300,12 +300,12 @@ impl Removal<'_> {
         Ok(now)
     }
 
-    /// Is somebody at work in there whom the plan did not know about?
+    /// Is somebody in there whom the plan did not know about?
     fn meet(&self, around: &Around) -> Result<(), String> {
         let stopped = self.step.stops.iter().map(|s| s.root);
         let known: Vec<ProcId> = stopped.chain(self.step.somebody.iter().map(|(id, _)| *id)).collect();
         match (around.somebody)(&self.known.path, &known) {
-            Some(who) => Err(format!("{who} is at work in it")),
+            Some(who) => Err(format!("{who} is in it now")),
             None => Ok(()),
         }
     }

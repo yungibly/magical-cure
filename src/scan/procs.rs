@@ -493,12 +493,17 @@ pub fn started_us(unit: &Unit) -> bool {
 /// an editor or a shell, in this order. A fresh look, for right before acting.
 ///
 /// The shell that cure was started from is not among them, just as it is not in
-/// a sample: whoever asks knows where cure was started.
-pub fn somebody_in(folder: &Path) -> Option<String> {
+/// a sample: whoever asks knows where cure was started. Nor are the units with
+/// these roots, whom a plan knows about.
+pub fn somebody_in(folder: &Path, known_already: &[ProcId]) -> Option<String> {
     let folder = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
     let mut sampler = Sampler::new();
     let mut drafts = sampler.look(0);
-    drafts.retain(|d| !sampler.is_contained(d.root));
+    drafts.retain(|d| {
+        let root = &sampler.table[d.root];
+        let id = ProcId { pid: root.pid, start: root.start };
+        !known_already.contains(&id) && !sampler.is_contained(d.root)
+    });
     let known = |i: usize| &sampler.known[&sampler.table[i].pid];
     let inside = |i: usize| known(i).cwd.as_deref().is_some_and(|c| c.starts_with(&folder));
     let of = |kind: Kind| {
@@ -666,9 +671,10 @@ time.sleep(100)\"";
         let vite = units.iter().find(|u| u.cwd.as_deref() == Some(&tree) && u.label == "vite").unwrap();
         assert_eq!(vite.parent, Parent::Agent(id.pid));
         // It sits in main, but one of its commands runs in tree/deep.
-        assert_eq!(somebody_in(&main).as_deref(), Some("claude"));
-        assert_eq!(somebody_in(&tree).as_deref(), Some("claude"));
-        assert_eq!(somebody_in(&stage.folder("empty")), None);
+        assert_eq!(somebody_in(&main, &[]).as_deref(), Some("claude"));
+        assert_eq!(somebody_in(&tree, &[]).as_deref(), Some("claude"));
+        assert_eq!(somebody_in(&tree, &[id]), None);
+        assert_eq!(somebody_in(&stage.folder("empty"), &[]), None);
         // What the agent started for itself goes with it, the server does not.
         assert_eq!(joined_since(&[id]).len(), 2);
     }
@@ -713,7 +719,7 @@ while True: os.read(fd, 4096)";
                 "{line}"
             );
             assert_eq!(here(Kind::Shell).map(|u| u.members.len()), Some(1));
-            assert_eq!(somebody_in(&stage.dir).as_deref(), Some("bash"));
+            assert_eq!(somebody_in(&stage.dir, &[]).as_deref(), Some("bash"));
         }
     }
 
@@ -815,14 +821,7 @@ time.sleep(100)\"";
         std::thread::sleep(Duration::from_millis(300));
         time("with a new port");
         let start = Instant::now();
-        somebody_in(&web);
+        somebody_in(&web, &[]);
         println!("somebody_in: {:?}", start.elapsed());
     }
-}
-
-/// Look again, right before acting: the name of an agent or editor that is at
-/// work in this folder or below it, leaving out the units in `known`.
-pub fn somebody_in(path: &std::path::Path, known: &[ProcId]) -> Option<String> {
-    let _ = (path, known);
-    todo!("procs")
 }
