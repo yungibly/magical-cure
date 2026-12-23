@@ -345,7 +345,7 @@ fn by_language(language: Language, exe: &str, words: &[&str]) -> Option<Class> {
     if self::language(&base(name)) != Some(language) {
         return None;
     }
-    match language {
+    let found = match language {
         Language::Node => node(rest),
         Language::Bun => bun(rest),
         Language::Deno => deno(rest),
@@ -367,7 +367,10 @@ fn by_language(language: Language, exe: &str, words: &[&str]) -> Option<Class> {
         Language::Java => Some(java(rest)),
         Language::Dotnet => Some(dotnet(rest)),
         Language::Erlang => Some(erlang(rest)),
-    }
+    }?;
+    // `node .`
+    let says_nothing = found.label.chars().all(|c| c == '.');
+    Some(if says_nothing { class(found.role, found.kind, base(name)) } else { found })
 }
 
 /// An interpreter that was given code instead of a file.
@@ -1029,6 +1032,7 @@ mod tests {
             ("node /w/node_modules/some-dev-thing/dist/index.js", "some-dev-thing"),
             ("node /w/node_modules/.bin/some-dev-thing", "some-dev-thing"),
             ("node -e setInterval(()=>{},1)", "node"),
+            ("node .", "node"),
             ("python3 pi.py", "pi.py"),
             ("python3 scripts/task.py", "task.py"),
             ("node /home/u/code/gemini/index.js", "index.js"),

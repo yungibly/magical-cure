@@ -222,7 +222,10 @@ impl Fold<'_> {
         let mut elsewhere = Vec::new();
         let mut open = vec![root];
         while let Some(i) = open.pop() {
-            if i != root && self.begins_something_else(i, above) {
+            // `gradle bootRun` has its daemon run the program.
+            let serves = self.role(i) == Role::Program && self.nodes[i].port.is_some() && !self.is_stranger(i);
+            let is_guest = serves && self.nodes[root].class.kind == Kind::Service;
+            if i != root && (is_guest || self.begins_something_else(i, above)) {
                 elsewhere.push(i);
                 continue;
             }
@@ -533,6 +536,17 @@ mod tests {
         // An unknown script that starts known tools.
         let table = vec![p(2, 1, "node scripts/dev.mjs"), p(3, 2, "node /w/node_modules/.bin/vite").port(5173)];
         assert_eq!(name(table), "vite Server: 2 3");
+    }
+
+    #[test]
+    fn what_a_gradle_daemon_runs_is_not_part_of_it() {
+        let gradle = "java -cp /g/launcher.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.5";
+        let table = vec![
+            p(2, 1, gradle).at("/home/u/.gradle/daemon/8.5").port(40001),
+            p(3, 2, "java -cp /g/w.jar worker.org.gradle.process.internal.worker.GradleWorkerMain"),
+            p(4, 2, "java -cp /w/shop/build com.example.ShopApplication").port(8080),
+        ];
+        assert_eq!(units(table), ["gradle daemon Service: 2 3", "ShopApplication Server: 4"]);
     }
 
     #[test]
