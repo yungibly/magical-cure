@@ -11,7 +11,7 @@ use std::time::Duration;
 /// Why `folder` could not be deleted completely, if we can tell. Half a folder
 /// is worse than a whole one, so ask before starting.
 pub fn obstacle(folder: &Path) -> Option<String> {
-    if let Some(mount) = mounts_in(folder).first() {
+    if let Some(mount) = mount_in(folder) {
         return Some(format!("another disk is attached at {}", mount.display()));
     }
     // SAFETY: always succeeds, touches no memory.
@@ -33,25 +33,19 @@ pub fn obstacle(folder: &Path) -> Option<String> {
         }
         Ok(foreign.is_none())
     });
-    if let Some(dir) = foreign {
-        return Some(format!("{} belongs to another user", within(folder, &dir)));
-    }
-    let (dir, e) = walked.err()?;
-    Some(format!("{} cannot be read: {e}", within(folder, &dir)))
+    foreign.map(|dir| format!("{} belongs to another user", within(folder, &dir))).or(walked.err())
 }
 
-/// Every `.git` below `folder` except its own. Fails if there is a folder it
-/// cannot look into.
-pub fn nested_git(folder: &Path) -> Result<Vec<PathBuf>, String> {
+/// The folder of every repository below `folder`, except its own. Fails if there
+/// is a folder it cannot look into.
+pub fn nested_repos(folder: &Path) -> Result<Vec<PathBuf>, String> {
     let mut found = Vec::new();
     each_folder(folder, &mut |dir| {
-        let git = dir.join(".git");
-        if dir != folder && fs::symlink_metadata(&git).is_ok() {
-            found.push(git);
+        if dir != folder && fs::symlink_metadata(dir.join(".git")).is_ok() {
+            found.push(dir.to_owned());
         }
         Ok(dir.file_name().is_none_or(|n| n != ".git"))
-    })
-    .map_err(|(dir, e)| format!("{} cannot be read: {e}", within(folder, &dir)))?;
+    })?;
     Ok(found)
 }
 
@@ -81,8 +75,7 @@ pub fn is_any_written(folder: &Path, since: Duration, skip: &[PathBuf]) -> Resul
             any |= is_written(&entry?.path(), since);
         }
         Ok(true)
-    })
-    .map_err(|(dir, e)| format!("{} cannot be read: {e}", within(folder, &dir)))?;
+    })?;
     Ok(any)
 }
 
@@ -113,6 +106,14 @@ pub fn delete(folder: &Path) -> io::Result<()> {
     }
 }
 
+/// Nothing there is as good as done.
+pub fn if_there<T>(done: io::Result<T>) -> io::Result<()> {
+    match done {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Make every folder in here one that we can empty. Best effort.
 fn open_up(folder: &Path) {
     let _ = each_folder(folder, &mut |dir| {
@@ -125,11 +126,9 @@ fn open_up(folder: &Path) {
 }
 
 /// Call `visit` for `top` and each folder below it, parents first. Links are
-/// not folders. If `visit` says false, what is inside is left out.
-fn each_folder(
-    top: &Path,
-    visit: &mut dyn FnMut(&Path) -> io::Result<bool>,
-) -> Result<(), (PathBuf, io::Error)> {
+/// not folders. If `visit` says false, what is inside is left out. An error says
+/// which one could not be read.
+fn each_folder(top: &Path, visit: &mut dyn FnMut(&Path) -> io::Result<bool>) -> Result<(), String> {
     let mut todo = vec![top.to_owned()];
     while let Some(dir) = todo.pop() {
         let mut look = || -> io::Result<()> {
@@ -147,7 +146,7 @@ fn each_folder(
         if let Err(e) = look() {
             // Deleted while we were looking: nothing to see, nothing to report.
             if e.kind() != io::ErrorKind::NotFound || dir == top {
-                return Err((dir, e));
+                return Err(format!("{} cannot be read: {e}", within(top, &dir)));
             }
         }
     }
@@ -165,13 +164,12 @@ fn writable(dir: &Path) -> bool {
 
 /// Where something else is mounted in `folder`, or on it. Deleting would go
 /// right through into it.
-fn mounts_in(folder: &Path) -> Vec<PathBuf> {
+fn mount_in(folder: &Path) -> Option<PathBuf> {
     let list = fs::read("/proc/self/mountinfo").unwrap_or_default();
     list.split(|b| *b == b'\n')
         .filter_map(|line| line.split(|b| *b == b' ').nth(4))
         .map(unescape)
-        .filter(|mount| mount.starts_with(folder))
-        .collect()
+        .find(|mount| mount.starts_with(folder))
 }
 
 /// The kernel writes a space as `\040`, and so on.

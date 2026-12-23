@@ -118,14 +118,10 @@ impl Making<'_> {
         let units = here.iter().filter(|u| u.kind != Kind::Shell && self.stopped.insert(u.root));
         let units: Vec<&Unit> = units.copied().collect();
         let mut step = Step {
-            key: item.key.clone(),
-            name: item.name.clone(),
-            what: What::Stop,
             stops: units.iter().map(|u| stop(u)).collect(),
             somebody: company,
-            disk: 0,
             memory: units.iter().map(|u| u.memory).sum(),
-            keeps: None,
+            ..step(&item.key, &item.name, What::Stop)
         };
         if is_main {
             match build_dirs(w) {
@@ -187,14 +183,10 @@ impl Making<'_> {
     fn unit(&mut self, item: &Item, id: ProcId) -> Option<Step> {
         let unit = self.world.unit(id)?;
         self.stopped.insert(id).then(|| Step {
-            key: item.key.clone(),
-            name: item.name.clone(),
-            what: What::Stop,
             stops: vec![stop(unit)],
             somebody: somebody(&[unit]),
-            disk: 0,
             memory: unit.memory,
-            keeps: None,
+            ..step(&item.key, &item.name, What::Stop)
         })
     }
 
@@ -202,16 +194,10 @@ impl Making<'_> {
         // The same ones that the row is about.
         let branches = triage::merged_branches(repo, self.world.now);
         let branches: Vec<_> = branches.into_iter().map(|b| (b.name.clone(), b.sha.clone())).collect();
-        (!branches.is_empty()).then(|| Step {
-            key: item.key.clone(),
-            name: item.name.clone(),
-            what: What::DeleteBranches { repo: repo.clone(), branches },
-            stops: Vec::new(),
-            somebody: Vec::new(),
-            disk: 0,
-            memory: 0,
-            keeps: None,
-        })
+        if branches.is_empty() {
+            return None;
+        }
+        Some(step(&item.key, &item.name, What::DeleteBranches { repo: repo.clone(), branches }))
     }
 }
 
@@ -223,15 +209,16 @@ fn builds(world: &World, w: &Worktree, key: &Key, name: &str) -> Result<Step, St
         return Err(format!("{} is using its build files", unit.title()));
     }
     Ok(Step {
-        key: key.clone(),
-        name: name.to_owned(),
-        stops: Vec::new(),
         somebody: somebody(&here.collect::<Vec<_>>()),
         disk: dirs.iter().map(|d| d.bytes).sum(),
-        memory: 0,
-        keeps: None,
-        what: What::DeleteBuilds { root: w.path.clone(), dirs },
+        ..step(key, name, What::DeleteBuilds { root: w.path.clone(), dirs })
     })
+}
+
+/// One that stops nobody and frees nothing.
+pub(super) fn step(key: &Key, name: &str, what: What) -> Step {
+    let (key, name) = (key.clone(), name.to_owned());
+    Step { key, name, what, stops: vec![], somebody: vec![], disk: 0, memory: 0, keeps: None }
 }
 
 fn build_dirs(w: &Worktree) -> Result<Vec<BuildDir>, String> {

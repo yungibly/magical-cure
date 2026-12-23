@@ -9,7 +9,7 @@
 use super::folder;
 use super::git::{self, Git};
 use super::snapshot::{Place, Snapshot, Subject, LIMIT, TOO_LARGE};
-use crate::model::{Epoch, Repo, Restored, Worktree};
+use crate::model::{BuildDir, Epoch, Repo, Restored, Worktree};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
@@ -54,7 +54,7 @@ struct Kept {
     repo: Place,
     what: Thing,
     /// Known to be gone. Written right after removing it, so a run that was cut
-    /// short may not have got to it: see `never_left`.
+    /// short may not have got to it: see `is_here`.
     removed: bool,
     /// Brought back already, by a `restore` that did not get everything done.
     back: bool,
@@ -80,7 +80,7 @@ struct KeptWorktree {
 }
 
 /// A file whose content is not in the repo. The copy is in the batch folder under the same path.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Local {
     path: Place,
     /// None for a link.
@@ -109,7 +109,7 @@ impl Keeping {
     }
 
     fn start(root: &Path) -> io::Result<Self> {
-        create_private(root)?;
+        DirBuilder::new().recursive(true).mode(0o700).create(root)?;
         // Tidy up, unless another cure is at work right now.
         if let Some(_alone) = Lock::take(root, Duration::ZERO, File::try_lock)? {
             tidy(root, now());
@@ -131,20 +131,14 @@ impl Keeping {
 
     /// Keep commits, uncommitted files and local files of a worktree. After an
     /// Ok, removing it loses nothing but build folders. `branch` is the branch
-    /// that will be deleted with it. Called again for the same worktree, it
+    /// that will be deleted with it. Called again before it is removed, it
     /// replaces what was kept.
     pub fn worktree(&mut self, repo: &Repo, worktree: &Worktree, branch: Option<&str>) -> Result<(), String> {
-        self.forget(&worktree.path);
+        self.forget_last();
         let n = self.next();
-        let kept = self.keep_worktree(n, repo, worktree, branch).and_then(|(thing, commits)| {
-            let what = Thing::Worktree(Box::new(thing));
-            let kept = Kept { n, name: worktree.name.clone(), repo: Place(repo.id.clone()), what, removed: false, back: false };
-            self.add(kept, &commits)
-        });
-        if kept.is_err() {
-            self.discard(n, &repo.id);
-        }
-        kept
+        let kept = self.keep_worktree(n, repo, worktree, branch).inspect_err(|_| self.discard(n, &repo.id));
+        let (kept, commits) = kept?;
+        self.add(n, worktree.name.clone(), repo, Thing::Worktree(Box::new(kept)), &commits)
     }
 
     fn keep_worktree(
@@ -156,19 +150,15 @@ impl Keeping {
     ) -> Result<(KeptWorktree, Vec<String>), String> {
         let admin = admin_of(repo, &worktree.path)?;
         let kept = self.look(&admin, repo, worktree, branch)?;
-        let copies = self.dir.join(n.to_string());
+        let copies = copies_of(&self.dir, n);
         for local in &kept.local {
             let from = worktree.path.join(&local.path.0);
             copy(&from, &copies.join("files").join(&local.path.0), 0o600, 0o700)
                 .map_err(|e| format!("{} could not be copied: {e}", local.path.0.display()))?;
         }
         for file in SETUP {
-            match copy(&admin.join(file), &copies.join("setup").join(file), 0o600, 0o700) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    return Err(format!("its git settings could not be copied: {e}"));
-                }
-                _ => {}
-            }
+            folder::if_there(copy(&admin.join(file), &copies.join("setup").join(file), 0o600, 0o700))
+                .map_err(|e| format!("its git settings could not be copied: {e}"))?;
         }
         let mut commits = vec![kept.snapshot.files.clone()];
         commits.extend(forgotten(&repo.id, &admin, &kept.snapshot.files));
@@ -184,17 +174,15 @@ impl Keeping {
         worktree: &Worktree,
         branch: Option<&str>,
     ) -> Result<KeptWorktree, String> {
-        let builds = worktree.disk.as_ref().map(|d| d.builds.as_slice()).unwrap_or_default();
-        let builds: Vec<PathBuf> = builds.iter().map(|b| b.path.clone()).collect();
         let mut room = LIMIT;
-        let mut local = local_files(repo, worktree, &builds, &mut room)?;
+        let mut local = local_files(repo, worktree, &mut room)?;
         let subject = Subject { path: &worktree.path, admin, exists: worktree.exists, room };
         let (snapshot, filtered) = Snapshot::take(&subject, &self.dir, self.record.when)?;
         // Changes that were hidden from git count as local files, but we have
         // looked behind that.
         local.retain(|l| !snapshot.has(&l.path));
         local.extend(files_in(&worktree.path, filtered, &[], &mut room)?);
-        local.sort_by(|a, b| a.path.0.cmp(&b.path.0));
+        local.sort();
         local.dedup();
         // Submodules come back empty. With a file in it, one could not be filled again.
         let inside = |l: &&Local| snapshot.submodules.iter().any(|s| l.path.0.starts_with(&s.0));
@@ -212,20 +200,14 @@ impl Keeping {
         })
     }
 
-    /// Is what was kept of this worktree still what is there?
+    /// Is what was kept last still what is there in this worktree?
     pub fn is_current(&self, repo: &Repo, worktree: &Worktree, branch: Option<&str>) -> Result<bool, String> {
-        let Some((n, kept)) = self.record.kept.iter().find_map(|k| match &k.what {
-            Thing::Worktree(w) if w.path.0 == worktree.path => Some((k.n, w)),
-            _ => None,
-        }) else {
-            return Ok(false);
-        };
+        let Some(Kept { n, what: Thing::Worktree(kept), .. }) = self.record.kept.last() else { return Ok(false) };
         let now = self.look(&admin_of(repo, &worktree.path)?, repo, worktree, branch)?;
-        Ok(now == **kept && same_files(&kept.local, &worktree.path, &self.copies(n)))
+        Ok(now == **kept && same_files(&kept.local, &worktree.path, &copies_of(&self.dir, *n).join("files")))
     }
 
     pub fn branches(&mut self, repo: &Repo, branches: &[(String, String)]) -> Result<(), String> {
-        let n = self.next();
         let name = match branches {
             [(name, _)] => name.clone(),
             many => format!("{} branches of {}", many.len(), repo.name),
@@ -237,34 +219,27 @@ impl Keeping {
         };
         let what = Thing::Branches(branches.iter().map(keep).collect());
         let commits: Vec<String> = branches.iter().map(|(_, sha)| sha.clone()).collect();
-        let kept = self.add(Kept { n, name, repo: Place(repo.id.clone()), what, removed: false, back: false }, &commits);
-        if kept.is_err() {
-            self.discard(n, &repo.id);
-        }
-        kept
+        self.add(self.next(), name, repo, what, &commits)
     }
 
-    /// What was kept last is gone now.
-    pub fn removed_last(&mut self) {
-        if let Some(kept) = self.record.kept.last_mut() {
+    /// The step is over: what was kept last is gone, or it is not and needs no copy.
+    pub fn settle_last(&mut self, removed: bool) {
+        if !removed {
+            self.forget_last();
+        } else if let Some(kept) = self.record.kept.last_mut() {
             kept.removed = true;
             // Without it, undo has to look for itself.
             let _ = self.write();
         }
     }
 
-    /// It was not removed after all: drop the copy of what was kept last.
-    pub fn forget_last(&mut self) {
-        if let Some(kept) = self.record.kept.pop() {
+    /// It was not removed after all, or has to be copied again: drop the copy of
+    /// what was kept last. Not if that is gone: then it is of the step before, and
+    /// this one has kept nothing.
+    fn forget_last(&mut self) {
+        if let Some(kept) = self.record.kept.pop_if(|k| !k.removed) {
             let _ = self.write();
             self.discard(kept.n, &kept.repo.0);
-        }
-    }
-
-    fn forget(&mut self, path: &Path) {
-        let is_it = |k: &Kept| matches!(&k.what, Thing::Worktree(w) if w.path.0 == path);
-        if self.record.kept.last().is_some_and(is_it) {
-            self.forget_last();
         }
     }
 
@@ -280,25 +255,19 @@ impl Keeping {
         self.record.kept.last().map_or(0, |k| k.n + 1)
     }
 
-    fn copies(&self, n: usize) -> PathBuf {
-        self.dir.join(n.to_string()).join("files")
-    }
-
     /// Put it on record, and have refs point to its commits, so that git does not
     /// collect them. From here on it counts as kept. The record comes first:
     /// without it, nobody would ever remove the refs after a crash.
-    fn add(&mut self, kept: Kept, commits: &[String]) -> Result<(), String> {
-        let refs = format!("{}{}", refs_of(&self.dir), kept.n);
-        let hold = commits.iter().enumerate().flat_map(|(i, sha)| format!("create {refs}/{i}\0{sha}\0").into_bytes());
-        let hold = Git::inside(&kept.repo.0).args(["update-ref", "--no-deref", "-z", "--stdin"]).input(hold.collect());
-        let repo = kept.repo.0.clone();
-        self.record.kept.push(kept);
+    fn add(&mut self, n: usize, name: String, repo: &Repo, what: Thing, commits: &[String]) -> Result<(), String> {
+        self.record.kept.push(Kept { n, name, repo: Place(repo.id.clone()), what, removed: false, back: false });
+        let refs = format!("{}{n}", refs_of(&self.dir));
+        let hold: String = commits.iter().enumerate().map(|(i, sha)| format!("create {refs}/{i}\0{sha}\0")).collect();
+        let hold = Git::inside(&repo.id).args(["update-ref", "--no-deref", "-z", "--stdin"]).input(hold.into());
         let failed = |e: io::Error| format!("a copy of it could not be written: {e}");
         let safe = self.write().map_err(failed).and_then(|()| hold.run());
-        let safe = safe.and_then(|_| folder::flush(&repo).and_then(|()| folder::flush(&self.dir)).map_err(failed));
+        let safe = safe.and_then(|_| folder::flush(&repo.id).and_then(|()| folder::flush(&self.dir)).map_err(failed));
         if safe.is_err() {
-            self.record.kept.pop();
-            let _ = self.write();
+            self.forget_last();
         }
         safe
     }
@@ -310,7 +279,7 @@ impl Keeping {
     /// Remove what is left of an entry that is not on record.
     fn discard(&self, n: usize, repo: &Path) {
         let _ = delete_refs(repo, &format!("{}{n}/", refs_of(&self.dir)));
-        let _ = fs::remove_dir_all(self.dir.join(n.to_string()));
+        let _ = fs::remove_dir_all(copies_of(&self.dir, n));
     }
 }
 
@@ -340,16 +309,12 @@ fn forgotten(repo: &Path, admin: &Path, tree: &str) -> Option<String> {
 }
 
 /// The ignored files to copy. Takes their size out of `room`.
-fn local_files(
-    repo: &Repo,
-    worktree: &Worktree,
-    builds: &[PathBuf],
-    room: &mut u64,
-) -> Result<Vec<Local>, String> {
+fn local_files(repo: &Repo, worktree: &Worktree, room: &mut u64) -> Result<Vec<Local>, String> {
     if !worktree.exists {
         return Ok(Vec::new());
     }
     let root = &worktree.path;
+    let builds = worktree.disk.as_ref().map_or(&[][..], |d| &d.builds);
     let ignored = Git::at(root)
         .args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])
         .paths()?;
@@ -371,17 +336,12 @@ fn local_files(
 
 /// These files, and those in these folders, one by one. Takes their size out of
 /// `room`, and fails if there is not enough of it.
-fn files_in(
-    root: &Path,
-    places: Vec<PathBuf>,
-    builds: &[PathBuf],
-    room: &mut u64,
-) -> Result<Vec<Local>, String> {
+fn files_in(root: &Path, places: Vec<PathBuf>, builds: &[BuildDir], room: &mut u64) -> Result<Vec<Local>, String> {
     let mut files = Vec::new();
     let mut todo: Vec<PathBuf> = places.into_iter().filter(|p| p.is_relative()).collect();
     while let Some(path) = todo.pop() {
         let full = root.join(&path);
-        if builds.iter().any(|b| full.starts_with(b)) {
+        if builds.iter().any(|b| full.starts_with(&b.path)) {
             continue;
         }
         let failed = |e: io::Error| format!("{} cannot be read: {e}", path.display());
@@ -401,8 +361,6 @@ fn files_in(
         *room = room.checked_sub(about.len()).ok_or(TOO_LARGE)?;
         files.push(Local { path: Place(path), mode });
     }
-    files.sort_by(|a, b| a.path.0.cmp(&b.path.0));
-    files.dedup();
     Ok(files)
 }
 
@@ -469,13 +427,9 @@ pub(super) fn state_dir() -> Result<PathBuf, String> {
     Ok(state.ok_or("HOME is not set, so nothing can be kept")?.join("cure/undo"))
 }
 
-fn now() -> Epoch {
+pub(super) fn now() -> Epoch {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     since.as_secs() as Epoch
-}
-
-fn create_private(dir: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 /// Runs of a plan may overlap, each has a batch of its own. Bringing back and
@@ -553,36 +507,46 @@ impl Record {
         File::open(dir)?.sync_all()
     }
 
-    /// What can be brought back right now. A repository that is not there may
-    /// be on a disk that is not attached.
-    fn open<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = &'a Kept> {
-        self.kept.iter().filter(|k| !k.back && k.repo.0.is_dir() && !k.never_left(dir))
+    fn is_all_here(&self, dir: &Path) -> bool {
+        self.kept.iter().all(|k| k.is_here(dir))
     }
 }
 
 impl Kept {
-    /// Was the run cut short after keeping it, but before removing it? Then
-    /// there is nothing to bring back, whatever has been done to it since.
-    fn never_left(&self, dir: &Path) -> bool {
+    /// Can it be brought back right now? A repository that is not there may be on
+    /// a disk that is not attached.
+    fn is_open(&self, dir: &Path) -> bool {
+        self.repo.0.is_dir() && !self.is_here(dir)
+    }
+
+    /// Back already, or it never left: the run was cut short after keeping it, but
+    /// before removing it. Then there is nothing to bring back, whatever has been
+    /// done to it since.
+    fn is_here(&self, dir: &Path) -> bool {
+        if self.back || self.removed {
+            return self.back;
+        }
         let repo = &self.repo.0;
         let exists = |p: &Path| fs::symlink_metadata(p).is_ok();
-        !self.removed
-            && match &self.what {
-                // Moving it away comes first. Something new may be in its place.
-                Thing::Worktree(w) if w.existed => {
-                    exists(&w.path.0) && !trash_of(dir, self).is_some_and(|trash| exists(&trash))
-                }
-                Thing::Worktree(w) => {
-                    git::linked(repo).is_ok_and(|all| all.iter().any(|l| l.path == w.path.0))
-                }
-                Thing::Branches(list) => list.iter().all(|b| git::sha(repo, &git::full(&b.name)).is_some()),
+        match &self.what {
+            // Moving it away comes first. Something new may be in its place.
+            Thing::Worktree(w) if w.existed => {
+                exists(&w.path.0) && !trash_of(dir, self).is_some_and(|trash| exists(&trash))
             }
+            Thing::Worktree(w) => git::linked(repo).is_ok_and(|all| all.iter().any(|l| l.path == w.path.0)),
+            Thing::Branches(list) => list.iter().all(|b| git::sha(repo, &git::full(&b.name)).is_some()),
+        }
     }
 }
 
 /// `refs/cure/<batch>/`
 fn refs_of(dir: &Path) -> String {
     format!("refs/cure/{}/", batch_name(dir))
+}
+
+/// Where a batch keeps the `n`th thing: `files`, and the `setup` of a worktree.
+fn copies_of(dir: &Path, n: usize) -> PathBuf {
+    dir.join(n.to_string())
 }
 
 fn batch_name(dir: &Path) -> String {
@@ -619,14 +583,8 @@ fn empty_trash(dir: &Path, record: &mut Record) -> io::Result<()> {
 }
 
 fn delete_refs(repo: &Path, prefix: &str) -> Result<(), String> {
-    let refs = Git::inside(repo).args(["for-each-ref", "--format=%(refname)", prefix]).run()?;
-    let mut input = Vec::new();
-    for name in refs.split(|b| *b == b'\n').filter(|r| !r.is_empty()) {
-        input.extend_from_slice(b"delete ");
-        input.extend_from_slice(name);
-        input.extend_from_slice(b"\0\0");
-    }
-    Git::inside(repo).args(["update-ref", "--no-deref", "-z", "--stdin"]).input(input).run().map(drop)
+    let all = Git::inside(repo).args(["for-each-ref", "--format=delete %(refname)", prefix]).run()?;
+    Git::inside(repo).args(["update-ref", "--no-deref", "--stdin"]).input(all).run().map(drop)
 }
 
 /// Let go of a batch. If something is in the way, the record stays, so that it
@@ -647,8 +605,7 @@ fn tidy(root: &Path, now: Epoch) {
     for dir in batches(root) {
         match Record::read(&dir) {
             Ok(mut record) => {
-                let done = record.kept.iter().all(|k| k.back || k.never_left(&dir));
-                if done || record.when < now - KEPT_FOR {
+                if record.is_all_here(&dir) || record.when < now - KEPT_FOR {
                     let _ = drop_batch(&dir, &mut record);
                 } else {
                     let _ = empty_trash(&dir, &mut record);
@@ -671,7 +628,7 @@ pub fn last() -> Option<Last> {
 pub(super) fn last_in(root: &Path) -> Option<Last> {
     batches(root).iter().find_map(|dir| {
         let record = Record::read(dir).ok()?;
-        let names: Vec<String> = record.open(dir).map(|k| k.name.clone()).collect();
+        let names: Vec<String> = record.kept.iter().filter(|k| k.is_open(dir)).map(|k| k.name.clone()).collect();
         (!names.is_empty()).then_some(Last { names })
     })
 }
@@ -697,7 +654,7 @@ pub(super) fn restore_in(root: &Path) -> Result<Restored, String> {
     for dir in batches(root) {
         let Ok(mut record) = Record::read(&dir) else { continue };
         let restored = restore_batch(&dir, &mut record);
-        if record.kept.iter().all(|k| k.back || k.never_left(&dir)) {
+        if record.is_all_here(&dir) {
             // If this fails, it is done before the next batch begins.
             let _ = drop_batch(&dir, &mut record);
         }
@@ -714,10 +671,9 @@ pub(super) fn restore_in(root: &Path) -> Result<Restored, String> {
 
 fn restore_batch(dir: &Path, record: &mut Record) -> Restored {
     let mut restored = Restored::default();
-    let open: Vec<usize> = record.open(dir).map(|k| k.n).collect();
+    let open: Vec<usize> = (0..record.kept.len()).filter(|at| record.kept[*at].is_open(dir)).collect();
     // Backwards: a worktree inside another one was cleared before it.
-    for n in open.into_iter().rev() {
-        let Some(at) = record.kept.iter().position(|k| k.n == n) else { continue };
+    for at in open.into_iter().rev() {
         let kept = &record.kept[at];
         let name = kept.name.clone();
         let notes = &mut restored.problems;
@@ -762,14 +718,15 @@ impl Back<'_> {
             let head = w.snapshot.head.as_deref();
             branch = Some(bring_branch(repo, old, head, &w.settings, Some(&place))?);
         }
-        let made = self.fill(w, &place, branch.as_ref().map(|b| b.name.as_str()));
-        if let Err(why) = made {
-            // Leave nothing half done, so that it can be tried again. If git has not
-            // made the folder, somebody else has, just now.
-            if place.join(".git").is_file() {
+        // Leave nothing half done, so that it can be tried again. If git has not made
+        // the folder, somebody else has, just now: then it is not ours to delete.
+        let made = w.snapshot.begin(repo, &place).and_then(|()| {
+            self.fill(w, &place, branch.as_ref().map(|b| b.name.as_str())).inspect_err(|_| {
                 let _ = folder::delete(&place);
-            }
-            let _ = forget_worktree(repo, &place);
+                let _ = forget_worktree(repo, &place);
+            })
+        });
+        if let Err(why) = made {
             if let (Some(Branch { name, new: true }), Some(sha)) = (branch, &w.snapshot.head) {
                 let _ = git::delete_branches(repo, &[(name, sha.clone())]);
             }
@@ -794,10 +751,6 @@ impl Back<'_> {
         Ok(())
     }
 
-    fn copies(&self) -> PathBuf {
-        self.dir.join(self.kept.n.to_string())
-    }
-
     /// Is it back already, just as it was? Happens if a restore was cut short.
     fn is_there(&self, w: &KeptWorktree) -> bool {
         let exists = fs::symlink_metadata(&w.path.0).is_ok();
@@ -808,14 +761,14 @@ impl Back<'_> {
         }
         let subject = Subject { path: &w.path.0, admin: &link.admin, exists, room: LIMIT };
         Snapshot::take(&subject, self.dir, self.when).is_ok_and(|(now, _)| now == w.snapshot)
-            && same_files(&w.local, &w.path.0, &self.copies().join("files"))
+            && same_files(&w.local, &w.path.0, &copies_of(self.dir, self.kept.n).join("files"))
     }
 
     fn fill(&self, w: &KeptWorktree, place: &Path, branch: Option<&str>) -> Result<(), String> {
-        let repo = &self.kept.repo.0;
-        w.snapshot.put_back(repo, place, branch, || {
+        let (repo, copies) = (&self.kept.repo.0, copies_of(self.dir, self.kept.n));
+        w.snapshot.put_back(place, branch, || {
             w.local.iter().try_for_each(|local| {
-                let (from, to) = (self.copies().join("files").join(&local.path.0), place.join(&local.path.0));
+                let (from, to) = (copies.join("files").join(&local.path.0), place.join(&local.path.0));
                 // What a checkout made of a file with a filter.
                 let _ = fs::remove_file(&to);
                 copy(&from, &to, local.mode.unwrap_or_default(), 0o777)
@@ -824,7 +777,7 @@ impl Back<'_> {
         })?;
         let admin = Git::at(place).args(["rev-parse", "--absolute-git-dir"]).path()?;
         for file in SETUP {
-            let from = self.copies().join("setup").join(file);
+            let from = copies.join("setup").join(file);
             if from.is_file() {
                 let to = admin.join(file);
                 // Git may have copied that of the main checkout.

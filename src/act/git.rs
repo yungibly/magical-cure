@@ -32,7 +32,6 @@ const INHERITED: &[&str] = &[
 /// One git command, started in a certain folder.
 pub struct Git {
     command: Command,
-    dir: PathBuf,
     input: Vec<u8>,
 }
 
@@ -59,7 +58,7 @@ impl Git {
         for setting in SETTINGS {
             command.args(["-c", setting]);
         }
-        Git { command, dir: dir.to_owned(), input: Vec::new() }
+        Git { command, input: Vec::new() }
     }
 
     /// In a git folder itself: the common one of a repo, or that of a worktree.
@@ -102,9 +101,9 @@ impl Git {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
-        let mut child = child.map_err(|e| match self.dir.is_dir() {
-            true => format!("git could not be started: {e}"),
-            false => format!("{} is gone", self.dir.display()),
+        let mut child = child.map_err(|e| match self.command.get_current_dir() {
+            Some(dir) if !dir.is_dir() => format!("{} is gone", dir.display()),
+            _ => format!("git could not be started: {e}"),
         })?;
         let mut stdin = child.stdin.take().expect("piped");
         let output = std::thread::scope(|s| {
@@ -214,12 +213,7 @@ pub fn full(branch: &str) -> String {
 
 /// The commit a ref is at. None if there is no such ref.
 pub fn sha(repo: &Path, full_ref: &str) -> Option<String> {
-    Git::inside(repo)
-        .args(["rev-parse", "--verify", "--quiet"])
-        .arg(full_ref)
-        .line()
-        .ok()
-        .filter(|s| !s.is_empty())
+    Git::inside(repo).args(["rev-parse", "--verify", "--quiet", full_ref]).line().ok()
 }
 
 /// The checkouts that are on a branch, or in the middle of an operation that
@@ -263,13 +257,10 @@ pub fn users_of(repo: &Path, branch: &str) -> Result<Vec<PathBuf>, String> {
 /// Delete branches that are still where they are expected; all of them or none.
 /// Takes their settings along, as `git branch -D` does.
 pub fn delete_branches(repo: &Path, branches: &[(String, String)]) -> Result<(), String> {
-    let mut input = Vec::new();
-    for (name, sha) in branches {
-        input.extend_from_slice(format!("delete {}\0{sha}\0", full(name)).as_bytes());
-    }
+    let input: String = branches.iter().map(|(name, sha)| format!("delete {}\0{sha}\0", full(name))).collect();
     Git::inside(repo)
         .args(["update-ref", "--no-deref", "-m", "cure: cleared", "-z", "--stdin"])
-        .input(input)
+        .input(input.into())
         .run()?;
     for (name, _) in branches {
         // Fails if there are no settings, which is fine.

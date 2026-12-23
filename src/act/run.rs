@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// How long a program may take to end by itself.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -22,10 +22,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// Sends `Clearing` and `Cleared` for each step, then `Done`. Blocking.
 pub fn run(plan: &Plan, send: &mut dyn FnMut(Update)) {
     let world = Around {
-        inspect: &|repo, path| {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-            crate::scan::git::inspect_worktree(repo, path, now.as_secs() as i64)
-        },
+        inspect: &|repo, path| crate::scan::git::inspect_worktree(repo, path, undo::now()),
         somebody: &crate::scan::procs::somebody_in,
         stop: &|what| super::stop::stop(what, PATIENCE),
         undo: undo::state_dir(),
@@ -112,10 +109,7 @@ impl Run<'_> {
         }
         self.keeping()?.branches(repo, branches)?;
         let done = self.stop_all(step).and_then(|()| git::delete_branches(&repo.id, branches));
-        match done {
-            Ok(()) => self.keeping()?.removed_last(),
-            Err(_) => self.keeping()?.forget_last(),
-        }
+        self.keeping()?.settle_last(done.is_ok());
         done
     }
 
@@ -162,10 +156,9 @@ impl Run<'_> {
         if repo.starts_with(&dir.path) || dir.path.join(".git").exists() {
             return Err(format!("there is a git repository in {name}"));
         }
-        for git in folder::nested_git(&dir.path)? {
-            let inner = git.parent().unwrap_or(&git);
-            if !is_download(inner, root) {
-                return Err(folder::has_work(inner.strip_prefix(root).unwrap_or(inner)));
+        for inner in folder::nested_repos(&dir.path)? {
+            if !is_download(&inner, root) {
+                return Err(folder::has_work(inner.strip_prefix(root).unwrap_or(&inner)));
             }
         }
         if let Some(who) = (self.around.somebody)(&dir.path, &[]) {
@@ -225,10 +218,7 @@ impl Removal<'_> {
         let keeping = run.keeping()?;
         keeping.worktree(self.repo, &now, self.branch)?;
         let done = self.stop_and_take_away(run);
-        match done {
-            Ok(_) => run.keeping()?.removed_last(),
-            Err(_) => run.keeping()?.forget_last(),
-        }
+        run.keeping()?.settle_last(done.is_ok());
         done
     }
 
@@ -346,14 +336,14 @@ impl Removal<'_> {
                 return back().map(|()| false);
             }
         }
-        let branch = self.branch.map(|b| [(b.to_owned(), self.known.head.clone())]);
-        let settings = self.branch.map(|b| git::branch_settings(repo, b));
-        if let Some(branch) = &branch {
-            git::delete_branches(repo, branch).map_err(back_because)?;
+        let head = &self.known.head;
+        let branch = self.branch.map(|name| (name, git::branch_settings(repo, name)));
+        if let Some((name, _)) = &branch {
+            git::delete_branches(repo, &[(name.to_string(), head.clone())]).map_err(back_because)?;
         }
         if let Err(why) = undo::forget_worktree(repo, path) {
-            if let (Some([(name, sha)]), Some(settings)) = (&branch, &settings) {
-                let _ = git::make_branch(repo, name, sha, settings);
+            if let Some((name, settings)) = &branch {
+                let _ = git::make_branch(repo, name, head, settings);
             }
             return Err(back_because(why));
         }
@@ -366,7 +356,7 @@ impl Removal<'_> {
         let mut builds: Vec<PathBuf> =
             builds.filter_map(|b| Some(trash.join(b.path.strip_prefix(&self.known.path).ok()?))).collect();
         // In a repo that a tool has downloaded, somebody may have begun to work.
-        builds.retain(|build| folder::nested_git(build).is_ok_and(|inner| inner.is_empty()));
+        builds.retain(|build| folder::nested_repos(build).is_ok_and(|inner| inner.is_empty()));
         let admin = undo::admin_of(self.repo, &self.known.path)?;
         let record = ["HEAD", "index", "logs/HEAD", "locked"].map(|file| admin.join(file));
         Ok(record.iter().any(|file| folder::is_written(file, since)) || folder::is_any_written(trash, since, &builds)?)
