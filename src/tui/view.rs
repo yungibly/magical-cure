@@ -743,11 +743,11 @@ impl Cols {
         // stays. Which of two agents it is depends on where it runs.
         let (first, second) = if left { (repo, age) } else { (age, repo) };
         let order = [
-            [(running, 20), (gap, 2), (reason, 34), (running, 15), (name, 22), (reason, 20), (first, 0)],
-            [(second, 0), (running, 0), (cpu, 0), (name, 20), (disk, 0), (memory, 0), (name, 0)],
+            (running, 20), (gap, 2), (reason, 34), (running, 15), (name, 22), (reason, 20), (first, 0),
+            (second, 0), (running, 0), (cpu, 0), (name, 20), (disk, 0), (memory, 0), (name, 0),
         ];
         let mut short = false;
-        for (col, least) in order.into_iter().flatten() {
+        for (col, least) in order {
             let over = need(&w).saturating_sub(f.w);
             if over == 0 {
                 break;

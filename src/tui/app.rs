@@ -1073,20 +1073,16 @@ impl App {
             self.say("Still clearing. One moment.", NOTICE);
             return Vec::new();
         }
-        match self.undoable.as_deref() {
+        let text = match self.undoable.as_deref() {
             None | Some([]) => {
                 self.say("Nothing to undo.", NOTICE);
-                Vec::new()
+                return Vec::new();
             }
-            Some(names) => {
-                let text = match names {
-                    [one] => format!("Bringing back {one}…"),
-                    many => format!("Bringing back {} things…", many.len()),
-                };
-                self.say(text, 60.0);
-                vec![Effect::Undo]
-            }
-        }
+            Some([one]) => format!("Bringing back {one}…"),
+            Some(many) => format!("Bringing back {} things…", many.len()),
+        };
+        self.say(text, 60.0);
+        vec![Effect::Undo]
     }
 
     // ------------------------------------------------------------------ search
