@@ -54,6 +54,9 @@ struct Kept {
     /// Common git dir.
     repo: Place,
     what: Thing,
+    /// Known to be gone. Written right after removing it, so a run that was cut
+    /// short may not have got to it: see `never_left`.
+    removed: bool,
     /// Brought back already, by a `restore` that did not get everything done.
     back: bool,
 }
@@ -137,7 +140,7 @@ impl Keeping {
         let n = self.next();
         let kept = self.keep_worktree(n, repo, worktree, branch).and_then(|thing| {
             let what = Thing::Worktree(Box::new(thing));
-            self.add(Kept { n, name: worktree.name.clone(), repo: Place(repo.id.clone()), what, back: false })
+            self.add(Kept { n, name: worktree.name.clone(), repo: Place(repo.id.clone()), what, removed: false, back: false })
         });
         if kept.is_err() {
             self.discard(n, &repo.id);
@@ -214,7 +217,8 @@ impl Keeping {
         Ok(KeptWorktree {
             path: Place(worktree.path.clone()),
             existed: worktree.exists,
-            pinned: worktree.pinned.clone(),
+            // An agent's lock says that it is in there, which it will not be.
+            pinned: worktree.pin().map(str::to_owned),
             snapshot,
             settings: branch.map(|b| git::branch_settings(&repo.id, b)).unwrap_or_default(),
             local,
@@ -241,7 +245,7 @@ impl Keeping {
         };
         let kept = self.keep_branches(n, repo, branches).and_then(|list| {
             let what = Thing::Branches(list);
-            self.add(Kept { n, name, repo: Place(repo.id.clone()), what, back: false })
+            self.add(Kept { n, name, repo: Place(repo.id.clone()), what, removed: false, back: false })
         });
         if kept.is_err() {
             self.discard(n, &repo.id);
@@ -262,6 +266,15 @@ impl Keeping {
             kept.push(KeptBranch { name: name.clone(), sha: sha.clone(), settings });
         }
         Ok(kept)
+    }
+
+    /// What was kept last is gone now.
+    pub fn removed_last(&mut self) {
+        if let Some(kept) = self.record.kept.last_mut() {
+            kept.removed = true;
+            // Without it, undo has to look for itself.
+            let _ = self.write();
+        }
     }
 
     /// It was not removed after all: drop the copy of what was kept last.
@@ -523,8 +536,28 @@ impl Record {
 
     /// What can be brought back right now. A repository that is not there may
     /// be on a disk that is not attached.
-    fn open(&self) -> impl Iterator<Item = &Kept> {
-        self.kept.iter().filter(|k| !k.back && k.repo.0.is_dir())
+    fn open<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = &'a Kept> {
+        self.kept.iter().filter(|k| !k.back && k.repo.0.is_dir() && !k.never_left(dir))
+    }
+}
+
+impl Kept {
+    /// Was the run cut short after keeping it, but before removing it? Then
+    /// there is nothing to bring back, whatever has been done to it since.
+    fn never_left(&self, dir: &Path) -> bool {
+        let repo = &self.repo.0;
+        let exists = |p: &Path| fs::symlink_metadata(p).is_ok();
+        !self.removed
+            && match &self.what {
+                // Moving it away comes first. Something new may be in its place.
+                Thing::Worktree(w) if w.existed => {
+                    exists(&w.path.0) && !trash_of(dir, self).is_some_and(|trash| exists(&trash))
+                }
+                Thing::Worktree(w) => {
+                    git::linked(repo).is_ok_and(|all| all.iter().any(|l| l.path == w.path.0))
+                }
+                Thing::Branches(list) => list.iter().all(|b| git::sha(repo, &git::full(&b.name)).is_some()),
+            }
     }
 }
 
@@ -545,9 +578,15 @@ fn trash_of(dir: &Path, kept: &Kept) -> Option<PathBuf> {
 /// Delete what a run that was cut short left in the way. Only a folder with the
 /// exact name that the record of a batch gives it. By the time it has that
 /// name, everything in it is kept.
-fn empty_trash(dir: &Path, record: &Record) -> io::Result<()> {
-    for trash in record.kept.iter().filter_map(|k| trash_of(dir, k)) {
+fn empty_trash(dir: &Path, record: &mut Record) -> io::Result<()> {
+    for i in 0..record.kept.len() {
+        let Some(trash) = trash_of(dir, &record.kept[i]) else { continue };
         if fs::symlink_metadata(&trash).is_ok_and(|about| about.is_dir()) {
+            // Without the trash, nothing else would tell that it is gone.
+            if !record.kept[i].removed {
+                record.kept[i].removed = true;
+                record.write(dir)?;
+            }
             folder::delete(&trash)?;
         }
     }
@@ -567,7 +606,7 @@ fn delete_refs(repo: &Path, prefix: &str) -> Result<(), String> {
 
 /// Let go of a batch. If something is in the way, the record stays, so that it
 /// can be tried again.
-fn drop_batch(dir: &Path, record: &Record) -> Result<(), String> {
+fn drop_batch(dir: &Path, record: &mut Record) -> Result<(), String> {
     empty_trash(dir, record).map_err(|e| e.to_string())?;
     let mut repos: Vec<&Path> = record.kept.iter().map(|k| k.repo.0.as_path()).collect();
     repos.sort();
@@ -582,12 +621,12 @@ fn drop_batch(dir: &Path, record: &Record) -> Result<(), String> {
 fn tidy(root: &Path, now: Epoch) {
     for dir in batches(root) {
         match Record::read(&dir) {
-            Ok(record) => {
-                let done = record.kept.iter().all(|k| k.back);
+            Ok(mut record) => {
+                let done = record.kept.iter().all(|k| k.back || k.never_left(&dir));
                 if done || record.when < now - KEPT_FOR {
-                    let _ = drop_batch(&dir, &record);
+                    let _ = drop_batch(&dir, &mut record);
                 } else {
-                    let _ = empty_trash(&dir, &record);
+                    let _ = empty_trash(&dir, &mut record);
                 }
             }
             // Cut short before the first thing was kept, so nothing was removed.
@@ -607,7 +646,7 @@ pub fn last() -> Option<Last> {
 pub(super) fn last_in(root: &Path) -> Option<Last> {
     batches(root).iter().find_map(|dir| {
         let record = Record::read(dir).ok()?;
-        let names: Vec<String> = record.open().map(|k| k.name.clone()).collect();
+        let names: Vec<String> = record.open(dir).map(|k| k.name.clone()).collect();
         (!names.is_empty()).then_some(Last { names, when: record.when })
     })
 }
@@ -633,15 +672,15 @@ pub(super) fn restore_in(root: &Path) -> Result<Restored, String> {
     for dir in batches(root) {
         let Ok(mut record) = Record::read(&dir) else { continue };
         let restored = restore_batch(&dir, &mut record);
-        if record.kept.iter().all(|k| k.back) {
+        if record.kept.iter().all(|k| k.back || k.never_left(&dir)) {
             // If this fails, it is done before the next batch begins.
-            let _ = drop_batch(&dir, &record);
+            let _ = drop_batch(&dir, &mut record);
         }
         match (restored.names.is_empty(), restored.problems.is_empty()) {
             (false, _) => return Ok(restored),
             (true, false) => return Err(restored.problems.join("\n")),
             // Its repositories are not here, or it was cut short before it
-            // removed anything. The one before it is meant.
+            // removed anything. The one before it is meant, as in `last`.
             (true, true) => {}
         }
     }
@@ -650,7 +689,7 @@ pub(super) fn restore_in(root: &Path) -> Result<Restored, String> {
 
 fn restore_batch(dir: &Path, record: &mut Record) -> Restored {
     let mut restored = Restored::default();
-    let open: Vec<usize> = record.open().map(|k| k.n).collect();
+    let open: Vec<usize> = record.open(dir).map(|k| k.n).collect();
     // Backwards: a worktree inside another one was cleared before it.
     for n in open.into_iter().rev() {
         let Some(at) = record.kept.iter().position(|k| k.n == n) else { continue };
@@ -662,18 +701,15 @@ fn restore_batch(dir: &Path, record: &mut Record) -> Restored {
             Thing::Branches(list) => bring_branches(&kept.repo.0, list, notes),
         };
         // Only when it is safely on disk may the copy go.
-        let came = came.and_then(|came| match folder::flush(&kept.repo.0) {
-            Ok(()) => Ok(came),
-            Err(e) => Err(format!("it could not be written: {e}")),
+        let came = came.and_then(|()| {
+            folder::flush(&kept.repo.0).map_err(|e| format!("it could not be written: {e}"))
         });
         match came {
-            Ok(came) => {
+            Ok(()) => {
                 record.kept[at].back = true;
                 // If this fails, the next `restore` finds that it is there.
                 let _ = record.write(dir);
-                if came {
-                    restored.names.push(name);
-                }
+                restored.names.push(name);
             }
             Err(why) => restored.problems.push(format!("{name} did not come back: {why}")),
         }
@@ -690,11 +726,10 @@ struct Back<'a> {
 }
 
 impl Back<'_> {
-    /// False if it is still there, just as it was kept.
-    fn worktree(&self, w: &KeptWorktree, notes: &mut Vec<String>) -> Result<bool, String> {
+    fn worktree(&self, w: &KeptWorktree, notes: &mut Vec<String>) -> Result<(), String> {
         let (repo, name) = (&self.kept.repo.0, &self.kept.name);
         if self.is_there(w) {
-            return Ok(false);
+            return Ok(());
         }
         let place = free_place(repo, w)?;
         let mut branch = None;
@@ -728,14 +763,14 @@ impl Back<'_> {
                 list.join(", ")
             ));
         }
-        Ok(true)
+        Ok(())
     }
 
     fn copies(&self) -> PathBuf {
         self.dir.join(self.kept.n.to_string())
     }
 
-    /// Was it never removed? Happens if a run was cut short right after keeping.
+    /// Is it back already, just as it was? Happens if a restore was cut short.
     fn is_there(&self, w: &KeptWorktree) -> bool {
         let exists = fs::symlink_metadata(&w.path.0).is_ok();
         let linked = git::linked(&self.kept.repo.0).unwrap_or_default();
@@ -859,16 +894,13 @@ fn bring_branch(
     Err(problem.unwrap_or_else(|| format!("every name like {name} is taken")))
 }
 
-/// False if all of them are still there.
-fn bring_branches(repo: &Path, branches: &[KeptBranch], notes: &mut Vec<String>) -> Result<bool, String> {
-    let mut came = false;
+fn bring_branches(repo: &Path, branches: &[KeptBranch], notes: &mut Vec<String>) -> Result<(), String> {
     for b in branches {
         let now = bring_branch(repo, &b.name, Some(&b.sha), &b.settings, None)
             .map_err(|e| format!("{}: {e}", b.name))?;
-        came |= now.new;
         if now.name != b.name {
             notes.push(format!("{} came back as {}. {0} is taken.", b.name, now.name));
         }
     }
-    Ok(came)
+    Ok(())
 }

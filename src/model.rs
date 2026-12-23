@@ -348,8 +348,8 @@ pub struct Step {
     /// Units stopped first. If one refuses to stop, the step fails.
     pub stops: Vec<Stop>,
     /// Who is in there right now, by [`Unit::root`] and [`Unit::label`], agents
-    /// first. Worth a warning. Agents and editors are in `stops` too; a shell is
-    /// left alone.
+    /// first. Worth a warning. Agents and editors are in `stops` too, unless they
+    /// only have a lock on it and run elsewhere; a shell is left alone.
     pub somebody: Vec<(ProcId, String)>,
     pub disk: u64,
     pub memory: u64,

@@ -105,8 +105,15 @@ impl Making<'_> {
         let here: Vec<&Unit> = world
             .units
             .iter()
-            .filter(|u| world.home_of(u).is_some_and(|home| home.path == w.path))
+            .filter(|u| triage::home(world, u).is_some_and(|home| home.path == w.path))
             .collect();
+        let mut company = somebody(&here);
+        // An agent can work in here and run elsewhere. That is worth a warning,
+        // but it is not a program of this row, so it goes on.
+        let holds = |u: &&Unit| w.locked_by().is_some_and(|pid| u.members.iter().any(|m| m.id.pid == pid));
+        if let Some(agent) = world.units.iter().find(holds).filter(|a| !here.iter().any(|u| u.root == a.root)) {
+            company.insert(0, (agent.root, agent.label.clone()));
+        }
         let units = here.iter().filter(|u| u.kind != Kind::Shell && self.stopped.insert(u.root));
         let units: Vec<&Unit> = units.copied().collect();
         let mut step = Step {
@@ -114,7 +121,7 @@ impl Making<'_> {
             name: item.name.clone(),
             what: What::Stop,
             stops: units.iter().map(|u| stop(u)).collect(),
-            somebody: somebody(&here),
+            somebody: company,
             disk: 0,
             memory: units.iter().map(|u| u.memory).sum(),
             keeps: None,
@@ -206,7 +213,7 @@ impl Making<'_> {
 
 fn builds(world: &World, w: &Worktree, key: &Key, name: &str) -> Result<Step, String> {
     let dirs = build_dirs(w)?;
-    let here = world.units.iter().filter(|u| world.home_of(u).is_some_and(|home| home.path == w.path));
+    let here = world.units.iter().filter(|u| triage::home(world, u).is_some_and(|home| home.path == w.path));
     let needs_them = |u: &&Unit| matches!(u.kind, Kind::Server | Kind::Build | Kind::Test);
     if let Some(unit) = here.clone().find(needs_them) {
         return Err(format!("{} is running on them", unit.title()));
