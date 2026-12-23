@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 const NOW: Epoch = 1_800_000_000;
 const DAY: Epoch = 86_400;
@@ -2072,6 +2073,40 @@ fn a_place_that_is_taken_is_left_alone() {
     assert_eq!(lab.sha("wip/w-restored"), Some(sha));
     assert_eq!(state(&new).status, before.status);
     lab.assert_no_traces();
+}
+
+/// Somebody makes a worktree just when undo is about to do so in the same place.
+#[test]
+fn a_worktree_that_appears_in_the_old_place_is_left_alone() {
+    let is_first = || {
+        let lab = Lab::new();
+        let w = lab.worktree("w");
+        lab.clear(&[&w]);
+        let branch = lab.main.join(".git/refs/heads/wip/w");
+        let begun = Instant::now();
+        let appears = || {
+            while !branch.exists() {
+                assert!(begun.elapsed() < Duration::from_secs(10), "undo has not begun");
+            }
+            let first = fs::create_dir(&w).is_ok();
+            if first {
+                write(&w.join(".git"), "gitdir: elsewhere");
+                write(&w.join("work"), "x");
+            }
+            first
+        };
+        let first = std::thread::scope(|s| {
+            let other = s.spawn(appears);
+            let restored = restore_in(&lab.undo);
+            other.join().unwrap() && restored.is_err()
+        });
+        if first {
+            assert!(w.join("work").exists());
+            assert_eq!(last_in(&lab.undo).unwrap().names, ["w"]);
+        }
+        first
+    };
+    assert!((0..50).any(|_| is_first()), "git was always faster");
 }
 
 #[test]

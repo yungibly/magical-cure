@@ -125,26 +125,25 @@ impl Snapshot {
         self.different.iter().any(|f| f.path == *path)
     }
 
-    /// Make a worktree at `path`, which must not exist or be empty, and bring
-    /// it into this state. `branch` is the one it will be on, if any. `others`
-    /// adds the files that are kept elsewhere.
+    /// Make a worktree at `path`, which must not exist or be empty, without any
+    /// files yet. On failure there is none.
+    pub fn begin(&self, repo: &Path, path: &Path) -> Result<(), String> {
+        // Not `git worktree add PATH BRANCH`: a branch may be called like a
+        // tag, or start with a dash. `-f -f`: git may still have a record of
+        // this very worktree.
+        let add = Git::inside(repo).args(["worktree", "add", "-f", "-f", "--detach", "--no-checkout"]);
+        add.arg(path).arg(self.head.as_ref().unwrap_or(&self.staged)).run().map(drop)
+    }
+
+    /// Bring this new worktree into the state that was kept. `branch` is the one
+    /// it will be on, if any. `others` adds the files that are kept elsewhere.
     /// On failure, what is there is unfinished.
     pub fn put_back(
         &self,
-        repo: &Path,
         path: &Path,
         branch: Option<&str>,
         others: impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
-        // Not `git worktree add PATH BRANCH`: a branch may be called like a
-        // tag, or start with a dash. `-f -f`: git may still have a record of
-        // this very worktree.
-        let start = self.head.as_ref().unwrap_or(&self.staged);
-        Git::inside(repo)
-            .args(["worktree", "add", "-f", "-f", "--detach", "--no-checkout"])
-            .arg(path)
-            .arg(start)
-            .run()?;
         let git = || Git::at(path);
         if let Some(branch) = branch {
             git()

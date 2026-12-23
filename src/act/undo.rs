@@ -722,14 +722,15 @@ impl Back<'_> {
             let head = w.snapshot.head.as_deref();
             branch = Some(bring_branch(repo, old, head, &w.settings, Some(&place))?);
         }
-        let made = self.fill(w, &place, branch.as_ref().map(|b| b.name.as_str()));
-        if let Err(why) = made {
-            // Leave nothing half done, so that it can be tried again. If git has not
-            // made the folder, somebody else has, just now.
-            if place.join(".git").is_file() {
+        // Leave nothing half done, so that it can be tried again. If git has not made
+        // the folder, somebody else has, just now: then it is not ours to delete.
+        let made = w.snapshot.begin(repo, &place).and_then(|()| {
+            self.fill(w, &place, branch.as_ref().map(|b| b.name.as_str())).inspect_err(|_| {
                 let _ = folder::delete(&place);
-            }
-            let _ = forget_worktree(repo, &place);
+                let _ = forget_worktree(repo, &place);
+            })
+        });
+        if let Err(why) = made {
             if let (Some(Branch { name, new: true }), Some(sha)) = (branch, &w.snapshot.head) {
                 let _ = git::delete_branches(repo, &[(name, sha.clone())]);
             }
@@ -769,7 +770,7 @@ impl Back<'_> {
 
     fn fill(&self, w: &KeptWorktree, place: &Path, branch: Option<&str>) -> Result<(), String> {
         let (repo, copies) = (&self.kept.repo.0, copies_of(self.dir, self.kept.n));
-        w.snapshot.put_back(repo, place, branch, || {
+        w.snapshot.put_back(place, branch, || {
             w.local.iter().try_for_each(|local| {
                 let (from, to) = (copies.join("files").join(&local.path.0), place.join(&local.path.0));
                 // What a checkout made of a file with a filter.
