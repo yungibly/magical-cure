@@ -6,8 +6,9 @@
 
 use crate::act;
 use crate::act::plan::Choices;
-use crate::engine::{Backend, Engine};
+use crate::engine::{now, Backend, Engine};
 use crate::model::{Freed, Group, Item, Key, Kind, Landed, Plan, Policy, Repo, Unit, Update, What, World};
+use crate::scan::procs::Sampler;
 use crate::scan::repos::Scope;
 use crate::triage::{self, ago, amount, bytes, count, tilde};
 use crate::tui;
@@ -677,7 +678,13 @@ fn clear(args: &Args) -> Result<i32, Fail> {
 }
 
 fn stop(args: &Args) -> Result<i32, Fail> {
-    let world = look_for(&args.words, false);
+    // A port can only be a program, so nobody has to wait for all repos.
+    let world = if args.words.iter().all(|w| w.starts_with(':')) {
+        let (units, machine) = Sampler::new().sample();
+        World { now: now(), units, machine, ..World::default() }
+    } else {
+        look_for(&args.words, false)
+    };
     let rows = triage::everything(&world, &args.policy);
     let mut units: Vec<&Unit> = Vec::new();
     for word in &args.words {
