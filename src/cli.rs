@@ -645,12 +645,13 @@ fn sweep(args: &Args) -> Result<i32, Fail> {
         items
     };
     let items = go(&world);
+    measure(&mut world, &items.iter().collect::<Vec<_>>());
+    // While measuring, another repo may turn up in one of them.
+    let items = go(&world);
     if items.is_empty() {
         print(&format!("{}\n", triage::sentence(&world, &triage::items(&world, &args.policy))));
         return Ok(0);
     }
-    measure(&mut world, &items.iter().collect::<Vec<_>>());
-    let items = go(&world);
     let plan = act::plan::clear(&world, &items.iter().collect::<Vec<_>>(), args.choices());
     carry_out(plan, args, &[])
 }

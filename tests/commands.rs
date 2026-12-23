@@ -173,6 +173,21 @@ fn sweep_takes_what_can_go_and_undo_brings_it_back() {
     assert!(home.worktree("done").join("done").exists());
 }
 
+/// It is found only when the sizes are.
+#[test]
+fn a_sweep_that_finds_another_repo_inside_has_nothing_to_do() {
+    let home = Home::new("inside");
+    home.git(&home.0.join("shop"), &["worktree", "prune"]);
+    std::fs::write(home.0.join("shop/.git/info/exclude"), "node_modules\n").unwrap();
+    let fork = home.worktree("done").join("node_modules/fork");
+    std::fs::create_dir_all(&fork).unwrap();
+    home.git(&fork, &["init", "-b", "main"]);
+    home.commit(&fork, "patch");
+    let (code, said) = home.cure(&["sweep", "shop", "-y"]);
+    assert!(code == 0 && !said.contains("Nothing was done"), "{code} {said}");
+    assert!(fork.join("patch").exists());
+}
+
 #[test]
 fn a_home_folder_that_is_a_repo() {
     let home = Home::new("home");
