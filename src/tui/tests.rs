@@ -442,7 +442,7 @@ fn a_program_is_not_named_twice_on_a_row() {
     for u in world.units.iter_mut().filter(|u| u.ports == [5174]) {
         (u.active, u.started, u.parent) = (now, now - 60, Parent::Somebody);
     }
-    let mut s = Stage::new(world, (140, 45));
+    let s = Stage::new(world, (140, 45));
     let row = |s: &Stage| s.screen().lines().find(|l| l.contains("fix-cart-rounding")).unwrap().to_string();
     assert!(row(&s).contains("merged, but in use"), "{}", s.screen());
     assert_eq!(row(&s).matches("vite").count(), 1);
@@ -458,56 +458,6 @@ fn a_lock_an_agent_left_is_no_pin() {
     assert_eq!(s.app.pinned(), Some(false));
     s.press("x");
     assert!(s.screen().contains("Clear invoice-pdf?"), "{}", s.screen());
-}
-
-#[test]
-fn dump() {
-    let Some(dir) = std::env::var_os("CURE_FRAMES") else { return };
-    let light = std::env::var_os("CURE_LIGHT").is_some();
-    let mut world = Demo::settled(Scene::Usual);
-    if std::env::var_os("CURE_LONG").is_some() {
-        let w = &mut world.worktrees;
-        w[1].name = "日本語の作業ツリー-レビュー待ち".into();
-        w[2].name = "agent-4f1c2a90-rewrite-the-whole-checkout-flow-with-new-payment-provider-and-tests".into();
-        w[3].branch = Some("feature/TEAM-12345-a-branch-name-that-nobody-will-ever-type-again-because-it-is-far-too-long-for-anyone".into());
-        world.repos[0].name = "ショップ-storefront-monorepo".into();
-        let mut size = std::env::var("CURE_LONG").unwrap().split('x').map(|n| n.parse().unwrap()).collect::<Vec<usize>>();
-        let (rows, cols) = (size.pop().unwrap(), size.pop().unwrap());
-        let mut s = Stage::new(world, (cols, rows));
-        s.theme = Theme::on(Depth::True, (0x17, 0x18, 0x1c), (0xdd, 0xdd, 0xe2));
-        s.go_to(&std::env::var("CURE_AT").unwrap_or("scratch".into()));
-        s.press("j enter");
-        let mut out = Vec::new();
-        Painter::new(Depth::True).paint(s.app.shown.surface.as_ref().unwrap(), &mut out).unwrap();
-        std::fs::write(std::path::Path::new(&dir).join("long.ans"), out).unwrap();
-        println!("{}", s.screen());
-        return;
-    }
-    let mut s = Stage::new(world, (100, 30));
-    s.theme = if light { Theme::on(Depth::True, (0xfd, 0xf6, 0xe3), (0x40, 0x48, 0x50)) } else { Theme::on(Depth::True, (0x17, 0x18, 0x1c), (0xdd, 0xdd, 0xe2)) };
-    s.draw();
-    s.press("s");
-    let Some(Effect::Start(plan)) = s.press("enter").pop() else { panic!() };
-    let mut n = 0;
-    let mut shot = |s: &Stage| {
-        let mut out = Vec::new();
-        Painter::new(Depth::True).paint(s.app.shown.surface.as_ref().unwrap(), &mut out).unwrap();
-        std::fs::write(std::path::Path::new(&dir).join(format!("{n:03}.ans")), out).unwrap();
-        n += 1;
-    };
-    for step in &plan.steps {
-        s.update(Update::Clearing(step.key.clone()));
-        s.update(Update::Cleared(Outcome { key: step.key.clone(), name: step.name.clone(), result: Ok(Freed { disk: step.disk, memory: step.memory, undoable: true }) }));
-        for _ in 0..3 {
-            s.wait(0.05);
-            shot(&s);
-        }
-    }
-    s.update(Update::Done);
-    for _ in 0..24 {
-        s.wait(0.08);
-        shot(&s);
-    }
 }
 
 #[test]
