@@ -77,6 +77,10 @@ impl Stage {
         self.app.current().map(|i| i.name).unwrap_or_default()
     }
 
+    fn names(&self) -> Vec<&str> {
+        self.app.rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
     fn go_to(&mut self, name: &str) {
         self.press("g");
         for _ in 0..60 {
@@ -94,16 +98,18 @@ impl Stage {
         let Some(Effect::Start(plan)) = effects.pop() else { panic!("{effects:?}\n{}", self.screen()) };
         for step in &plan.steps {
             self.update(Update::Clearing(step.key.clone()));
-            let result = match fail.contains(&step.name.as_str()) {
-                true => Err("it does not stop".to_string()),
-                false => Ok(Freed { disk: step.disk, memory: step.memory, undoable: true }),
-            };
-            self.update(Update::Cleared(Outcome { key: step.key.clone(), name: step.name.clone(), result }));
+            self.end(step, !fail.contains(&step.name.as_str()));
             self.wait(0.3);
         }
         self.update(Update::Done);
         self.wait(0.1);
         plan
+    }
+
+    fn end(&mut self, step: &Step, well: bool) {
+        let freed = Freed { disk: step.disk, memory: step.memory, undoable: true };
+        let result = if well { Ok(freed) } else { Err("it does not stop".to_string()) };
+        self.update(Update::Cleared(Outcome { key: step.key.clone(), name: step.name.clone(), result }));
     }
 }
 
@@ -120,8 +126,7 @@ fn the_cursor_stays_on_top_until_it_is_moved_and_then_on_its_row() {
     assert!(s.screen().contains("Looking around"));
     s.update(repo_update(&world, "notes"));
     s.update(repo_update(&world, "billing-api"));
-    let first = s.app.rows[0].name.clone();
-    assert_eq!(s.under_cursor(), first);
+    assert_eq!(s.under_cursor(), s.names()[0]);
     s.go_to("offline-sync");
     s.update(repo_update(&world, "storefront"));
     s.update(Update::Looked);
@@ -132,7 +137,7 @@ fn the_cursor_stays_on_top_until_it_is_moved_and_then_on_its_row() {
 fn a_row_that_goes_hands_the_cursor_to_its_neighbour() {
     let mut s = Stage::usual();
     s.go_to("idempotency-keys");
-    let next = s.app.rows[s.app.rows.iter().position(|r| r.name == "idempotency-keys").unwrap() + 1].name.clone();
+    let next = s.names().iter().position(|n| *n == "idempotency-keys").map(|i| s.names()[i + 1].to_string()).unwrap();
     let mut world = s.app.world.clone();
     world.worktrees.retain(|w| w.name != "idempotency-keys");
     s.update(repo_update(&world, "billing-api"));
@@ -156,7 +161,7 @@ fn a_question_survives_what_it_is_about() {
 #[test]
 fn marks_survive_a_new_look_and_are_cleared_together() {
     let mut s = Stage::usual();
-    s.go_to(&std::env::var("CURE_AT").unwrap_or("scratch".into()));
+    s.go_to("scratch");
     s.press("space");
     s.go_to("search-facets");
     s.press("space r");
@@ -223,7 +228,7 @@ fn what_is_said_yes_to_during_a_plan_comes_after_it() {
     s.press("esc");
     let step = &first.steps[0];
     assert!(s.app.next_plan().is_none());
-    s.update(Update::Cleared(Outcome { key: step.key.clone(), name: step.name.clone(), result: Ok(Freed::default()) }));
+    s.end(step, true);
     s.update(Update::Done);
     let Some(Effect::Start(second)) = s.app.next_plan() else { panic!() };
     assert_eq!(second.steps[0].name, "offline-sync");
@@ -273,11 +278,11 @@ fn search_finds_branches_programs_and_ports() {
     let mut s = Stage::usual();
     for (text, name) in [(": 3 0 0 0", "search-facets"), ("s r c s e t", "perf-images"), ("w i s h l", "14 branches"), ("p y r i", "idempotency-keys")] {
         s.press(&format!("/ {text}"));
-        assert_eq!(s.app.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), [name]);
+        assert_eq!(s.names(), [name]);
         s.press("esc");
     }
     s.press("/ c l a u d e");
-    assert_eq!(s.app.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["checkout-redesign", "webhooks-retry"]);
+    assert_eq!(s.names(), ["checkout-redesign", "webhooks-retry"]);
     s.press("/");
     assert!(s.app.rows.len() > 5, "branches that begin with claude/");
     s.press("esc");
@@ -319,7 +324,7 @@ fn a_cleared_row_leaves_a_gap_that_closes_once() {
     assert!(s.screen().contains("clearing"));
     let (_, before_sheet) = s.find("scratch");
     assert_eq!(before, before_sheet);
-    s.update(Update::Cleared(Outcome { key: step.key.clone(), name: step.name.clone(), result: Ok(Freed::default()) }));
+    s.end(step, true);
     let mut world = s.app.world.clone();
     world.worktrees.retain(|w| w.name != "fix-cart-rounding");
     s.update(repo_update(&world, "storefront"));
@@ -369,7 +374,7 @@ fn a_program_is_stopped_even_if_its_worktree_has_to_stay() {
 #[test]
 fn the_branch_can_stay() {
     let mut s = Stage::usual();
-    s.go_to(&std::env::var("CURE_AT").unwrap_or("scratch".into()));
+    s.go_to("scratch");
     s.press("x b");
     assert!(s.screen().contains("the branch claude/scratch stays"), "{}", s.screen());
     let plan = s.carry_out(&[]);
@@ -442,8 +447,8 @@ fn a_name_is_cut_last() {
     for cols in 60..130 {
         s.app.resize(cols, 40);
         s.draw();
-        for row in &s.app.rows {
-            assert!(s.screen().contains(&row.name), "{} at {cols}\n{}", row.name, s.screen());
+        for name in s.names() {
+            assert!(s.screen().contains(name), "{name} at {cols}\n{}", s.screen());
         }
     }
 }
@@ -527,10 +532,9 @@ fn nothing_is_claimed_before_all_repos_are_known() {
     let mine: Vec<_> = all.iter().filter(|w| w.repo == repo.id).map(bare).collect();
     s.update(Update::Repo(repo.clone(), mine.clone()));
     s.update(Update::Looked);
-    let names = |s: &Stage| s.app.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
-    let before = names(&s);
+    let before = s.names().join(" ");
     s.update(Update::Disk(mine[1].path.clone(), Disk { total: 9 << 30, builds: Vec::new(), repos: vec![] }));
-    assert_eq!(names(&s), before);
+    assert_eq!(s.names().join(" "), before);
 }
 
 #[test]
@@ -553,7 +557,7 @@ fn a_lock_an_agent_left_is_no_pin() {
     w.pinned = Some("claude agent a1b2 (pid 999999)".into());
     let mut s = Stage::new(world, (100, 40));
     s.go_to("invoice-pdf");
-    assert_eq!(s.app.pinned(), Some(false));
+    assert!(s.app.keepable().is_some_and(|w| w.pin().is_none()));
     s.press("x");
     assert!(s.screen().contains("Clear invoice-pdf?"), "{}", s.screen());
 }
@@ -566,11 +570,7 @@ fn a_row_dissolves_where_it_was_and_the_list_stands_still() {
     let others: Vec<String> = s.screen().lines().skip(9).map(str::to_string).collect();
     let step = &plan.steps[0];
     s.update(Update::Clearing(step.key.clone()));
-    s.update(Update::Cleared(Outcome {
-        key: step.key.clone(),
-        name: step.name.clone(),
-        result: Ok(Freed { disk: step.disk, memory: step.memory, undoable: true }),
-    }));
+    s.end(step, true);
     s.wait(0.05);
     let now = s.screen();
     assert_eq!(now.matches('▌').count(), 1);

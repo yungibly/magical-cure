@@ -16,10 +16,13 @@ pub struct Area {
     pub h: usize,
 }
 
-/// All running effects, and how full the heart is.
+/// All running effects, and how full the heart is. If it is calm, or without
+/// enough colours for light, there never are any.
+#[derive(Default)]
 pub struct Magic {
     calm: bool,
-    rows: Glide,
+    /// None until something is known.
+    rows: Option<Glide>,
     beat: Option<f64>,
     clearings: Vec<Clearing>,
     finish: Option<(Area, f64)>,
@@ -50,32 +53,21 @@ const TWINKLE: f64 = 0.4;
 
 impl Magic {
     pub fn new(calm: bool) -> Self {
-        let rows = Glide { from: -1.0, to: -1.0, since: 0.0 };
-        Magic { calm, rows, beat: None, clearings: Vec::new(), finish: None }
+        Magic { calm, ..Magic::default() }
     }
 
     /// How much of the heart is full, 0.0 to 1.0. The first level is simply
     /// there; later ones glide. Becoming whole ends in a beat.
     pub fn set_level(&mut self, level: f32, now: f64) {
-        let rows = rows_for(level);
-        if rows == self.rows.to {
+        let to = rows_for(level);
+        let before = self.rows.as_ref();
+        if before.is_some_and(|rows| rows.to == to) {
             return;
         }
-        let first = self.rows.to < 0.0;
-        let from = if first || self.calm { rows } else { self.rows.at(now) };
-        self.rows = Glide { from, to: rows, since: now };
-        self.beat = None;
-        if rows == WHOLE && !first {
-            self.beat(now + GLIDE);
-            self.wait_for_ring(now);
-        }
-    }
-
-    /// One soft beat with a glint.
-    pub fn beat(&mut self, now: f64) {
-        if !self.calm {
-            self.beat = Some(now);
-        }
+        let from = before.filter(|_| !self.calm).map(|rows| rows.at(now));
+        self.beat = from.filter(|_| to == WHOLE).map(|_| now + GLIDE);
+        self.rows = Some(Glide { from: from.unwrap_or(to), to, since: now });
+        self.wait_for_ring(now);
     }
 
     /// Turn a row into light. `cells` is the row as it was on screen at `x`, `y`,
@@ -118,7 +110,7 @@ impl Magic {
     /// Is another frame needed? Draw once more after this turns false.
     pub fn is_moving(&self, now: f64) -> bool {
         !self.calm
-            && (now < self.rows.since + GLIDE
+            && (self.rows.as_ref().is_some_and(|rows| now < rows.since + GLIDE)
                 || self.beat.is_some_and(|b| now < b + BEAT)
                 || self.clearings.iter().any(|c| now < c.start + CROSS + LETTER)
                 || self.finish.is_some_and(|(_, start)| now < start + FINISH))
@@ -126,13 +118,13 @@ impl Magic {
 
     /// The mark of a row that is being cleared. That can take a while, so it
     /// twinkles.
-    pub fn mark(&self, now: f64) -> char {
-        if self.calm || (now / TWINKLE) as i64 % 2 == 0 { '✦' } else { '✧' }
+    pub fn mark(&self, now: f64) -> &'static str {
+        if self.calm || (now / TWINKLE) as i64 % 2 == 0 { "✦" } else { "✧" }
     }
 
     /// The heart, 7 columns by 3 rows.
     pub fn draw_heart(&self, s: &mut Surface, theme: &Theme, x: usize, y: usize, now: f64) {
-        let rows = self.rows.at(now).max(0.0);
+        let rows = self.rows.as_ref().map_or(0.0, |rows| rows.at(now));
         if theme.depth < Depth::Ansi256 {
             return plain_heart(s, theme, x, y, rows as i32);
         }
@@ -196,7 +188,7 @@ impl Magic {
         }
         if let Some((area, start)) = self.finish {
             let t = now - start;
-            if theme.depth >= Depth::Ansi256 && (0.0..FINISH).contains(&t) {
+            if (0.0..FINISH).contains(&t) {
                 draw_finish(s, &Light::of(theme), area, t as f32);
             }
         }
@@ -270,17 +262,6 @@ impl Clearing {
     fn draw(&self, s: &mut Surface, theme: &Theme, t: f32) {
         let Some(first) = self.cells.iter().position(|c| c.ch != ' ') else { return };
         let last = self.cells.iter().rposition(|c| c.ch != ' ').unwrap_or(first);
-        if theme.depth < Depth::Ansi256 {
-            if t < 0.15 {
-                for (i, c) in self.cells.iter().enumerate() {
-                    if let Some(cell) = s.get_mut(self.x + i, self.y) {
-                        *cell = *c;
-                        cell.style.dim |= t >= 0.0;
-                    }
-                }
-            }
-            return;
-        }
         let l = Light::of(theme);
         let span = (last - first) as f32 + 1.0;
         let since =
@@ -617,26 +598,7 @@ mod tests {
     use super::*;
 
     fn theme(depth: Depth) -> Theme {
-        let plain = Style::default();
-        let faint = Style { dim: true, ..plain };
-        let rose = match depth {
-            Depth::None => plain,
-            Depth::Ansi16 => Style::fg(Ink::Ansi(5)),
-            _ => Style::fg(Ink::Rgb(232, 131, 155)),
-        };
-        let row = Ink::Rgb(54, 42, 59);
-        let ground = (30, 30, 46);
-        Theme {
-            depth,
-            light: false,
-            ground,
-            text: plain,
-            soft: plain,
-            faint,
-            rose,
-            amber: plain,
-            row,
-        }
+        Theme::on(depth, (30, 30, 46), (205, 214, 244))
     }
 
     fn cells(s: &Surface) -> Vec<Cell> {
@@ -684,7 +646,7 @@ mod tests {
 
     #[test]
     fn a_cleared_row_dissolves_and_leaves_nothing() {
-        for depth in [Depth::None, Depth::Ansi16, Depth::Ansi256, Depth::True] {
+        for depth in [Depth::Ansi256, Depth::True] {
             let theme = theme(depth);
             let mut before = Surface::new(40, 3);
             before.text(2, 1, 38, "日本 fix-cart   storefront    1d", Style::default());
@@ -717,7 +679,7 @@ mod tests {
             list.text(3, y, 70, "checkout-redesign   storefront   4 commits", Style::default());
         }
         let area = Area { x: 1, y: 5, w: 78, h: 16 };
-        for depth in [Depth::Ansi16, Depth::Ansi256, Depth::True] {
+        for depth in [Depth::Ansi256, Depth::True] {
             let mut m = Magic::new(false);
             m.finish(area, 0.0);
             let mut lit = false;
@@ -730,7 +692,7 @@ mod tests {
                 }
                 assert!(i < 115 || cells(&s) == cells(&list));
             }
-            assert_eq!(lit, depth >= Depth::Ansi256);
+            assert!(lit);
         }
         // No room: no light, and no crash.
         let mut m = Magic::new(false);
@@ -743,7 +705,6 @@ mod tests {
         let mut m = Magic::new(true);
         m.set_level(0.2, 0.0);
         m.set_level(1.0, 1.0);
-        m.beat(1.0);
         assert_eq!(m.dissolve(vec![Cell { ch: 'x', ..Cell::default() }], 0, 0, 1.0), 1.0);
         m.finish(Area { x: 0, y: 0, w: 60, h: 20 }, 1.0);
         assert!(!m.is_moving(1.0));

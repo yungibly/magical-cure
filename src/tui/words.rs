@@ -1,6 +1,6 @@
 //! The words the screen puts together itself. See "Voice" in DESIGN.md.
 
-use crate::triage::{self, ago, bytes, tilde};
+use crate::triage::{self, ago, bytes, count, tilde};
 use crate::model::{
     Group, Item, Key, Kind, Landed, Outcome, Parent, Plan, Restored, Step, Unit, What, World,
 };
@@ -22,14 +22,6 @@ pub struct Fact {
     pub tone: Tone,
 }
 
-pub fn count(n: usize, one: &str) -> String {
-    match n {
-        1 => format!("1 {one}"),
-        _ if one.ends_with("ch") || one.ends_with("ss") => format!("{n} {one}es"),
-        _ => format!("{n} {one}s"),
-    }
-}
-
 // ------------------------------------------------------------- opened rows
 
 /// What to say about a row when it is opened, in at most `room` lines.
@@ -48,7 +40,7 @@ pub fn facts(world: &World, item: &Item, room: usize) -> Vec<Fact> {
             }
             let mut branch = w.branch.clone().unwrap_or_else(|| "none, a commit is checked out".into());
             if w.behind > 0 && !base.is_empty() {
-                branch += &format!(", {} behind {base}", count(w.behind, "commit"));
+                branch += &format!(", {} behind {base}", count(w.behind, "commit", "commits"));
             }
             say("branch", branch, Tone::Soft);
             say("folder", tilde(path), Tone::Soft);
@@ -174,9 +166,8 @@ pub fn question(plan: &Plan) -> String {
             What::Stop if matches!(step.key, Key::Worktree(_)) => format!("Stop what runs in {}?", step.name),
             What::Stop => format!("Stop {}?", step.name),
             What::DeleteBranches { branches, repo } => {
-                format!("Delete {} in {}?", count(branches.len(), "merged branch"), repo.name)
+                format!("Delete {} in {}?", count(branches.len(), "merged branch", "merged branches"), repo.name)
             }
-            What::DeleteBuilds { dirs, .. } if dirs.is_empty() => format!("Stop what runs in {}?", step.name),
             What::DeleteBuilds { .. } => format!("Delete the build files of {}?", step.name),
             What::RemoveWorktree { .. } => format!("Clear {}?", step.name),
         };
@@ -194,9 +185,11 @@ pub fn question(plan: &Plan) -> String {
 /// `in_sight`, the list has done so.
 pub fn deeds(plan: &Plan, world: &World, in_sight: bool) -> Vec<Fact> {
     let mut out = Vec::new();
+    let mut before = "";
     let mut say = |label, text: String, tone| {
         if !text.is_empty() {
-            out.push(Fact { label, text, tone });
+            out.push(Fact { label: if label == before { "" } else { label }, text, tone });
+            before = label;
         }
     };
     let one = plan.steps.len() == 1;
@@ -211,84 +204,70 @@ pub fn deeds(plan: &Plan, world: &World, in_sight: bool) -> Vec<Fact> {
             without += usize::from(step.branch_that_stays().is_some());
         }
     }
+    let all = count(trees.len(), "worktree", "worktrees");
     let removes = match (one, with, without) {
         _ if trees.is_empty() => String::new(),
         (true, 0, 0) => "the worktree".into(),
         (true, 0, _) => format!("the worktree; the branch {own} stays"),
         (true, ..) => format!("the worktree and its branch {own}"),
-        (false, 0, 0) => count(trees.len(), "worktree"),
-        (false, 0, _) => format!("{}; the branches stay", count(trees.len(), "worktree")),
-        (false, 1.., 1..) => format!("{} and {with} of their branches", count(trees.len(), "worktree")),
-        (false, ..) => format!("{} and their branches", count(trees.len(), "worktree")),
+        (false, 0, 0) => all,
+        (false, 0, _) => format!("{all}; the branches stay"),
+        (false, 1.., 1..) => format!("{all} and {with} of their branches"),
+        (false, ..) => format!("{all} and their branches"),
     };
     say("removes", removes, Tone::Soft);
-    let mut label = "deletes";
     for step in &plan.steps {
         match &step.what {
             What::DeleteBranches { repo, branches } => {
                 let names: Vec<_> = branches.iter().map(|(n, _)| n.as_str()).collect();
-                if one {
-                    say(label, names.join(", "), Tone::Soft);
-                } else {
-                    say(label, format!("{} in {}", count(names.len(), "merged branch"), repo.name), Tone::Soft);
-                }
-                label = "";
+                let all = count(names.len(), "merged branch", "merged branches");
+                say("deletes", if one { names.join(", ") } else { format!("{all} in {}", repo.name) }, Tone::Soft);
             }
             What::DeleteBuilds { root, dirs } => {
                 let place = root.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
                 for d in dirs {
-                    say(label, format!("{place}/{}, {} that can be built again", d.name, bytes(d.bytes)), Tone::Soft);
-                    label = "";
+                    say("deletes", format!("{place}/{}, {} that can be built again", d.name, bytes(d.bytes)), Tone::Soft);
                 }
             }
             _ => {}
         }
     }
     // Whoever is in there comes first, and by name.
-    let mut label = "stops";
     let all = || plan.steps.iter().flat_map(|s| &s.stops);
     for s in all() {
         let Some(u) = world.unit(s.root).filter(|u| u.is_somebody()) else { continue };
-        say(label, format!("{}, {}{}", s.title, doing(world, u), place(world, u)), Tone::Amber);
-        label = "";
+        say("stops", format!("{}, {}{}", s.title, doing(world, u), place(world, u)), Tone::Amber);
     }
     let others: Vec<_> = all().filter(|s| !world.unit(s.root).is_some_and(|u| u.is_somebody())).map(|s| s.title.as_str()).collect();
     match plan.steps.as_slice() {
         // The question has its name.
         [Step { key: Key::Unit(id), .. }] => {
             if let Some(u) = world.unit(*id).filter(|u| !u.is_somebody()) {
-                say(label, format!("{}{}", count(u.members.len(), "process"), place(world, u)), Tone::Soft);
+                say("stops", format!("{}{}", count(u.members.len(), "process", "processes"), place(world, u)), Tone::Soft);
             }
         }
-        _ => say(label, others.join(", "), Tone::Soft),
+        _ => say("stops", others.join(", "), Tone::Soft),
     }
-    let mut label = "careful";
     for step in &plan.steps {
         let What::RemoveWorktree { worktree, .. } = &step.what else { continue };
         // Agents and editors have been named above.
         let is_named = step.stops.iter().any(|s| world.unit(s.root).is_some_and(|u| u.is_somebody()));
         if let Some(who) = triage::company(world, worktree).filter(|_| !is_named) {
-            say(label, if one { who } else { format!("{}: {who}", step.name) }, Tone::Amber);
-            label = "";
+            say("careful", if one { who } else { format!("{}: {who}", step.name) }, Tone::Amber);
         }
     }
-    let mut label = "only here";
     for step in &plan.steps {
         if let Some(k) = &step.keeps {
-            say(label, if one { k.clone() } else { format!("{}: {k}", step.name) }, Tone::Amber);
-            label = "";
+            say("only here", if one { k.clone() } else { format!("{}: {k}", step.name) }, Tone::Amber);
         }
     }
-    let mut label = "stays";
     if with > 0 && without > 0 {
         for branch in plan.steps.iter().filter_map(Step::branch_that_stays) {
-            say(label, format!("the branch {branch}, for its commits"), Tone::Soft);
-            label = "";
+            say("stays", format!("the branch {branch}, for its commits"), Tone::Soft);
         }
     }
     for stays in &plan.stays {
-        say(label, format!("{}: {}", stays.name, stays.why), Tone::Soft);
-        label = "";
+        say("stays", format!("{}: {}", stays.name, stays.why), Tone::Soft);
     }
     // Those with something in them have been named.
     let rest: Vec<&str> = plan
@@ -385,7 +364,7 @@ pub fn about_program(world: &World, unit: &Unit) -> Vec<String> {
         parts.push(unit.ports[1..].iter().map(|p| format!("also :{p}")).collect::<Vec<_>>().join(" "));
     }
     if unit.members.len() > 1 {
-        parts.push(count(unit.members.len(), "process"));
+        parts.push(count(unit.members.len(), "process", "processes"));
     }
     parts.push(format!("started {}", since(world.now - unit.started)));
     parts
@@ -399,9 +378,9 @@ pub fn running_sentence(rows: &[Item], world: &World) -> String {
     let programs = rows.len() - agents;
     let who = match (agents, programs) {
         (0, 0) => return "Nothing is running.".into(),
-        (0, n) => format!("{} running", count(n, "program")),
-        (a, 0) => format!("{} running", count(a, "agent")),
-        (a, n) => format!("{} and {} running", count(a, "agent"), count(n, "program")),
+        (0, n) => format!("{} running", count(n, "program", "programs")),
+        (a, 0) => format!("{} running", count(a, "agent", "agents")),
+        (a, n) => format!("{} and {} running", count(a, "agent", "agents"), count(n, "program", "programs")),
     };
     let between = if rows.len() > 1 { " between them" } else { "" };
     format!("{who}. {} of memory{between}.", bytes(memory))
