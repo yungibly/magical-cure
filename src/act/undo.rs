@@ -131,10 +131,10 @@ impl Keeping {
 
     /// Keep commits, uncommitted files and local files of a worktree. After an
     /// Ok, removing it loses nothing but build folders. `branch` is the branch
-    /// that will be deleted with it. Called again for the same worktree, it
+    /// that will be deleted with it. Called again before it is removed, it
     /// replaces what was kept.
     pub fn worktree(&mut self, repo: &Repo, worktree: &Worktree, branch: Option<&str>) -> Result<(), String> {
-        self.forget(&worktree.path);
+        self.forget_last();
         let n = self.next();
         let kept = self.keep_worktree(n, repo, worktree, branch).and_then(|(thing, commits)| {
             let what = Thing::Worktree(Box::new(thing));
@@ -253,18 +253,13 @@ impl Keeping {
         }
     }
 
-    /// It was not removed after all: drop the copy of what was kept last.
+    /// It was not removed after all, or has to be copied again: drop the copy of
+    /// what was kept last. Not if that is gone: then it is of the step before, and
+    /// this one has kept nothing.
     pub fn forget_last(&mut self) {
-        if let Some(kept) = self.record.kept.pop() {
+        if let Some(kept) = self.record.kept.pop_if(|k| !k.removed) {
             let _ = self.write();
             self.discard(kept.n, &kept.repo.0);
-        }
-    }
-
-    fn forget(&mut self, path: &Path) {
-        let is_it = |k: &Kept| matches!(&k.what, Thing::Worktree(w) if w.path.0 == path);
-        if self.record.kept.last().is_some_and(is_it) {
-            self.forget_last();
         }
     }
 

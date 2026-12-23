@@ -1521,6 +1521,29 @@ fn what_is_written_at_the_very_last_moment_is_not_lost() {
     assert!(result.unwrap_err().starts_with("target/lib is a git repository with work") && written == "2");
 }
 
+/// Copying again what has changed since fails if the disk is full by then.
+#[test]
+fn a_copy_that_fails_does_not_take_that_of_another_worktree_along() {
+    let lab = Lab::new();
+    let (a, b) = (lab.worktree("a"), lab.worktree("b"));
+    write(&a.join(".env"), "KEY=1");
+    write(&b.join("log.txt"), "running");
+    let before = state(&a);
+    let mut world = lab.world();
+    world.units = vec![unit(1, "vite", Kind::Server, &b)];
+    let plan = lab.plan(&world, &[Key::Worktree(a.clone()), Key::Worktree(b.clone())]);
+    let results = lab.run_with(&plan, &|_, _| None, &|_| {
+        write(&b.join("log.txt"), "stopped");
+        fs::create_dir(lab.batches()[0].join("record.new")).unwrap();
+        Ok(())
+    });
+    assert!(results[0].is_ok() && results[1].is_err() && b.join("log.txt").exists());
+    fs::remove_dir(lab.batches().remove(0).join("record.new")).unwrap();
+    let restored = lab.restore();
+    assert_eq!((restored.names, restored.problems), (vec!["a".to_owned()], vec![]));
+    assert_same(&state(&a), &before);
+}
+
 #[test]
 fn one_failure_does_not_stop_the_others() {
     let lab = Lab::new();
