@@ -140,6 +140,20 @@ fn a_row_that_goes_hands_the_cursor_to_its_neighbour() {
 }
 
 #[test]
+fn a_question_survives_what_it_is_about() {
+    let mut s = Stage::usual();
+    s.go_to("vite :5199");
+    s.press("x");
+    let mut units = s.app.world.units.clone();
+    units.retain(|u| u.ports != [5199]);
+    let machine = s.app.world.machine;
+    s.update(Update::Running(units, machine));
+    assert!(s.app.sheet.is_some());
+    s.press("esc");
+    assert!(!s.screen().contains("vite :5199"), "{}", s.screen());
+}
+
+#[test]
 fn marks_survive_a_new_look_and_are_cleared_together() {
     let mut s = Stage::usual();
     s.go_to(&std::env::var("CURE_AT").unwrap_or("scratch".into()));

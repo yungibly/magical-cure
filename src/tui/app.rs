@@ -740,7 +740,9 @@ impl App {
     /// of them has no row here.
     pub fn asked_about(&self) -> Option<std::ops::Range<usize>> {
         let plan = &self.sheet.as_ref()?.plan;
-        let line = |s: &Step| self.lines.iter().position(|l| matches!(l, Line::Row(i) if is_about(&s.key, &self.rows[*i].key)));
+        // The lines may still be those of before, when there were more rows.
+        let is_on = |l: &Line, key: &Key| matches!(l, Line::Row(i) if self.rows.get(*i).is_some_and(|r| is_about(key, &r.key)));
+        let line = |s: &Step| self.lines.iter().position(|l| is_on(l, &s.key));
         let lines: Vec<usize> = plan.steps.iter().map(line).collect::<Option<_>>()?;
         Some(*lines.iter().min()?..lines.iter().max()? + 1)
     }
