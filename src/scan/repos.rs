@@ -263,7 +263,7 @@ mod tests {
 
         // Remembered without the hint, forgotten once it is gone.
         places.remember(&[running.clone(), near.clone()]).unwrap();
-        places.remember(&[deep.clone()]).unwrap();
+        places.remember(std::slice::from_ref(&deep)).unwrap();
         assert!(found(&places, Scope::Everywhere, &[]).contains(&running));
         fs::remove_dir_all(kit.dir.join("elsewhere/running")).unwrap();
         assert!(!found(&places, Scope::Everywhere, &[]).contains(&running));
@@ -281,14 +281,14 @@ mod tests {
         fs::create_dir_all(kit.dir.join("home/code/one/src")).unwrap();
         let places = places(&kit);
         let only = |path: &str| found(&places, Scope::Only(vec![kit.dir.join(path)]), &[]);
-        assert_eq!(only("home/code/one/src"), [one.clone()]);
+        assert_eq!(only("home/code/one/src"), std::slice::from_ref(&one));
         assert_eq!(only("home/code"), [one.clone(), two.clone()]);
-        assert_eq!(found(&places, Scope::Only(vec!["code/two".into()]), &[]), [two.clone()]);
+        assert_eq!(found(&places, Scope::Only(vec!["code/two".into()]), &[]), std::slice::from_ref(&two));
         assert!(only("nowhere").is_empty());
         // The home folder is a repo itself.
         let home = repo(&kit, "home");
         assert_eq!(only("home/code"), [one.clone(), two.clone(), home.clone()]);
-        assert_eq!(only("home/code/two"), [two.clone()]);
+        assert_eq!(only("home/code/two"), std::slice::from_ref(&two));
         assert_eq!(found(&places, Scope::Everywhere, &[]), [home, one, two]);
     }
 

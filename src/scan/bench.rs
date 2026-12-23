@@ -261,10 +261,91 @@ impl Bench {
         Ok(patches(&self.git.ask(args, &range(fork, &base.commit, files))?))
     }
 
+    /// True if what came after `state` undid most of what leads from `from` to `to`.
+    pub fn was_undone(&self, base: &State, state: &str, (from, to): (&str, &str), files: &[&[u8]]) -> Answer<bool> {
+        if base.commit == state {
+            return Ok(false);
+        }
+        let how = ["-p", "-U0", "--full-index", "--no-renames"];
+        let ours = lines(&self.git.read(["diff-tree", "-r"].into_iter().chain(how).chain([from, to]))?);
+        let Some(ours) = ours.first() else {
+            return Ok(false);
+        };
+        let args = ["log", "--first-parent", "-m", "--format=tformat:commit", "--stdin"].into_iter().chain(how);
+        let mut later = lines(&self.git.ask(args, &range(state, &base.commit, files))?);
+        // It may also have gone bit by bit, so look at all of it together as well.
+        later.extend(lines(&self.git.read(["diff-tree", "-r"].into_iter().chain(how).chain([state, &base.commit]))?));
+        Ok(later.iter().any(|l| l.undo(ours)))
+    }
+
     pub fn patch(&self, from: &str, to: &str) -> Answer<Option<Patch>> {
         let out = self.git.read(["diff-tree", "-p", "--full-index", "--no-renames", from, to])?;
         Ok(patches(&out).into_iter().next())
     }
+}
+
+/// The lines a commit takes out and puts in, each with how often.
+#[derive(Default)]
+pub struct Lines {
+    removed: HashMap<u64, usize>,
+    added: HashMap<u64, usize>,
+}
+
+impl Lines {
+    /// True if most of `ours` is undone here: what it took out is back, and what
+    /// it put in is gone. If it only put something in, all of it must be gone and
+    /// nothing in its place, or this is just somebody working on it.
+    pub fn undo(&self, ours: &Lines) -> bool {
+        let count = |lines: &HashMap<u64, usize>| lines.values().sum::<usize>();
+        let both = |a: &HashMap<u64, usize>, b: &HashMap<u64, usize>| {
+            a.iter().map(|(line, n)| *n.min(b.get(line).unwrap_or(&0))).sum::<usize>()
+        };
+        let (removed, added) = (count(&ours.removed), count(&ours.added));
+        let (back, gone) = (both(&self.added, &ours.removed), both(&self.removed, &ours.added));
+        match removed {
+            0 => added > 0 && gone == added && self.added.is_empty(),
+            _ => back * 2 >= removed && gone * 2 >= added,
+        }
+    }
+}
+
+/// Reads `log -p -U0 --format=tformat:commit --full-index` or a bare diff.
+fn lines(out: &[u8]) -> Vec<Lines> {
+    let mut found: Vec<Lines> = vec![];
+    let (mut is_new, mut in_hunk) = (true, false);
+    let (mut names, mut index): (&[u8], &[u8]) = (b"", b"");
+    let key = |names: &[u8], line: &[u8]| {
+        let mut hasher = DefaultHasher::new();
+        (names, line).hash(&mut hasher);
+        hasher.finish()
+    };
+    for line in out.split(|b| *b == b'\n') {
+        if line == b"commit" {
+            is_new = true;
+        } else if let Some(of) = line.strip_prefix(b"diff --git ") {
+            if is_new {
+                found.push(Lines::default());
+            }
+            (is_new, in_hunk, names) = (false, false, of);
+        } else if let Some(now) = found.last_mut() {
+            match line.first() {
+                Some(b'@') => in_hunk = true,
+                Some(b'-') if in_hunk => *now.removed.entry(key(names, &line[1..])).or_default() += 1,
+                Some(b'+') if in_hunk => *now.added.entry(key(names, &line[1..])).or_default() += 1,
+                Some(b'i') if !in_hunk => index = line.strip_prefix(b"index ").unwrap_or(index),
+                // No text to compare, but the hashes of the whole content.
+                Some(b'B') if !in_hunk => {
+                    let both = index.split(|b| *b == b' ').next().unwrap_or_default();
+                    if let Some(middle) = both.windows(2).position(|w| w == b"..") {
+                        *now.removed.entry(key(names, &both[..middle])).or_default() += 1;
+                        *now.added.entry(key(names, &both[middle + 2..])).or_default() += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
 }
 
 /// The commits that no base has, newest first.

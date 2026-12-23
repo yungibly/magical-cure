@@ -361,6 +361,12 @@ fn has_landed(bench: &Bench, base: &State, look: &Look) -> Answer<bool> {
     let by_name = known(&look.now);
     let files: Vec<&[u8]> = if by_name { look.now.files().collect() } else { look.change.paths().chain(look.now.files()).collect() };
 
+    // Where the lines around it have changed as well, a revert looks like any other
+    // dispute, and we have walked past it.
+    let start = look.parent.as_deref().unwrap_or(fork);
+    let all: Vec<&[u8]> = look.change.paths().collect();
+    let was_kept = |state: &State| Ok(!bench.was_undone(base, &state.commit, (start, &look.head), &all)?);
+
     let states = bench.states(base, fork, &files)?;
     let mut rest = &states[..];
     let mut stride = 6;
@@ -369,7 +375,7 @@ fn has_landed(bench: &Bench, base: &State, look: &Look) -> Answer<bool> {
         let questions: Vec<(&State, &Look)> = some.iter().map(|s| (s, look)).collect();
         for (state, then) in some.iter().zip(rests(bench, &questions)?) {
             if then.is_nothing() {
-                return Ok(true);
+                return was_kept(state);
             }
             if is_missing(bench, state, look, &then)? {
                 return Ok(false);
@@ -378,7 +384,7 @@ fn has_landed(bench: &Bench, base: &State, look: &Look) -> Answer<bool> {
                 unclear.retain(|f| then.files().any(|t| t == f));
             }
             if unclear.is_empty() {
-                return Ok(true);
+                return was_kept(state);
             }
         }
         (rest, stride) = (more, stride * 3);

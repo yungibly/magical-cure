@@ -102,7 +102,9 @@ pub struct Worktree {
     /// Newest first, at most 20: the commits that are only here.
     pub commits: Vec<Commit>,
     /// Hand-made files git ignores (`.env`, `dev.db`), relative to `path`, that
-    /// the main checkout does not have in the same form.
+    /// the main checkout does not have in the same form. An entry can be a folder:
+    /// a repo of its own, or one with too many files to list. Tracked files that
+    /// git was told not to look at (`--skip-worktree`) are here too if changed.
     pub local_files: Vec<PathBuf>,
     /// Newest sign of life: commit, edited file, agent transcript, checkout.
     pub touched: Epoch,

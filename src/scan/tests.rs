@@ -260,6 +260,41 @@ fn squash_merged_and_reverted_by_hand_among_other_things() {
 }
 
 #[test]
+fn reverted_with_the_line_next_to_it_changed() {
+    // To git both are in dispute with the branch, as if somebody had built on it.
+    let kit = Kit::new();
+    kit.worktree_with_change("at-once");
+    kit.squash("at-once");
+    change(&kit.shop, "cart.txt", 10, "cart 10");
+    change(&kit.shop, "cart.txt", 11, "next to it");
+    kit.commit(&kit.shop, "differently");
+    assert_eq!(kit.landed("at-once"), open(1));
+
+    let kit = Kit::new();
+    let path = kit.worktree("in-steps");
+    for line in [5, 10, 15] {
+        change(&path, "cart.txt", line, "better");
+    }
+    kit.commit(&path, "better");
+    kit.squash("in-steps");
+    for line in [5, 10, 15] {
+        change(&kit.shop, "cart.txt", line, &format!("cart {line}"));
+        change(&kit.shop, "cart.txt", line + 1, "next to it");
+        kit.commit(&kit.shop, "one step back");
+    }
+    assert_eq!(kit.landed("in-steps"), open(1));
+
+    // Working on what has landed is no revert.
+    let kit = Kit::new();
+    kit.worktree_with_change("feature");
+    kit.squash("feature");
+    change(&kit.shop, "cart.txt", 10, "even better");
+    change(&kit.shop, "cart.txt", 11, "next to it");
+    kit.commit(&kit.shop, "polish");
+    assert_eq!(kit.landed("feature"), Landed::Squashed);
+}
+
+#[test]
 fn landed_files_that_moved_are_not_gone() {
     let kit = Kit::new();
     let path = kit.worktree("feature");
@@ -886,10 +921,15 @@ fn what_we_inherit_does_not_matter() {
 #[test]
 #[ignore]
 fn look_at() {
-    let path = PathBuf::from(std::env::var_os("CURE_LOOK_AT").expect("CURE_LOOK_AT=FOLDER"));
+    let scope = match std::env::var_os("CURE_LOOK_AT") {
+        Some(path) => super::repos::Scope::Only(vec![path.into()]),
+        None => super::repos::Scope::Everywhere,
+    };
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as Epoch;
     let mut ids = vec![];
-    super::repos::discover(&super::repos::Scope::Only(vec![path]), &[], &mut |id| ids.push(id));
+    let start = std::time::Instant::now();
+    super::repos::discover(&scope, &[], &mut |id| ids.push(id));
+    println!("{} repos  ({:.2?})", ids.len(), start.elapsed());
     for id in ids {
         let start = std::time::Instant::now();
         let Some((repo, worktrees)) = inspect(&id, now) else {

@@ -362,7 +362,7 @@ impl Survey {
             return Ok(files);
         }
 
-        let main = Some(self.repo.main.as_path()).filter(|_| !self.repo.bare);
+        let main = (!self.repo.bare).then_some(self.repo.main.as_path());
         files.local = local::hand_made(root, &ignored, main, &worktrees);
         let index = git.read(["ls-files", "-s", "-v", "-z"])?;
         let index = Index::parse(&index);

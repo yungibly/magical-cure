@@ -165,10 +165,9 @@ impl Git {
 
 /// Read both outputs to their end and wait for the exit. None if time ran out.
 fn listen(child: &mut Child, until: Instant) -> Option<(i32, Vec<u8>, Vec<u8>)> {
-    let mut pipes: [(Option<Box<dyn Pipe>>, Vec<u8>); 2] = [
-        (child.stdout.take().map(|p| Box::new(p) as _), vec![]),
-        (child.stderr.take().map(|p| Box::new(p) as _), vec![]),
-    ];
+    let stdout: Option<Box<dyn Pipe>> = child.stdout.take().map(|p| Box::new(p) as _);
+    let stderr: Option<Box<dyn Pipe>> = child.stderr.take().map(|p| Box::new(p) as _);
+    let mut pipes = [(stdout, vec![]), (stderr, vec![])];
     let mut buffer = vec![0u8; 64 * 1024];
     while pipes.iter().any(|(pipe, _)| pipe.is_some()) {
         let left = until.saturating_duration_since(Instant::now());
