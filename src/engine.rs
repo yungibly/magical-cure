@@ -51,6 +51,8 @@ const GLANCE: Duration = Duration::from_secs(10);
 const FRESH_FOR: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(600));
 /// A checkout that is being worked in is not measured again before this.
 const SIZE_GOOD_FOR: Duration = Duration::from_secs(300);
+/// For judging the branches of one repo, in several goes.
+const LONG_ENOUGH: Duration = Duration::from_secs(15);
 /// If quitting takes longer than this, the user is told why.
 const MOMENT: Duration = Duration::from_millis(300);
 
@@ -508,9 +510,14 @@ impl Shared {
     /// Read a repo and tell if anything about it is new, or in any case. With very
     /// many branches it takes more than one go to judge them all.
     fn read(&self, id: &Path, tell_anyway: bool) {
+        let start = Instant::now();
         let mut left = usize::MAX;
         while let Some(unknown) = self.read_once(id, tell_anyway).filter(|n| (1..left).contains(n)) {
             left = unknown;
+            // The others have to wait for the next time something happens there.
+            if start.elapsed() > LONG_ENOUGH {
+                return;
+            }
         }
     }
 
