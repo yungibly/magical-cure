@@ -703,115 +703,104 @@ const NAME: usize = 32;
 
 impl Cols {
     fn for_rows(app: &App, f: &Frame) -> Cols {
-        let Frame { x: left_edge, w, .. } = *f;
         let rows = &app.rows;
-        let longest = |f: &dyn Fn(&Item) -> usize| rows.iter().map(f).max().unwrap_or(0);
         let left = app.view == View::Left;
-        let full_name = longest(&|i| width(&i.name)).max(12);
-        let mut name = full_name.min(NAME);
-        let mut repo = longest(&|i| i.repo.as_deref().map_or(0, width)).min(20);
-        if left && app.world.repos.len() < 2 {
-            repo = 0;
-        }
-        let mut short = false;
+        let longest = |f: &dyn Fn(&Item) -> usize| rows.iter().map(f).max().unwrap_or(0);
         // A row where nothing runs can write on into the next column.
-        let reasons = |beside: usize, f: &dyn Fn(&str) -> usize| {
-            let rows = rows.iter().filter(|i| beside == 0 || running_width(app, i) > 0);
-            let reason = |i: &Item| f(&if beside > 0 { without_name(&i.reason) } else { Cow::from(&i.reason) });
+        let reasons = |beside: bool, short: bool| {
+            let rows = rows.iter().filter(|i| !beside || running_width(app, i) > 0);
+            let reason = |i: &Item| {
+                let text = if beside { without_name(&i.reason) } else { Cow::from(&i.reason) };
+                width(if short { shorter(&text) } else { &text })
+            };
             rows.map(reason).max().unwrap_or(0).clamp(16, 34)
         };
+        let full_name = longest(&|i| width(&i.name)).max(12);
         let full_running = if left { longest(&|i| running_width(app, i)).min(30) } else { 0 };
-        let full_reason = reasons(full_running, &width);
-        let mut reason = full_reason;
-        let mut running = full_running;
-        let mut cpu = if left { 0 } else { 4 };
-        let mut memory = longest(&|i| if i.memory >= MB { width(&bytes(i.memory)).max(6) } else { 0 });
-        let mut disk = if left { longest(&|i| width(&bytes(i.disk.unwrap_or(0)))).max(6) } else { 0 };
-        let mut age = 4;
-        let mut gap = 3;
-        let need = |name, repo, reason, running, cpu, memory, disk, age, gap| {
-            let texts = [name, repo, reason, running];
-            let numbers = [cpu, memory, disk, age];
-            let all: usize = texts.iter().sum::<usize>() + numbers.iter().sum::<usize>();
-            let text_gaps = texts.iter().filter(|w| **w > 0).count().saturating_sub(1) * gap;
-            all + text_gaps + numbers.iter().filter(|w| **w > 0).count() * 2
+        let full_repo = longest(&|i| i.repo.as_deref().map_or(0, width)).min(20);
+
+        // Four columns of text, four of numbers, and the space after a text.
+        let [name, repo, reason, running, cpu, memory, disk, age, gap]: [usize; 9] = std::array::from_fn(|i| i);
+        let mut w = [
+            full_name.min(NAME),
+            if left && app.world.repos.len() < 2 { 0 } else { full_repo },
+            reasons(full_running > 0, false),
+            full_running,
+            if left { 0 } else { 4 },
+            longest(&|i| if i.memory >= MB { width(&bytes(i.memory)).max(6) } else { 0 }),
+            if left { longest(&|i| width(&bytes(i.disk.unwrap_or(0)))).max(6) } else { 0 },
+            4,
+            3,
+        ];
+        let there = |cols: &[usize]| cols.iter().filter(|w| **w > 0).count();
+        let need = |w: &[usize; 9]| {
+            let gaps = (there(&w[..cpu]) - 1) * w[gap] + there(&w[cpu..gap]) * 2;
+            w[..gap].iter().sum::<usize>() + gaps
         };
         // A few long names do not take the room of everything else.
         let few_longer = |than: usize| rows.iter().filter(|i| width(&i.name) > than).count() * 4 <= rows.len();
-        // What gives way, in this order, until everything fits.
-        for concession in 0.. {
-            let over = need(name, repo, reason, running, cpu, memory, disk, age, gap).saturating_sub(w);
+        // What gives way until everything fits, in this order, and how much of it
+        // stays. Which of two agents it is depends on where it runs.
+        let (first, second) = if left { (repo, age) } else { (age, repo) };
+        let order = [
+            [(running, 20), (gap, 2), (reason, 34), (running, 15), (name, 22), (reason, 20), (first, 0)],
+            [(second, 0), (running, 0), (cpu, 0), (name, 20), (disk, 0), (memory, 0), (name, 0)],
+        ];
+        let mut short = false;
+        for (col, least) in order.into_iter().flatten() {
+            let over = need(&w).saturating_sub(f.w);
             if over == 0 {
                 break;
             }
-            match concession {
-                0 => running -= over.min(running.saturating_sub(20)),
-                1 => gap = 2,
-                2 => {
+            w[col] = match least {
+                // First, its last word goes.
+                34 => {
                     short = true;
-                    reason = reasons(running, &|r| width(shorter(r)));
+                    reasons(w[running] > 0, true)
                 }
-                3 => running -= over.min(running.saturating_sub(15)),
-                4 if few_longer(22) => name -= over.min(name.saturating_sub(22)),
-                5 => reason -= over.min(reason.saturating_sub(20)),
-                // Which of two agents it is depends on where it runs.
-                6 if left => repo = 0,
-                6 => age = 0,
-                7 if left => age = 0,
-                7 => repo = 0,
-                8 => running = 0,
-                9 => cpu = 0,
-                10 if few_longer(20) => name -= over.min(name.saturating_sub(20)),
-                11 => disk = 0,
-                12 => memory = 0,
-                4 | 10 => {}
-                _ => {
-                    name = name.saturating_sub(over);
-                    break;
-                }
-            }
+                0 if col != name => 0,
+                1.. if col == name && !few_longer(least) => w[col],
+                _ => w[col] - over.min(w[col].saturating_sub(least)),
+            };
         }
         // What is left over goes back to the texts first, then between the columns.
-        let mut spare = w.saturating_sub(need(name, repo, reason, running, cpu, memory, disk, age, gap));
-        let mut grow = |col: &mut usize, full: usize| {
-            let more = spare.min(full.saturating_sub(*col));
-            *col += more;
+        let mut spare = f.w.saturating_sub(need(&w));
+        let beside = w[running] > 0;
+        let full_reason = reasons(beside, false);
+        let full_running = if beside { full_running } else { 0 };
+        let full = [(reason, reasons(beside, true)), (running, full_running), (reason, full_reason), (name, full_name)];
+        for (col, full) in full {
+            let more = spare.min(full.saturating_sub(w[col]));
+            w[col] += more;
             spare -= more;
-        };
-        grow(&mut reason, reasons(running, &|r| width(shorter(r))));
-        if running > 0 {
-            grow(&mut running, full_running);
         }
-        let full_reason = reasons(running, &width);
-        grow(&mut reason, full_reason);
-        short &= reason < full_reason;
-        grow(&mut name, full_name);
-        let texts = 1 + usize::from(repo > 0) + usize::from(running > 0);
-        let gap = gap + (spare / texts).min(4);
-        let mut x = left_edge;
-        let mut text = |w: usize| {
-            let at = (x, w);
-            x += if w > 0 { w + gap } else { 0 };
-            (w > 0).then_some(at)
-        };
-        let name = text(name).unwrap_or((left_edge, 0));
-        let repo = text(repo);
-        let reason = text(reason).unwrap_or((left_edge, 0));
-        let running = text(running);
+        short &= w[reason] < full_reason;
+        let space = w[gap] + (spare / (there(&w[..cpu]) - 1)).min(4);
+
+        let mut at = [None; 8];
+        let mut x = f.x;
+        for col in (name..cpu).filter(|col| w[*col] > 0) {
+            at[col] = Some((x, w[col]));
+            x += w[col] + space;
+        }
         // Numbers stand at the right edge.
-        let mut end = left_edge + w;
-        let mut number = |w: usize| {
-            end -= w;
-            let at = (end, w);
-            end -= if w > 0 { 2 } else { 0 };
-            (w > 0).then_some(at)
-        };
-        let age = number(age);
-        let disk = number(disk);
-        let memory = number(memory);
-        let cpu = number(cpu);
-        let facts = repo.map_or(left_edge + 13, |(x, _)| x).clamp(left_edge + 13, left_edge + 30);
-        Cols { name, repo, reason, running, cpu, memory, disk, age, facts, short }
+        let mut end = f.x + f.w;
+        for col in (cpu..gap).rev().filter(|col| w[*col] > 0) {
+            at[col] = Some((end - w[col], w[col]));
+            end -= w[col] + 2;
+        }
+        Cols {
+            name: at[name].unwrap_or_default(),
+            repo: at[repo],
+            reason: at[reason].unwrap_or_default(),
+            running: at[running],
+            cpu: at[cpu],
+            memory: at[memory],
+            disk: at[disk],
+            age: at[age],
+            facts: at[repo].map_or(0, |(x, _)| x).clamp(f.x + 13, f.x + 30),
+            short,
+        }
     }
 }
 
