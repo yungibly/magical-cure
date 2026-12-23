@@ -5,12 +5,12 @@
 //! work that is only here, and every refusal says what to do instead.
 
 use crate::act;
-use crate::act::plan::Choices;
+use crate::act::plan::{capital, Choices};
 use crate::engine::{now, Backend, Engine};
-use crate::model::{Freed, Group, Item, Key, Kind, Landed, Plan, Policy, Repo, Unit, Update, What, World, Worktree};
+use crate::model::{Group, Item, Key, Kind, Landed, Plan, Policy, Repo, Step, Unit, Update, What, World, Worktree};
 use crate::scan::procs::Sampler;
 use crate::scan::repos::Scope;
-use crate::triage::{self, ago, amount, bytes, count, tilde};
+use crate::triage::{self, ago, amount, bytes, tilde};
 use crate::tui;
 use crate::tui::surface::{fit, width};
 use serde::Serialize;
@@ -730,8 +730,8 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
             stop.title
         )));
     }
-    let (disk, memory) = plan.steps.iter().fold((0, 0), |(d, m), s| (d + s.disk, m + s.memory));
-    let frees = |verb: &str| amount(disk, memory).map_or(String::new(), |a| format!(" It {verb} {a}."));
+    let t = plan.totals();
+    let frees = |verb: &str| amount(t.disk, t.memory).map_or(String::new(), |a| format!(" It {verb} {a}."));
     let warnings: String =
         doubts.iter().map(|d| format!("{}\n", paint.amber(&clean(d)))).collect();
     let steps = describe(&plan, paint);
@@ -764,26 +764,28 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
         }
     }
 
-    let mut done: Vec<Freed> = Vec::new();
+    let mut done = Plan::default();
     let mut failed = false;
     finish_the_step_first();
     act::run::run(&plan, &mut |update| {
         if matches!(update, Update::Clearing(_)) && ENDING.load(Ordering::Relaxed) {
-            print(&format!("{} The rest was not begun.\n", summary(&plan, &done)));
+            print(&format!("{} The rest was not begun.\n", summary(&done)));
             std::process::exit(1);
         }
         let Update::Cleared(outcome) = update else { return };
-        let name = clean(&outcome.name);
         match outcome.result {
             Ok(freed) => {
+                let steps = plan.steps.iter().filter(|s| s.key == outcome.key);
+                let steps = steps.map(|s| Step { disk: freed.disk, memory: freed.memory, ..s.clone() }).collect();
+                let one = Plan { steps, stays: vec![] };
                 if plan.steps.len() > 1 {
-                    print(&format!("{} {name}\n", if is_stop(&plan) { "stopped" } else { "cleared" }));
+                    print(&format!("{}\n", clean(&one.deeds(true))));
                 }
-                done.push(freed);
+                done.steps.extend(one.steps);
             }
             Err(why) => {
                 failed = true;
-                print(&format!("{name} is still there: {}\n", clean(&why)));
+                print(&format!("{} is still there: {}\n", clean(&outcome.name), clean(&why)));
             }
         }
     });
@@ -791,7 +793,7 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
         failed = true;
         print(&format!("{} stays: {}\n", clean(&stays.name), clean(&stays.why)));
     }
-    print(&format!("{}\n", summary(&plan, &done)));
+    print(&format!("{}\n", summary(&done)));
     Ok(i32::from(failed))
 }
 
@@ -811,28 +813,21 @@ fn finish_the_step_first() {
     }
 }
 
-fn is_stop(plan: &Plan) -> bool {
-    plan.steps.iter().all(|s| matches!(s.what, What::Stop))
-}
-
-/// `Cleared 3 things, which frees 1.2 GB of disk. cure undo brings them back.`
-fn summary(plan: &Plan, done: &[Freed]) -> String {
-    let what = match (plan.steps.as_slice(), done.len()) {
-        (_, 0) => return "Nothing was cleared.".into(),
-        ([step], 1) => clean(&step.name),
-        (_, n) if is_stop(plan) => count(n, "program", "programs"),
-        (_, n) => count(n, "thing", "things"),
-    };
-    let verb = if is_stop(plan) { "Stopped" } else { "Cleared" };
-    let (disk, memory) = done.iter().fold((0, 0), |(d, m), f| (d + f.disk, m + f.memory));
-    let frees = amount(disk, memory).map_or(String::new(), |a| format!(", which frees {a}"));
-    let undo = match done.iter().filter(|f| f.undoable).count() {
-        0 => "",
-        1 if done.len() == 1 => " `cure undo` brings it back.",
-        n if n == done.len() => " `cure undo` brings them back.",
+/// `Cleared 3 worktrees, which frees 1.2 GB of disk. cure undo brings them back.`
+fn summary(done: &Plan) -> String {
+    if done.steps.is_empty() {
+        return "Nothing was cleared.".into();
+    }
+    let t = done.totals();
+    let frees = amount(t.disk, t.memory).map_or(String::new(), |a| format!(", which frees {a}"));
+    let stopped = done.steps.iter().filter(|s| matches!(s.what, What::Stop)).count();
+    let undo = match (t.worktrees + t.branches, t.builds + stopped) {
+        (0, _) => "",
+        (1, 0) => " `cure undo` brings it back.",
+        (_, 0) => " `cure undo` brings them back.",
         _ => " `cure undo` brings back the worktrees and branches.",
     };
-    format!("{verb} {what}{frees}.{undo}")
+    format!("{}{frees}.{undo}", capital(&clean(&done.deeds(true))))
 }
 
 /// Pids of the programs this one was started from.

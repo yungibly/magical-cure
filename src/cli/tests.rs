@@ -325,21 +325,24 @@ c
 
 #[test]
 fn what_is_said_afterwards() {
-    let gone = |undoable| Freed { disk: 60 << 20, memory: 0, undoable };
-    let plan = |n: usize, what: &What| Plan {
-        steps: vec![step("a", what.clone(), vec![]); n],
-        stays: vec![],
+    let done = |steps: Vec<(&str, What)>| {
+        let stop = Stop { root: ProcId { pid: 13, start: 1 }, title: "vite :5173".into(), members: vec![] };
+        let sized = |(name, what)| Step { disk: 60 << 20, ..step(name, what, vec![stop.clone()]) };
+        summary(&Plan { steps: steps.into_iter().map(sized).collect(), stays: vec![] })
     };
-    let removal = What::DeleteBranches { repo: repo("shop"), branches: vec![] };
-    for (plan, done, said) in [
-        (plan(1, &removal), vec![gone(true)], "Cleared a, which frees 60 MB of disk. `cure undo` brings it back."),
-        (plan(2, &removal), vec![gone(true); 2], "Cleared 2 things, which frees 120 MB of disk. `cure undo` brings them back."),
-        (plan(3, &removal), vec![gone(true), gone(false)], "Cleared 2 things, which frees 120 MB of disk. `cure undo` brings back the worktrees and branches."),
-        (plan(1, &What::Stop), vec![Freed::default()], "Stopped a."),
-        (plan(2, &What::Stop), vec![Freed::default(); 2], "Stopped 2 programs."),
-        (plan(2, &removal), vec![], "Nothing was cleared."),
+    let removal = || What::RemoveWorktree { worktree: Box::new(worktree("a")), repo: repo("shop"), branch: None };
+    let builds = || What::DeleteBuilds { root: "/code/app".into(), dirs: vec![] };
+    for (steps, said) in [
+        (vec![], "Nothing was cleared."),
+        (vec![("a", removal())], "Cleared a, which frees 60 MB of disk. `cure undo` brings it back."),
+        (vec![("a", removal()), ("b", removal())], "Cleared 2 worktrees, which frees 120 MB of disk. `cure undo` brings them back."),
+        // It is still there.
+        (vec![("app", builds())], "Deleted the build files of app and stopped vite :5173, which frees 60 MB of disk."),
+        (vec![("a", removal()), ("vite :5173", What::Stop)],
+            "Cleared a and stopped vite :5173, which frees 120 MB of disk. `cure undo` brings back the worktrees and branches."),
+        (vec![("vite :5173", What::Stop); 2], "Stopped 2 programs, which frees 120 MB of disk."),
     ] {
-        assert_eq!(summary(&plan, &done), said);
+        assert_eq!(done(steps), said);
     }
 }
 
