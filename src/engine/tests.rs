@@ -88,14 +88,15 @@ impl Eyes for Arc<Made> {
             (repo, worktrees)
         })
     }
-    fn measure(&self, checkout: &Path, nested: &[PathBuf]) -> Disk {
+    fn measure(&self, checkout: &Path, worktrees: &[PathBuf]) -> Disk {
         assert!(!checkout.ends_with("b") || self.repos.lock().unwrap().len() == 1, "on purpose");
         let gate = self.measure_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.pass();
         }
         let build = BuildDir { path: checkout.join("target"), name: "target".into(), bytes: 30, touched: 1 };
-        Disk { total: 100 + nested.len() as u64, builds: vec![build], repos: vec![] }
+        let nested = worktrees.iter().filter(|w| *w != checkout && w.starts_with(checkout)).count();
+        Disk { total: 100 + nested as u64, builds: vec![build], repos: vec![] }
     }
     fn run(&self, plan: &Plan, send: &mut dyn FnMut(Update)) {
         for step in &plan.steps {

@@ -7,7 +7,7 @@
 use crate::act;
 use crate::act::plan::Choices;
 use crate::engine::{now, Backend, Engine};
-use crate::model::{Freed, Group, Item, Key, Kind, Landed, Plan, Policy, Repo, Unit, Update, What, World};
+use crate::model::{Freed, Group, Item, Key, Kind, Landed, Plan, Policy, Repo, Unit, Update, What, World, Worktree};
 use crate::scan::procs::Sampler;
 use crate::scan::repos::Scope;
 use crate::triage::{self, ago, amount, bytes, count, tilde};
@@ -167,7 +167,6 @@ impl Args {
         let mut args = args.into_iter().peekable();
         match args.peek().map(String::as_str) {
             Some("-V" | "--version") => return Ok(Args { command: "version", ..all }),
-            Some("-h" | "--help") => return Ok(Args { command: "help", ..all }),
             Some(first) => {
                 if let Some(command) = COMMANDS.iter().find(|c| **c == first) {
                     all.command = command;
@@ -424,7 +423,7 @@ fn table(world: &World, items: &[Item], room: usize, paint: Paint) -> String {
     }
     // The name gives way last.
     for (column, least) in [(RUNNING, 10), (REPO, 0), (RUNNING, 0), (REASON, 12), (NAME, 10)] {
-        let total: usize = GAP + wide.iter().filter(|w| **w > 0).map(|w| w + GAP).sum::<usize>() - GAP;
+        let total: usize = wide.iter().filter(|w| **w > 0).map(|w| w + GAP).sum();
         wide[column] = wide[column].saturating_sub(total.saturating_sub(room)).max(least.min(wide[column]));
         if column == REPO && total > room {
             wide[REPO] = 0;
@@ -456,9 +455,8 @@ fn table(world: &World, items: &[Item], room: usize, paint: Paint) -> String {
             }
             group = Some(item.group);
         }
-        let kept = item.group == Group::Kept
-            && matches!(&item.key, Key::Worktree(p) if world.worktree(p).is_some_and(|w| w.pin().is_some()));
-        out += if kept { "♡ " } else { "  " };
+        let pinned = matches!(&item.key, Key::Worktree(p) if world.worktree(p).is_some_and(|w| w.pin().is_some()));
+        out += if pinned { "♡ " } else { "  " };
         out += &line(cells, &|c, t| match c {
             NAME | RUNNING => t.into(),
             REASON if item.careful && item.group != Group::Kept => paint.amber(t),
@@ -600,13 +598,12 @@ fn screen(args: &Args) -> Result<i32, Fail> {
         }
         return list(args);
     }
-    let is_set = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0");
     let backend: Box<dyn Backend> = if args.demo {
         Box::new(crate::demo::Demo::from_env())
     } else {
         Box::new(Engine::new(args.scope()?))
     };
-    let calm = args.calm || is_set("CURE_CALM") || is_set("NO_COLOR");
+    let calm = args.calm || std::env::var("CURE_CALM").is_ok_and(|v| !v.is_empty() && v != "0");
     let options = tui::Options { policy: args.policy.clone(), calm };
     tui::run(backend, options).map_err(|e| (1, format!("The screen could not be shown: {e}.")))?;
     Ok(0)
@@ -614,7 +611,7 @@ fn screen(args: &Args) -> Result<i32, Fail> {
 
 fn list(args: &Args) -> Result<i32, Fail> {
     let scope = args.scope()?;
-    let world = looking(|| Engine::collect(scope));
+    let world = looking(|| Engine::collect(scope, true));
     let items = triage::items(&world, &args.policy);
     let shown = if args.all { triage::everything(&world, &args.policy) } else { items.clone() };
     if args.json {
@@ -642,7 +639,7 @@ fn list(args: &Args) -> Result<i32, Fail> {
 
 fn sweep(args: &Args) -> Result<i32, Fail> {
     let scope = args.scope()?;
-    let mut world = looking(|| Engine::collect_quick(scope));
+    let mut world = looking(|| Engine::collect(scope, false));
     let go = |world: &World| -> Vec<Item> {
         let mut items = triage::items(world, &args.policy);
         items.retain(|i| i.group == Group::CanGo);
@@ -653,7 +650,7 @@ fn sweep(args: &Args) -> Result<i32, Fail> {
         print(&format!("{}\n", triage::sentence(&world, &triage::items(&world, &args.policy))));
         return Ok(0);
     }
-    measure(&mut world, &items);
+    measure(&mut world, &items.iter().collect::<Vec<_>>());
     let items = go(&world);
     let plan = act::plan::clear(&world, &items.iter().collect::<Vec<_>>(), args.choices());
     carry_out(plan, args, &[])
@@ -683,11 +680,9 @@ fn clear(args: &Args) -> Result<i32, Fail> {
         return Err((2, refusal));
     }
     let doubts: Vec<String> = chosen.iter().flat_map(|i| doubts(&world, i, args.keep_branch)).collect();
-    let keys: Vec<Key> = chosen.iter().map(|i| i.key.clone()).collect();
-    let chosen: Vec<Item> = chosen.into_iter().cloned().collect();
     measure(&mut world, &chosen);
-    let rows = triage::everything(&world, &args.policy);
-    let items: Vec<&Item> = keys.iter().filter_map(|k| rows.iter().find(|r| r.key == *k)).collect();
+    let measured = triage::everything(&world, &args.policy);
+    let items: Vec<&Item> = chosen.iter().filter_map(|c| measured.iter().find(|r| r.key == c.key)).collect();
     carry_out(act::plan::clear(&world, &items, args.choices()), args, &doubts)
 }
 
@@ -738,32 +733,32 @@ fn stop(args: &Args) -> Result<i32, Fail> {
 fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
     let paint = Paint::here();
     let own = ancestors();
-    let mut members = plan.steps.iter().flat_map(|s| &s.stops).flat_map(|s| {
-        s.members.iter().chain([&s.root]).map(move |m| (m.pid, s.title.as_str()))
-    });
-    if let Some((_, title)) = members.find(|(pid, _)| own.contains(pid)) {
+    let mut stops = plan.steps.iter().flat_map(|s| &s.stops);
+    if let Some(stop) = stops.find(|s| s.members.iter().any(|m| own.contains(&m.pid))) {
         return Err((2, format!(
-            "This would stop {title}, which is where this command came from. Do it from another place."
+            "This would stop {}, which is where this command came from. Do it from another place.",
+            stop.title
         )));
     }
     let (disk, memory) = plan.steps.iter().fold((0, 0), |(d, m), s| (d + s.disk, m + s.memory));
     let frees = |verb: &str| amount(disk, memory).map_or(String::new(), |a| format!(" It {verb} {a}."));
     let warnings: String =
         doubts.iter().map(|d| format!("{}\n", paint.amber(&clean(d)))).collect();
+    let steps = describe(&plan, paint);
 
     if args.dry_run {
         let needs = if doubts.is_empty() { "" } else { " It needs --force." };
-        print(&format!("{}\n{warnings}Nothing was done.{}{needs}\n", describe(&plan, paint), frees("would free")));
+        print(&format!("{steps}\n{warnings}Nothing was done.{}{needs}\n", frees("would free")));
         return Ok(0);
     }
     if plan.steps.is_empty() {
-        print(&describe(&plan, paint));
+        print(&steps);
         return Err((1, "Nothing was done.".into()));
     }
     if !args.force && !(args.yes && doubts.is_empty()) {
         let can_ask = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         if args.yes || !can_ask {
-            print(&format!("{}\n{warnings}", describe(&plan, paint)));
+            print(&format!("{steps}\n{warnings}"));
             let (option, effect) = match (doubts.is_empty(), args.command) {
                 (true, _) => ("-y", "do it"),
                 (false, "stop") => ("--force", "stop it anyway"),
@@ -771,7 +766,7 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
             };
             return Err((2, format!("Nothing was done. Add {option} to {effect}.")));
         }
-        print(&format!("{}\n{warnings}{}{} [y/N] ", describe(&plan, paint), clean(&plan.headline()), frees("frees")));
+        print(&format!("{steps}\n{warnings}{}{} [y/N] ", clean(&plan.headline()), frees("frees")));
         let mut answer = String::new();
         let _ = std::io::stdin().lock().read_line(&mut answer);
         if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
@@ -886,14 +881,9 @@ fn doubts(world: &World, item: &Item, keep_branch: bool) -> Vec<String> {
                 return out;
             }
             // Commits are safe on a branch that stays.
-            let stays = keep_branch
-                && w.branch.is_some()
-                && matches!(w.landed, Landed::Open { .. })
-                && w.changes.is_empty()
-                && w.local_files.is_empty()
-                && w.midway.is_none()
-                && w.trouble.is_none();
-            if item.careful && !stays {
+            let landed = if keep_branch && w.branch.is_some() { Landed::Nothing } else { w.landed.clone() };
+            let is_safe = triage::work(&Worktree { landed, ..w.clone() }).is_none();
+            if item.careful && !is_safe {
                 out.push(format!("{} has work that is only here: {}.", item.name, item.reason));
             }
             if let Some(who) = triage::company(world, w) {
@@ -917,7 +907,7 @@ fn disturbs(unit: &Unit) -> Option<String> {
     Some(format!("{} is {why}.", unit.title()))
 }
 
-fn measure(world: &mut World, items: &[Item]) {
+fn measure(world: &mut World, items: &[&Item]) {
     let paths: Vec<PathBuf> = items
         .iter()
         .filter_map(|i| match &i.key {
@@ -937,7 +927,7 @@ fn look_for(words: &[String], sizes: bool) -> World {
         .map(|w| is_path(w).then(|| untilde(w).canonicalize().ok()).flatten().filter(|p| p.is_dir()))
         .collect();
     let scope = folders.map_or(Scope::Everywhere, Scope::Only);
-    looking(|| if sizes { Engine::collect(scope) } else { Engine::collect_quick(scope) })
+    looking(|| Engine::collect(scope, sizes))
 }
 
 fn is_path(word: &str) -> bool {
@@ -969,7 +959,7 @@ fn find<'a>(world: &World, rows: &'a [Item], word: &str) -> Vec<&'a Item> {
         found.extend(at(&path));
     }
     if let Ok(pid) = word.parse::<u32>() {
-        found.extend(units(world, rows, |u| u.members.iter().any(|m| m.id.pid == pid)));
+        found.extend(units(world, rows, |u| u.has(pid)));
     }
     found.sort_by(|a, b| a.key.cmp(&b.key));
     found.dedup_by(|a, b| a.key == b.key);

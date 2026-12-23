@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{BuildDir, Disk, Parent, ProcId, Stays, Step, Stop, Worktree};
+use crate::model::{BuildDir, Disk, Parent, ProcId, Stays, Step, Stop};
 use crate::triage::tests::{main_checkout, repo, unit, world, worktree, NOW};
 
 const WAIT: i64 = 9 * 3600;
