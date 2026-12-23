@@ -590,7 +590,9 @@ fn describe(plan: &Plan, paint: Paint) -> String {
 // ----------------------------------------------------------- the screen and ls
 
 fn screen(args: &Args) -> Result<i32, Fail> {
-    if !(std::io::stdout().is_terminal() && std::io::stdin().is_terminal()) {
+    // Agents often have a terminal that can show nothing but lines.
+    let is_dumb = std::env::var_os("TERM").is_none_or(|v| v.is_empty() || v == "dumb");
+    if is_dumb || !(std::io::stdout().is_terminal() && std::io::stdin().is_terminal()) {
         if args.demo {
             return Err((2, "The demo needs a terminal.".into()));
         }
