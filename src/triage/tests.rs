@@ -25,18 +25,11 @@ pub fn worktree(name: &str) -> Worktree {
         name: name.into(),
         branch: Some(format!("claude/{name}")),
         head: "a1b2c3".into(),
-        is_main: false,
         exists: true,
-        pinned: None,
         landed: Landed::Merged,
-        behind: 0,
-        changes: vec![],
-        commits: vec![],
-        local_files: vec![],
         touched: NOW - 2 * DAY,
-        disk: Some(Disk { total: 50 * MB, builds: vec![], repos: vec![] }),
-        midway: None,
-        trouble: None,
+        disk: Some(Disk { total: 50 * MB, ..Disk::default() }),
+        ..Worktree::default()
     }
 }
 

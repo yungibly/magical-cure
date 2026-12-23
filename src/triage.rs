@@ -1,7 +1,7 @@
 //! World -> rows. Pure: all judgement lives here, and all of it can be tested.
 
 use crate::model::{
-    is_in, BuildDir, Epoch, Group, Item, Key, Kind, Landed, Parent, Policy, ProcId, Repo, Unit, World,
+    is_in, Branch, BuildDir, Epoch, Group, Item, Key, Kind, Landed, Parent, Policy, ProcId, Repo, Unit, World,
     Worktree,
 };
 use std::cmp::Reverse;
@@ -43,7 +43,7 @@ pub fn item_of(world: &World, unit: &Unit) -> Item {
 
 /// Merged branches that can be deleted: not checked out anywhere, at rest for a
 /// day, and not one that the project keeps. Newest first.
-pub fn merged_branches(repo: &Repo, now: Epoch) -> Vec<&crate::model::Branch> {
+pub fn merged_branches(repo: &Repo, now: Epoch) -> Vec<&Branch> {
     let mut all: Vec<_> = repo
         .branches
         .iter()
@@ -173,7 +173,7 @@ impl<'a> Look<'a> {
     /// The heart of cure. Everything that could be lost, and every doubt, is
     /// checked before the last line, which is the only way into "Can go".
     fn judge(&self, w: &Worktree, company: Option<Company>, last: Epoch) -> Verdict {
-        let still = if self.is_quiet(last) { Group::Quiet } else { Group::InProgress };
+        let still = self.still(last);
         let not_yet = |reason: String, careful: bool| Verdict { group: still, reason, careful };
 
         if !w.exists {
@@ -258,8 +258,7 @@ impl<'a> Look<'a> {
             return Some(Company { who: "you are here".into(), is_agent: false, active: now });
         }
         if let Some(pid) = w.locked_by() {
-            let holds = |u: &&Unit| u.members.iter().any(|m| m.id.pid == pid);
-            if let Some(agent) = self.world.units.iter().find(holds) {
+            if let Some(agent) = self.world.units.iter().find(|u| u.has(pid)) {
                 let who = format!("{} is in it", agent.label);
                 return Some(Company { who, is_agent: true, active: agent.active });
             }
@@ -333,10 +332,9 @@ impl<'a> Look<'a> {
         let builds = w.disk.as_ref().map_or(0, |d| d.builds_total());
 
         let old = self.old_builds(w);
-        if let Some(disk) = w.disk.as_ref().filter(|_| old.is_some()) {
+        if let (Some(touched), Some(disk)) = (old, &w.disk) {
             let dirs = &disk.builds;
             let used = if dirs.iter().all(is_dependencies) { "used" } else { "built" };
-            let touched = old.unwrap_or(0);
             rows.push(Item {
                 key: Key::Builds(w.path.clone()),
                 group: Group::Quiet,
@@ -382,13 +380,11 @@ impl<'a> Look<'a> {
     /// When the build folders of a checkout were last built, if that is long ago
     /// and they are worth a row. All or none, because they are deleted together.
     fn old_builds(&self, w: &Worktree) -> Option<Epoch> {
-        let builds = &w.disk.as_ref()?.builds;
+        let disk = w.disk.as_ref()?;
+        let builds = &disk.builds;
         let last = builds.iter().map(|b| b.touched).max()?;
         let sure = builds.iter().all(|b| b.touched > 0);
-        if !sure || !self.is_quiet(last) {
-            return None;
-        }
-        if builds.iter().map(|b| b.bytes).sum::<u64>() < self.policy.builds_from {
+        if !sure || !self.is_quiet(last) || disk.builds_total() < self.policy.builds_from {
             return None;
         }
         // Dependencies are installed once and used every day: their age says
@@ -403,10 +399,7 @@ impl<'a> Look<'a> {
             // Might be running from there.
             Kind::Server | Kind::Build | Kind::Test | Kind::Service | Kind::Other => true,
         };
-        if self.units_in(w).iter().any(needs_them) {
-            return None;
-        }
-        Some(last)
+        (!self.units_in(w).iter().any(needs_them)).then_some(last)
     }
 
     fn branches_row(&self, repo: &Repo) -> Option<Item> {
@@ -457,14 +450,9 @@ impl<'a> Look<'a> {
             Kind::Shell | Kind::Editor | Kind::Service => None,
             _ if u.parent == Parent::Service => None,
             // It holds a conversation, and that may be the only copy.
-            Kind::Agent if self.is_quiet(u.active) => {
-                verdict(Group::Quiet, if u.cwd_gone { gone() } else { format!("idle in {}", self.place(u)) })
-            }
-            Kind::Agent => u.cwd_gone.then(|| Verdict {
-                group: Group::InProgress,
-                reason: gone(),
-                careful: false,
-            }),
+            Kind::Agent if u.cwd_gone => verdict(self.still(u.active), gone()),
+            Kind::Agent if self.is_quiet(u.active) => verdict(Group::Quiet, format!("idle in {}", self.place(u))),
+            Kind::Agent => None,
             // Some programs clean up their own folder and carry on.
             Kind::Other if u.cwd_gone && !orphan => None,
             // A test that is about to end the server it tried out.
@@ -512,6 +500,11 @@ impl<'a> Look<'a> {
 
     fn running_in(&self, w: &Worktree) -> Vec<&'a Unit> {
         self.units_in(w).iter().copied().filter(|u| u.kind != Kind::Shell).collect()
+    }
+
+    /// The group of what cannot go.
+    fn still(&self, last: Epoch) -> Group {
+        if self.is_quiet(last) { Group::Quiet } else { Group::InProgress }
     }
 
     fn is_quiet(&self, last: Epoch) -> bool {
@@ -567,9 +560,8 @@ impl<'a> Look<'a> {
             match r.group {
                 Group::CanGo if measured => -size_step(r.disk.unwrap_or(0) + r.memory),
                 Group::CanGo | Group::Kept => 0,
-                Group::Quiet if r.touched == 0 => i64::MAX,
+                Group::Quiet | Group::InProgress if r.touched == 0 => i64::MAX,
                 Group::Quiet => r.touched,
-                Group::InProgress if r.touched == 0 => i64::MAX,
                 Group::InProgress if age < HOUR => 0,
                 Group::InProgress if age < 6 * HOUR => 1,
                 Group::InProgress => 2 + age / DAY,
@@ -604,7 +596,7 @@ fn finished(landed: &Landed) -> Option<&'static str> {
 }
 
 /// What exists only in this worktree, or a doubt about that. None if it is clean.
-fn work(w: &Worktree) -> Option<String> {
+pub fn work(w: &Worktree) -> Option<String> {
     if let Some(trouble) = &w.trouble {
         return Some(format!("could not read it: {}", first_line(trouble)));
     }
@@ -726,23 +718,21 @@ pub fn running(world: &World, items: &[Item]) -> Vec<Row> {
                 "a service".into()
             } else {
                 let from = match u.parent {
-                    Parent::Agent(pid) if u.kind != Kind::Agent => world.units.iter().find(|a| {
-                        a.kind == Kind::Agent && a.members.iter().any(|m| m.id.pid == pid)
-                    }),
+                    Parent::Agent(pid) if u.kind != Kind::Agent => {
+                        world.units.iter().find(|a| a.kind == Kind::Agent && a.has(pid))
+                    }
                     _ => None,
                 };
                 let from = from.map(|agent| format!("started by {}", agent.label));
                 let idle = (idle >= 600).then(|| format!("idle {}", ago(idle)));
                 from.into_iter().chain(idle).collect::<Vec<_>>().join(", ")
             };
-            let place = match (home, &u.cwd) {
-                (Some(w), _) => look.name(w),
+            let place = match &u.cwd {
                 // The name of the worktree that was there.
-                (None, Some(cwd)) if u.cwd_gone => {
+                Some(cwd) if u.cwd_gone && home.is_none() => {
                     cwd.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
                 }
-                (None, Some(cwd)) => tilde(cwd),
-                (None, None) => String::new(),
+                _ => look.place(u),
             };
             Row {
                 id: u.root,
