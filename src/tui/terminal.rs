@@ -226,9 +226,9 @@ fn read_colours(bytes: &[u8]) -> (Colours, bool) {
     while i < bytes.len() {
         let rest = &bytes[i..];
         if rest.starts_with(b"\x1b]1") {
-            let end = rest.iter().position(|&b| b == 7).map(|n| (n, 1));
-            let end = end.or_else(|| rest.windows(2).position(|w| w == b"\x1b\\").map(|n| (n, 2)));
-            let Some((n, len)) = end else { break };
+            let bell = rest.iter().position(|&b| b == 7).map(|n| (n, 1));
+            let st = rest.windows(2).position(|w| w == b"\x1b\\").map(|n| (n, 2));
+            let Some((n, len)) = bell.into_iter().chain(st).min() else { break };
             let answer = String::from_utf8_lossy(&rest[2..n]);
             match answer.split_once(';') {
                 Some(("10", c)) => out.fg = parse_colour(c),

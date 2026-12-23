@@ -2,12 +2,13 @@
 //! and the time is told, so everything can be tested by feeding events.
 
 use super::magic::{Area, Magic};
-use super::standin::{self as triage, Choices};
+use super::standin::{self as plan, Choices};
 use super::surface::Surface;
 use super::view;
 use super::words::{self, Fact};
+use crate::triage;
 use crate::model::{
-    Epoch, Group, Item, Key, Outcome, Plan, Policy, ProcId, Restored, Unit, Update, World,
+    Epoch, Group, Item, Key, Outcome, Plan, Policy, ProcId, Restored, Step, Unit, Update, What, World,
 };
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -129,8 +130,12 @@ pub struct App {
     notice: Option<Notice>,
     pub run: Option<Run>,
     pub failures: BTreeMap<Key, String>,
-    /// Cleared rows, empty until the gap closes at this time.
-    leaving: Vec<(Key, f64)>,
+    /// Cleared rows that are turning into light.
+    leaving: Vec<Key>,
+    /// When the last of them began, and when their gaps close. All at once: a
+    /// list that jumps at every step cannot be looked at.
+    last_start: f64,
+    closes: f64,
     /// Cleared, but the world has not been read again yet.
     gone: BTreeSet<Key>,
     held: VecDeque<Update>,
@@ -148,6 +153,10 @@ pub struct App {
 const NOTICE: f64 = 9.0;
 /// Keys pressed right after it came up do not take it away.
 const NOTICE_LEAST: f64 = 1.2;
+/// Between two rows that turn into light.
+const WAVE: f64 = 0.07;
+/// How long a gap stays open for the next row to follow.
+const PAUSE: f64 = 0.6;
 
 impl App {
     pub fn new(world: World, policy: Policy, calm: bool, size: (usize, usize)) -> Self {
@@ -171,6 +180,8 @@ impl App {
             run: None,
             failures: BTreeMap::new(),
             leaving: Vec::new(),
+            last_start: 0.0,
+            closes: 0.0,
             gone: BTreeSet::new(),
             held: VecDeque::new(),
             undoable: None,
@@ -186,18 +197,29 @@ impl App {
 
     // ------------------------------------------------------------ for the view
 
-    /// The line next to the heart.
-    pub fn sentence(&self) -> String {
-        if let Some(n) = &self.notice {
-            return n.text.clone();
+    /// What stands next to the heart: the point of it, and the rest.
+    pub fn sentence(&self) -> (String, String) {
+        let text = if self.help {
+            let name = format!("cure {}", env!("CARGO_PKG_VERSION"));
+            return (name, "Clears up what coding agents leave behind.".into());
+        } else if let Some(n) = &self.notice {
+            n.text.clone()
+        } else if self.looking_again {
+            "Looking again…".into()
+        } else if self.view == View::Running && self.sheet.is_none() {
+            words::running_sentence(&self.rows, &self.world)
+        } else {
+            triage::sentence(&self.world, &self.still_here())
+        };
+        match text.split_once(". ") {
+            Some((first, rest)) => (format!("{first}."), rest.into()),
+            None => (text, String::new()),
         }
-        if self.looking_again {
-            return "Looking again.".into();
-        }
-        if self.view == View::Running && self.sheet.is_none() {
-            return words::running_sentence(&self.rows, &self.world);
-        }
-        triage::sentence(&self.world, &self.items)
+    }
+
+    /// What was cleared no longer counts, even while its light is still there.
+    fn still_here(&self) -> Vec<Item> {
+        self.items.iter().filter(|i| !self.is_leaving(&i.key)).cloned().collect()
     }
 
     pub fn is_open(&self, key: &Key) -> bool {
@@ -205,7 +227,7 @@ impl App {
     }
 
     pub fn is_leaving(&self, key: &Key) -> bool {
-        self.leaving.iter().any(|(k, _)| k == key)
+        self.leaving.contains(key)
     }
 
     pub fn is_on(&self, key: &Key) -> bool {
@@ -264,10 +286,12 @@ impl App {
     /// When the screen needs to be drawn again although nothing happens, in
     /// seconds from now.
     pub fn next_frame(&self) -> Option<f64> {
-        if self.magic.is_moving(self.time) || !self.leaving.is_empty() {
+        if self.magic.is_moving(self.time) {
             return Some(0.03);
         }
-        self.notice.as_ref().map(|n| (n.until - self.time).max(0.0))
+        let closes = (!self.leaving.is_empty()).then_some(self.closes);
+        let next = self.notice.as_ref().map(|n| n.until).into_iter().chain(closes).reduce(f64::min);
+        next.map(|t| (t - self.time).max(0.0))
     }
 
     /// Something is going on, so updates will come soon.
@@ -293,14 +317,10 @@ impl App {
             self.world.now = date;
             self.refresh();
         }
-        if self.leaving.iter().any(|(_, t)| time >= *t) {
-            let (stay, left) = std::mem::take(&mut self.leaving).into_iter().partition(|(_, t)| time < *t);
-            self.leaving = stay;
-            self.gone.extend(Vec::into_iter(left).map(|(k, _)| k));
-            if self.leaving.is_empty() {
-                for u in std::mem::take(&mut self.held) {
-                    self.update(u);
-                }
+        if !self.leaving.is_empty() && time >= self.closes {
+            self.gone.extend(std::mem::take(&mut self.leaving));
+            for u in std::mem::take(&mut self.held) {
+                self.update(u);
             }
             self.refresh();
         }
@@ -359,10 +379,12 @@ impl App {
         self.marks.remove(&key);
         match &outcome.result {
             Ok(_) => {
-                self.opened.remove(&key);
                 self.failures.remove(&key);
-                let closes = self.dissolve(&key).unwrap_or(self.time);
-                self.leaving.push((key, closes));
+                if self.run.as_ref().is_none_or(|r| r.removes(&key)) {
+                    self.opened.remove(&key);
+                    self.dissolve(&key);
+                    self.leaving.push(key);
+                }
             }
             Err(why) => {
                 self.failures.insert(key, why.clone());
@@ -376,19 +398,28 @@ impl App {
     }
 
     /// Hand the row, as it is on screen, to the magic.
-    fn dissolve(&mut self, key: &Key) -> Option<f64> {
+    fn dissolve(&mut self, key: &Key) {
+        self.closes = self.closes.max(self.time);
         let spot = Press::On(Spot::Row(key.clone()));
-        let hit = self.shown.hits.iter().find(|h| h.press == spot)?;
-        let s = self.shown.surface.as_ref()?;
+        let Some(hit) = self.shown.hits.iter().find(|h| h.press == spot) else { return };
+        let Some(s) = &self.shown.surface else { return };
         let cells = (hit.x..hit.x + hit.w).filter_map(|x| s.get(x, hit.y).copied()).collect();
-        Some(self.magic.dissolve(cells, hit.x, hit.y, self.time))
+        // What ends at the same moment goes one after the other.
+        let start = self.time.max(self.last_start + WAVE);
+        let gone = self.magic.dissolve(cells, hit.x, hit.y, start);
+        if gone > start {
+            self.last_start = start;
+            // Wait a little for the next one if there is one.
+            let more = self.run.as_ref().is_some_and(|r| !r.waiting.is_empty());
+            self.closes = gone + if more { PAUSE } else { 0.0 };
+        }
     }
 
     fn done(&mut self) {
         let Some(run) = self.run.take() else { return };
         let good = run.outcomes.iter().filter(|o| o.result.is_ok()).count();
         let failed = run.outcomes.len() - good;
-        if failed == 0 && good > 1 {
+        if failed == 0 && good >= 3 {
             if let Some(area) = self.shown.list {
                 self.magic.finish(area, self.time);
             }
@@ -433,8 +464,9 @@ impl App {
             self.opened.retain(|k| exists(k));
             self.failures.retain(|k, _| exists(k));
         }
-        let still: Vec<Item> = self.items.iter().filter(|i| !self.is_leaving(&i.key)).cloned().collect();
-        self.magic.set_level(if self.world.looking && still.is_empty() { 0.0 } else { triage::wellness(&still) }, self.time);
+        if !self.world.looking {
+            self.magic.set_level(triage::wellness(&self.still_here()), self.time);
+        }
         self.rows = match self.view {
             View::Left => self.items.clone(),
             View::Running => self.programs(),
@@ -450,15 +482,8 @@ impl App {
     }
 
     fn programs(&self) -> Vec<Item> {
-        use crate::model::Kind;
-        let mut units: Vec<&Unit> = self
-            .world
-            .units
-            .iter()
-            .filter(|u| u.kind != Kind::Shell && !self.gone.contains(&Key::Unit(u.root)))
-            .collect();
-        units.sort_by_key(|u| (std::cmp::Reverse(u.memory), u.root));
-        units.iter().map(|u| words::program(&self.world, u, &self.items)).collect()
+        let rows = triage::running(&self.world, &self.items).into_iter().map(words::program);
+        rows.filter(|i| !self.gone.contains(&i.key)).collect()
     }
 
     fn matches(&self, item: &Item, words: &[String]) -> bool {
@@ -491,13 +516,12 @@ impl App {
         let mut lines = Vec::new();
         let mut group = None;
         for (i, row) in self.rows.iter().enumerate() {
-            let title = if self.view == View::Running { Group::InProgress } else { row.group };
-            if group != Some(title) {
+            if group != Some(row.group) {
                 if group.is_some() {
                     lines.push(Line::Gap);
                 }
-                lines.push(Line::Title(title));
-                group = Some(title);
+                lines.push(Line::Title(row.group));
+                group = Some(row.group);
             }
             lines.push(Line::Row(i));
             if self.opened.contains(&row.key) && !self.is_leaving(&row.key) {
@@ -509,7 +533,7 @@ impl App {
                 let room = height.saturating_sub(3 + programs.len()).max(2);
                 lines.extend(words::facts(&self.world, row, room).into_iter().map(|f| Line::Fact(i, f)));
                 lines.extend(programs.into_iter().map(|p| Line::Program(i, p)));
-                let last = self.rows.get(i + 1).is_none_or(|n| self.view == View::Left && n.group != row.group);
+                let last = self.rows.get(i + 1).is_none_or(|n| n.group != row.group);
                 if !last {
                     lines.push(Line::Gap);
                 }
@@ -741,7 +765,7 @@ impl App {
             return Some(i.clone());
         }
         match key {
-            Key::Unit(id) => self.world.unit(*id).map(|u| words::program(&self.world, u, &self.items)),
+            Key::Unit(id) => self.world.unit(*id).map(|u| triage::item_of(&self.world, u)),
             _ => None,
         }
     }
@@ -817,7 +841,7 @@ impl App {
         let stopped: BTreeSet<ProcId> =
             items.iter().filter(|i| matches!(i.key, Key::Worktree(_))).flat_map(|i| i.running.clone()).collect();
         items.retain(|i| !matches!(i.key, Key::Unit(id) if stopped.contains(&id)));
-        triage::clear(&self.world, &items.iter().collect::<Vec<_>>(), choices)
+        plan::clear(&self.world, &items.iter().collect::<Vec<_>>(), choices)
     }
 
     fn ask_trim(&mut self) {
@@ -825,7 +849,7 @@ impl App {
         if self.is_running() {
             return;
         }
-        let plan = triage::trim(&self.world, &path);
+        let plan = plan::trim(&self.world, &path);
         if plan.steps.is_empty() {
             let measured = self.world.worktree(&path).is_some_and(|w| w.disk.is_some());
             self.say(if measured { "No build files in there." } else { "Still measuring that one." }, NOTICE);
@@ -850,6 +874,7 @@ impl App {
                 let waiting: BTreeSet<Key> = plan.steps.iter().map(|s| s.key.clone()).collect();
                 self.failures.retain(|k, _| !waiting.contains(k));
                 self.marks.retain(|k| !waiting.contains(k));
+                self.opened.retain(|k| !waiting.contains(k));
                 self.run = Some(Run { plan: plan.clone(), waiting, now: None, outcomes: Vec::new() });
                 self.settled = true;
                 self.refresh();
@@ -1058,7 +1083,6 @@ impl App {
 impl Sheet {
     /// Is there a branch that could stay?
     pub fn has_branches(&self) -> bool {
-        use crate::model::What;
         self.plan
             .steps
             .iter()
@@ -1067,6 +1091,12 @@ impl Sheet {
 }
 
 impl Run {
+    /// Will nothing be left of it? A main checkout only gets lighter.
+    fn removes(&self, key: &Key) -> bool {
+        let is_kept = |s: &Step| &s.key == key && matches!(s.what, What::DeleteBuilds { .. } | What::Stop);
+        !(matches!(key, Key::Worktree(_)) && self.plan.steps.iter().any(is_kept))
+    }
+
     pub fn is_waiting(&self, key: &Key) -> bool {
         self.waiting.contains(key)
     }

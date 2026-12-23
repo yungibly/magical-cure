@@ -1,10 +1,9 @@
 //! The words the screen puts together itself. See "Voice" in DESIGN.md.
 
-use super::standin::{ago, bytes};
+use crate::triage::{self, ago, bytes, tilde};
 use crate::model::{
     Group, Item, Key, Kind, Landed, Outcome, Parent, Plan, Restored, Step, Unit, What, World, Worktree,
 };
-use std::path::Path;
 
 /// How strongly a piece of text is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,15 +28,6 @@ pub fn count(n: usize, one: &str) -> String {
         1 => format!("1 {one}"),
         _ if one.ends_with("ch") || one.ends_with("ss") => format!("{n} {one}es"),
         _ => format!("{n} {one}s"),
-    }
-}
-
-/// `~/code/storefront`
-pub fn short_path(path: &Path) -> String {
-    let home = std::env::var_os("HOME").filter(|h| h.len() > 1);
-    match home.and_then(|h| path.strip_prefix(h).ok().map(|p| p.to_path_buf())) {
-        Some(p) => format!("~/{}", p.display()),
-        None => path.display().to_string(),
     }
 }
 
@@ -72,7 +62,7 @@ pub fn facts(world: &World, item: &Item, room: usize) -> Vec<Fact> {
                 branch += &format!(", {} behind {base}", count(w.behind, "commit"));
             }
             say("branch", branch, Tone::Soft);
-            say("folder", short_path(path), Tone::Soft);
+            say("folder", tilde(path), Tone::Soft);
             // What is left after the fixed lines is shared between commits and files.
             let lists = [!w.commits.is_empty(), !w.changes.is_empty()].iter().filter(|b| **b).count();
             let used = 2 + w.trouble.is_some() as usize + w.midway.is_some() as usize + !w.local_files.is_empty() as usize;
@@ -90,13 +80,13 @@ pub fn facts(world: &World, item: &Item, room: usize) -> Vec<Fact> {
         }
         Key::Branches(id) => {
             let Some(r) = world.repo(id) else { return out };
-            let done = r.branches.iter().filter(|b| b.landed.is_safe());
-            let names: Vec<_> = done.map(|b| b.name.clone()).collect();
+            let done = triage::merged_branches(r, world.now);
+            let names: Vec<_> = done.iter().map(|b| b.name.clone()).collect();
             listing("branches", names.len(), names.into_iter(), room.clamp(1, 16), &mut say);
         }
         Key::Builds(path) => {
             let Some(w) = world.worktree(path) else { return out };
-            say("folder", short_path(path), Tone::Soft);
+            say("folder", tilde(path), Tone::Soft);
             for (i, b) in w.disk.iter().flat_map(|d| &d.builds).take(room.max(2) - 1).enumerate() {
                 let age = if b.touched > 0 { format!(", last built {} ago", ago(world.now - b.touched)) } else { String::new() };
                 say(if i == 0 { "builds" } else { "" }, format!("{}, {}{age}", b.name, bytes(b.bytes)), Tone::Soft);
@@ -106,7 +96,7 @@ pub fn facts(world: &World, item: &Item, room: usize) -> Vec<Fact> {
             let Some(u) = world.unit(*id) else { return out };
             if let Some(c) = &u.cwd {
                 let gone = if u.cwd_gone { ", deleted" } else { "" };
-                say("folder", format!("{}{gone}", short_path(c)), Tone::Soft);
+                say("folder", format!("{}{gone}", tilde(c)), Tone::Soft);
             }
             if let Some(m) = u.members.first() {
                 say("command", m.cmdline.clone(), Tone::Soft);
@@ -141,53 +131,38 @@ fn listing(
     room: usize,
     say: &mut impl FnMut(&'static str, String, Tone),
 ) {
-    let known = names.len();
-    let shown = if total > room { room - 1 } else { known };
+    if room < 2 {
+        let all: Vec<_> = names.collect();
+        if !all.is_empty() {
+            say(label, all.join(", "), Tone::Soft);
+        }
+        return;
+    }
+    let shown = if total > room { room - 1 } else { names.len() };
     let mut label = label;
     for name in names.take(shown) {
         say(label, name, Tone::Soft);
         label = "";
     }
     if total > shown {
-        let text = if shown == 0 { total.to_string() } else { format!("and {} more", total - shown) };
-        say(label, text, if shown == 0 { Tone::Soft } else { Tone::Faint });
+        say(label, format!("and {} more", total - shown), Tone::Faint);
     }
 }
 
-/// A running program as a row, for the other view and for stopping one alone.
-pub fn program(world: &World, unit: &Unit, items: &[Item]) -> Item {
-    let home = home_of(world, unit);
-    let key = home.map(|w| Key::Worktree(w.path.clone()));
-    let around = key.and_then(|k| items.iter().find(|i| i.key == k));
-    let reason = if unit.cwd_gone {
-        "its folder is gone".into()
-    } else if unit.kind == Kind::Agent {
-        doing(world, unit)
-    } else if unit.kind == Kind::Service || unit.parent == Parent::Service {
-        "a service".into()
-    } else if around.is_some_and(|i| i.group == Group::CanGo) {
-        "its worktree can go".into()
-    } else if let Parent::Agent(pid) = unit.parent {
-        let agent = world.units.iter().find(|a| a.root.pid == pid);
-        format!("started by {}", agent.map_or("an agent", |a| a.label.as_str()))
-    } else if unit.parent == Parent::Nobody {
-        "left running".into()
-    } else {
-        String::new()
-    };
+/// A line of the other view, in the form the list knows. `left` programs make up
+/// the first group.
+pub fn program(row: triage::Row) -> Item {
     Item {
-        key: Key::Unit(unit.root),
-        group: Group::InProgress,
-        name: unit.title(),
-        repo: home.map(|w| w.name.clone()).or_else(|| {
-            unit.cwd.as_ref().and_then(|c| c.file_name()).map(|n| n.to_string_lossy().into_owned())
-        }),
-        reason,
+        key: Key::Unit(row.id),
+        group: if row.left { Group::CanGo } else { Group::InProgress },
+        name: row.title,
+        repo: Some(row.place),
+        reason: row.remark,
         careful: false,
-        running: vec![unit.root],
-        memory: unit.memory,
+        running: vec![row.id],
+        memory: row.memory,
         disk: None,
-        touched: unit.started,
+        touched: row.since,
     }
 }
 
@@ -248,9 +223,6 @@ pub fn deeds(plan: &Plan, world: &World) -> Vec<Fact> {
         (false, ..) => format!("{} and their branches", count(trees.len(), "worktree")),
     };
     say("removes", removes, Tone::Soft);
-    if !one {
-        say("", trees.join(", "), Tone::Faint);
-    }
     let mut label = "deletes";
     for step in &plan.steps {
         match &step.what {
@@ -286,7 +258,7 @@ pub fn deeds(plan: &Plan, world: &World) -> Vec<Fact> {
     if !(one && matches!(plan.steps[0].what, What::Stop)) {
         say(label, others.join(", "), Tone::Soft);
     } else if let Some(u) = all().next().and_then(|s| world.unit(s.root)) {
-        let place = u.cwd.as_ref().map(|c| format!(" in {}", short_path(c))).unwrap_or_default();
+        let place = u.cwd.as_ref().map(|c| format!(" in {}", tilde(c))).unwrap_or_default();
         say(label, format!("{}{place}", count(u.members.len(), "process")), Tone::Soft);
     }
     let mut label = "only here";
@@ -295,6 +267,9 @@ pub fn deeds(plan: &Plan, world: &World) -> Vec<Fact> {
             say(label, if one { k.clone() } else { format!("{}: {k}", step.name) }, Tone::Amber);
             label = "";
         }
+    }
+    if !one {
+        say("worktrees", trees.join(", "), Tone::Faint);
     }
     out
 }
@@ -318,7 +293,7 @@ pub fn comfort(plan: &Plan) -> &'static str {
     match plan.steps.iter().filter(|s| undoable(s)).count() {
         0 => "",
         _ if kept => "What is only here is kept for 30 days. u brings it back.",
-        _ => "u brings it back, for 30 days.",
+        _ => "Kept for 30 days. u brings it back.",
     }
 }
 
@@ -388,7 +363,7 @@ pub fn back_again(restored: &Restored) -> String {
 }
 
 /// Behind the name of a program in an opened row.
-pub fn about_program(world: &World, unit: &Unit) -> String {
+pub fn about_program(world: &World, unit: &Unit) -> Vec<String> {
     let mut parts = Vec::new();
     if unit.kind == Kind::Agent {
         parts.push(doing(world, unit));
@@ -400,7 +375,7 @@ pub fn about_program(world: &World, unit: &Unit) -> String {
         parts.push(count(unit.members.len(), "process"));
     }
     parts.push(format!("started {} ago", ago(world.now - unit.started)));
-    parts.join(", ")
+    parts
 }
 
 /// Next to the heart while looking at what is running.

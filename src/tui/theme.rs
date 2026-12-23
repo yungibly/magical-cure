@@ -29,6 +29,8 @@ pub struct Theme {
 
 const ROSE_DARK: Rgb = (226, 139, 160);
 const ROSE_LIGHT: Rgb = (170, 58, 92);
+/// The nearest of 256 colours would be salmon. These are what the heart uses.
+const ROSE_256: [Rgb; 2] = [(255, 135, 175), (215, 95, 135)];
 const AMBER_DARK: Rgb = (214, 170, 104);
 const AMBER_LIGHT: Rgb = (142, 88, 8);
 
@@ -59,7 +61,10 @@ impl Theme {
                 ..base
             },
             Depth::Ansi256 | Depth::True => {
-                let (rose, amber) = if light { (ROSE_LIGHT, AMBER_LIGHT) } else { (ROSE_DARK, AMBER_DARK) };
+                let (mut rose, amber) = if light { (ROSE_LIGHT, AMBER_LIGHT) } else { (ROSE_DARK, AMBER_DARK) };
+                if depth == Depth::Ansi256 {
+                    rose = ROSE_256[usize::from(light)];
+                }
                 // A little of the rose in the row under the cursor; just enough
                 // to be a different surface.
                 let row = snap(blend(blend(ground, fg, 0.075), rose, 0.05), depth);

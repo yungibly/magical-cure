@@ -6,6 +6,8 @@ mod pager;
 mod standin;
 pub mod surface;
 mod terminal;
+#[cfg(test)]
+mod tests;
 pub mod theme;
 pub mod view;
 mod words;

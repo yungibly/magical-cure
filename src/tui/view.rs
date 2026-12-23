@@ -2,10 +2,10 @@
 
 use super::app::{App, Hit, Line, Press, Shown, Spot, View};
 use super::magic::Area;
-use super::standin::{ago, bytes};
 use super::surface::{fit, width, Style, Surface};
 use super::theme::Theme;
 use super::words::{self, Tone};
+use crate::triage::{ago, bytes};
 use crate::model::{Group, Item, Key, Kind, Unit, What};
 use crossterm::event::KeyCode;
 
@@ -27,7 +27,9 @@ struct Frame {
     list_h: usize,
     /// First line of the keys or of the sheet.
     foot: usize,
+    /// Room for blank lines around the list, and in the sheet.
     roomy: bool,
+    airy: bool,
 }
 
 fn frame(app: &App) -> Frame {
@@ -37,14 +39,14 @@ fn frame(app: &App) -> Frame {
     let head = usize::from(rows >= 16);
     let list = head + 3 + 1;
     let end = rows - usize::from(roomy);
-    let foot_h = match &app.sheet {
+    let (foot_h, airy) = match &app.sheet {
         Some(_) => sheet_height(app, w, roomy),
-        None => 1,
+        None => (1, roomy),
     };
     let foot = end.saturating_sub(foot_h);
     let gap = 1 + usize::from(roomy && app.sheet.is_none());
     let list_h = foot.saturating_sub(list + gap);
-    Frame { w, head, list, list_h, foot, roomy }
+    Frame { w, head, list, list_h, foot, roomy, airy }
 }
 
 /// Lines of the list, its title line included.
@@ -73,13 +75,15 @@ pub fn draw(app: &App, theme: &Theme) -> Shown {
     } else {
         c.list(app, &f);
     }
-    if app.sheet.is_some() {
-        c.sheet(app, &f);
-    } else {
+    if app.sheet.is_none() {
         c.keys(app, &f);
     }
-    let list = Area { x: 0, y: f.list, w: (LEFT + f.w + 3).min(app.size.0), h: f.list_h };
+    // Light falls on everything but a question.
     app.magic.draw_effects(&mut c.s, theme, app.time);
+    if app.sheet.is_some() {
+        c.sheet(app, &f);
+    }
+    let list = Area { x: 0, y: f.list, w: (LEFT + f.w + 3).min(app.size.0), h: f.list_h };
     Shown {
         hits: c.hits,
         list: Some(list),
@@ -134,18 +138,17 @@ impl Canvas<'_> {
             w -= wide + 3;
         }
         // The first sentence is what matters; the rest explains it.
-        let sentence = app.sentence();
-        let (first, rest) = match sentence.split_once(". ") {
-            Some((a, b)) => (a.to_string() + ".", b.to_string()),
-            None => (sentence, String::new()),
-        };
-        let mut y = f.head;
-        for line in wrap(&first, w).into_iter().take(2) {
-            self.s.text(x, y, w, &line, self.t.text.bold());
+        let (first, rest) = app.sentence();
+        let first = wrap(&first, w);
+        let rest = wrap(&rest, w);
+        // A single line stands in the middle of the heart.
+        let mut y = f.head + usize::from(first.len() + rest.len() == 1);
+        for line in first.iter().take(2) {
+            self.s.text(x, y, w, line, self.t.text.bold());
             y += 1;
         }
-        for line in wrap(&rest, w).into_iter().take(f.head + 3 - y) {
-            self.sentence_line(x, y, w, &line);
+        for line in rest.iter().take((f.head + 3).saturating_sub(y)) {
+            self.sentence_line(x, y, w, line);
             y += 1;
         }
     }
@@ -184,7 +187,7 @@ impl Canvas<'_> {
                 Line::Title(_) if i + 1 == app.top + f.list_h - 1 => {}
                 Line::Title(g) => {
                     let style = if app.sheet.is_some() { self.t.faint } else { self.t.text };
-                    self.s.text(LEFT, y, f.w, title_of(*g), style.bold());
+                    self.s.text(LEFT, y, f.w, title_of(app.view, *g), style.bold());
                 }
                 Line::Row(r) => {
                     if let Some(item) = app.rows.get(*r) {
@@ -209,8 +212,13 @@ impl Canvas<'_> {
         }
         let below = app.lines.iter().skip(app.top + f.list_h - 1).filter(|l| matches!(l, Line::Row(_))).count();
         if below > 0 && app.sheet.is_none() {
-            let text = format!("{below} more below");
-            self.s.text(LEFT, f.list + f.list_h, f.w, &text, self.t.faint);
+            let (y, text) = (f.list + f.list_h, format!("{below} more below"));
+            if f.roomy {
+                self.s.text(LEFT, y, f.w, &text, self.t.faint);
+            } else {
+                // Right above the keys it would look like one of them.
+                self.s.text_right(LEFT, y, f.w, &text, self.t.faint);
+            }
         }
     }
 
@@ -218,14 +226,11 @@ impl Canvas<'_> {
     fn title(&mut self, app: &App, cols: &Cols, y: usize) {
         let above = app.lines[..(app.top + 1).min(app.lines.len())].iter().rev();
         let group = above.filter_map(|l| if let Line::Title(g) = l { Some(*g) } else { None }).next();
-        let title = match app.view {
-            View::Left => group.map_or("", title_of),
-            View::Running => "Running",
-        };
+        let title = group.map_or("", |g| title_of(app.view, g));
         let style = if app.sheet.is_some() { self.t.faint } else { self.t.text };
         self.s.text(LEFT, y, 20, title, style.bold());
         let faint = self.t.faint;
-        if let Some((x, w)) = cols.running.filter(|_| app.rows.iter().any(|r| !r.running.is_empty())) {
+        if let Some((x, w)) = cols.running {
             self.s.text(x, y, w, "running", faint);
         }
         for (col, name) in [(cols.cpu, "cpu"), (cols.memory, "memory"), (cols.disk, "disk"), (cols.age, cols.age_name)] {
@@ -263,7 +268,7 @@ impl Canvas<'_> {
             self.s.text(1, y, 1, "✦", t.rose);
         } else if is_pinned(app, &item.key) {
             self.s.text(1, y, 1, "♡", t.faint);
-        } else if let Some(u) = own_unit(app, item).filter(|u| u.kind == Kind::Agent) {
+        } else if let Some(u) = agent_of(app, item).filter(|_| cols.running.is_none()) {
             self.s.text(1, y, 1, "●", self.agent(app, u, aside));
         }
         let name = or_faint(t.text);
@@ -272,6 +277,8 @@ impl Canvas<'_> {
             self.s.text(x, y, w, repo, t.faint);
         }
         let (x, w) = cols.reason;
+        // A program does not say again that it runs.
+        let has_running = !item.running.is_empty() && !matches!(item.key, Key::Unit(_));
         if let Some(why) = app.failures.get(&item.key) {
             // Long, and more important than what else is on the row.
             self.s.text(x, y, LEFT + f.w - x, why, t.amber);
@@ -281,9 +288,12 @@ impl Canvas<'_> {
             self.s.text(x, y, w, "clearing", t.rose);
         } else {
             let style = if item.careful && item.group == Group::Quiet { t.amber } else { t.soft };
-            self.s.text(x, y, w, &cols.shorten(&item.reason), or_faint(style));
+            // With nothing running, there is room for more words.
+            let end = cols.running.filter(|_| !has_running).map(|(x, w)| x + w);
+            let text = if end.is_some() { &item.reason } else { cols.shorten(&item.reason) };
+            self.s.text(x, y, end.map_or(w, |end| end - x), text, or_faint(style));
         }
-        if let Some((x, w)) = cols.running {
+        if let Some((x, w)) = cols.running.filter(|_| has_running) {
             self.running(app, item, x, y, w, aside);
         }
         if let Some((x, w)) = cols.cpu {
@@ -372,9 +382,14 @@ impl Canvas<'_> {
         if u.kind == Kind::Agent {
             self.s.text(x, y, 1, "●", self.agent(app, u, false));
         }
-        let what = words::about_program(&app.world, u);
-        let from = x + used.max(16) + 2;
-        self.s.text(from, y, right.saturating_sub(from + 1), &what, t.faint);
+        // As much as fits, in whole pieces.
+        let mut at = x + if right > x + 60 { used.max(16) } else { used } + 2;
+        for (i, part) in words::about_program(&app.world, u).iter().enumerate() {
+            let text = if i > 0 { format!(", {part}") } else { part.clone() };
+            if at + width(&text) + 1 < right {
+                at += self.s.text(at, y, right - at, &text, t.faint);
+            }
+        }
         if let Some((x, w)) = cols.memory {
             self.number(x, y, w, &bytes(u.memory), false);
         }
@@ -446,8 +461,9 @@ impl Canvas<'_> {
     fn sheet(&mut self, app: &App, f: &Frame) {
         let Some(sheet) = &app.sheet else { return };
         let (x, t) = (LEFT, self.t);
-        let gap = usize::from(f.roomy);
+        let gap = usize::from(f.airy);
         let mut y = f.foot;
+        self.s.wipe(0, y, self.s.cols, self.s.rows - y);
         for col in 0..self.s.cols {
             self.s.put(col, y, '─', t.faint);
         }
@@ -472,7 +488,7 @@ impl Canvas<'_> {
         }
         let below = lines.len().saturating_sub(sheet.top + room);
         if below > 0 {
-            self.s.text_right(x, y - 1, f.w, &format!("{below} more below"), t.faint);
+            self.s.text_right(x, y, f.w, &format!("{below} more below"), t.faint);
         }
         let comfort = words::comfort(plan);
         if !comfort.is_empty() {
@@ -498,15 +514,16 @@ impl Canvas<'_> {
     }
 
     fn help(&mut self, f: &Frame) {
+        // The first half, then the second. Short enough for the smallest screen.
         const KEYS: [(&str, &str); 18] = [
-            ("up down", "move, also j k"),
-            ("enter", "open or close a row"),
+            ("↑ ↓", "move, also j k"),
+            ("enter", "open or close"),
             ("space", "mark"),
-            ("x", "clear what is marked, or this"),
-            ("s", "sweep everything that can go"),
+            ("x", "clear this, or the marked"),
+            ("s", "sweep all that can go"),
             ("u", "undo the last clearing"),
-            ("t", "delete the build files in it"),
-            ("p", "keep a worktree, or let it go"),
+            ("t", "delete its build files"),
+            ("p", "keep it, or let it go"),
             ("d", "show its diff"),
             ("y", "copy its path"),
             ("/", "search"),
@@ -514,17 +531,30 @@ impl Canvas<'_> {
             ("r", "look again"),
             ("q", "quit"),
             ("", ""),
-            ("✦", "marked, will be cleared"),
-            ("♡", "kept, never swept"),
+            ("✦", "marked"),
+            ("♡", "kept"),
             ("●", "a live agent"),
         ];
-        let half = KEYS.len().div_ceil(2);
-        let col = (f.w / 2).min(48);
+        const GROUPS: [(Group, &str); 4] = [
+            (Group::CanGo, "Nothing would be lost, and nobody is in there."),
+            (Group::Quiet, "Not touched for a week, but there is something in it."),
+            (Group::InProgress, "Recent work, or somebody is in there right now."),
+            (Group::Kept, "Pinned by you, and main checkouts. Never swept."),
+        ];
+        let half = KEYS.len() / 2;
+        let col = (f.w / 2).clamp(34, 46);
         for (i, (key, what)) in KEYS.iter().enumerate() {
             let (x, y) = (LEFT + i / half * col, f.list + i % half);
             if y < f.list + f.list_h {
-                self.s.text(x, y, 8, key, self.t.rose);
-                self.s.text(x + 9, y, col - 10, what, self.t.soft);
+                self.s.text(x, y, 6, key, self.t.rose);
+                self.s.text(x + 7, y, col - 8, what, self.t.soft);
+            }
+        }
+        let y = f.list + half + 1;
+        if y + GROUPS.len() <= f.list + f.list_h {
+            for (i, (group, what)) in GROUPS.iter().enumerate() {
+                self.s.text(LEFT, y + i, 14, title_of(View::Left, *group), self.t.text.bold());
+                self.s.text(LEFT + 14, y + i, f.w - 14, what, self.t.soft);
             }
         }
     }
@@ -548,22 +578,25 @@ fn sheet_lines(app: &App, w: usize) -> Vec<(&'static str, String, Tone)> {
 }
 
 /// Lines of the sheet apart from those.
-fn sheet_rest(app: &App, roomy: bool) -> usize {
+fn sheet_rest(app: &App, airy: bool) -> usize {
     let comfort = app.sheet.as_ref().is_some_and(|s| !words::comfort(&s.plan).is_empty());
-    3 + usize::from(comfort) + if roomy { 3 + usize::from(comfort) } else { 0 }
+    3 + usize::from(comfort) + if airy { 3 + usize::from(comfort) } else { 0 }
 }
 
-fn sheet_height(app: &App, w: usize, roomy: bool) -> usize {
+/// The height of the sheet, and whether there is room for blank lines in it.
+fn sheet_height(app: &App, w: usize, roomy: bool) -> (usize, bool) {
     // Something of the list stays in sight, more if there is room.
-    let most = app.size.1 - 5 - if roomy { 7 } else { 4 };
-    (sheet_rest(app, roomy) + sheet_lines(app, w).len()).min(most)
+    let most = app.size.1 - 5 - if roomy { 6 } else { 4 };
+    let lines = sheet_lines(app, w).len();
+    let full = sheet_rest(app, true) + lines;
+    if roomy && full <= most { (full, true) } else { ((sheet_rest(app, false) + lines).min(most), false) }
 }
 
 /// How many of the lines are seen at once.
 fn sheet_room(app: &App) -> usize {
     let f = frame(app);
     let end = app.size.1 - usize::from(f.roomy);
-    (end - f.foot).saturating_sub(sheet_rest(app, f.roomy))
+    (end - f.foot).saturating_sub(sheet_rest(app, f.airy))
 }
 
 /// How far the sheet can be scrolled.
@@ -590,19 +623,21 @@ fn hints(app: &App) -> Vec<Hint> {
     }
     let mut out = Vec::new();
     let marked = !app.marks.is_empty();
+    // One plan at a time.
+    let free = app.run.is_none();
     if let Some(item) = app.current() {
         let pinned = is_pinned(app, &item.key);
         let open = matches!(&app.spot, Some(Spot::Row(k)) if app.is_open(k));
         if !pinned {
             out.push(Hint("space", "mark", ch(' ')));
         }
-        if marked {
+        if marked && free {
             out.push(Hint("x", "clear marked", ch('x')));
-        } else if !pinned {
+        } else if !pinned && free {
             let word = if matches!(item.key, Key::Unit(_)) { "stop" } else { "clear" };
             out.push(Hint("x", word, ch('x')));
         }
-        if app.view == View::Left && app.sweepable() > 0 && !marked {
+        if app.view == View::Left && app.sweepable() > 0 && !marked && free {
             out.push(Hint("s", "sweep", ch('s')));
         }
         out.push(Hint("enter", if open { "close" } else { "open" }, KeyCode::Enter));
@@ -611,7 +646,7 @@ fn hints(app: &App) -> Vec<Hint> {
         }
     }
     out.push(Hint("tab", if app.view == View::Left { "running" } else { "worktrees" }, KeyCode::Tab));
-    if app.undoable.as_ref().is_some_and(|u| !u.is_empty()) {
+    if free && app.undoable.as_ref().is_some_and(|u| !u.is_empty()) {
         out.push(Hint("u", "undo", ch('u')));
     }
     if app.view == View::Left && app.has_diff() {
@@ -620,7 +655,7 @@ fn hints(app: &App) -> Vec<Hint> {
     if app.pinned() == Some(false) {
         out.push(Hint("p", "keep", ch('p')));
     }
-    if app.has_builds() {
+    if free && app.has_builds() {
         out.push(Hint("t", "trim", ch('t')));
     }
     out.push(Hint("?", "keys", ch('?')));
@@ -660,9 +695,16 @@ impl Cols {
             repo = 0;
         }
         let mut short = false;
-        let mut reason = longest(&|i| width(&i.reason)).min(34);
-        let mut running = if left { longest(&|i| running_width(app, i)).min(30) } else { 0 };
-        let (mut cpu, mut memory, mut disk, mut age) = (if left { 0 } else { 4 }, 7, if left { 7 } else { 0 }, 4);
+        // A row where nothing runs can write on into the next column.
+        let reasons = |f: &dyn Fn(&str) -> usize| rows.iter().filter(|i| !left || running_width(app, i) > 0).map(|i| f(&i.reason)).max().unwrap_or(0).max(16);
+        let full_reason = reasons(&width).min(34);
+        let mut reason = full_reason;
+        let full_running = if left { longest(&|i| running_width(app, i)).min(30) } else { 0 };
+        let mut running = full_running;
+        let mut cpu = if left { 0 } else { 4 };
+        let mut memory = longest(&|i| width(&bytes(i.memory))).max(6);
+        let mut disk = if left { longest(&|i| width(&bytes(i.disk.unwrap_or(0)))).max(6) } else { 0 };
+        let mut age = 4;
         let mut gap = 3;
         let need = |name, repo, reason, running, cpu, memory, disk, age, gap| {
             let texts = [name, repo, reason, running];
@@ -682,7 +724,7 @@ impl Cols {
                 1 => gap = 2,
                 2 => {
                     short = true;
-                    reason = longest(&|i| width(shorter(&i.reason))).min(34);
+                    reason = reasons(&|r| width(shorter(r))).min(34);
                 }
                 3 => running -= over.min(running.saturating_sub(15)),
                 4 => reason -= over.min(reason.saturating_sub(18)),
@@ -698,11 +740,20 @@ impl Cols {
                 }
             }
         }
-        // What is left over goes to long names first, then between the columns.
+        // What is left over goes back to the texts first, then between the columns.
         let mut spare = w.saturating_sub(need(name, repo, reason, running, cpu, memory, disk, age, gap));
-        let more = spare.min(full_name - full_name.min(name));
-        name += more;
-        spare -= more;
+        let mut grow = |col: &mut usize, full: usize| {
+            let more = spare.min(full.saturating_sub(*col));
+            *col += more;
+            spare -= more;
+        };
+        grow(&mut reason, reasons(&|r| width(shorter(r))).min(34));
+        if running > 0 {
+            grow(&mut running, full_running);
+        }
+        grow(&mut reason, full_reason);
+        short &= reason < full_reason;
+        grow(&mut name, full_name);
         let texts = 1 + usize::from(repo > 0) + usize::from(running > 0);
         let gap = gap + (spare / texts).min(4);
         let mut x = LEFT;
@@ -745,18 +796,23 @@ fn shorter(reason: &str) -> &str {
 }
 
 fn running_width(app: &App, item: &Item) -> usize {
+    if matches!(item.key, Key::Unit(_)) {
+        return 0;
+    }
     let titles = item.running.iter().filter_map(|id| app.world.unit(*id)).map(|u| width(&title_with_sign(u)) + 2);
     titles.sum::<usize>().saturating_sub(2)
 }
 
 // --------------------------------------------------------------------- pieces
 
-fn title_of(group: Group) -> &'static str {
-    match group {
-        Group::CanGo => "Can go",
-        Group::Quiet => "Gone quiet",
-        Group::InProgress => "In progress",
-        Group::Kept => "Kept",
+fn title_of(view: View, group: Group) -> &'static str {
+    match (view, group) {
+        (View::Running, Group::CanGo) => "Left behind",
+        (View::Running, _) => "In use",
+        (_, Group::CanGo) => "Can go",
+        (_, Group::Quiet) => "Gone quiet",
+        (_, Group::InProgress) => "In progress",
+        (_, Group::Kept) => "Kept",
     }
 }
 
@@ -778,9 +834,8 @@ fn is_chosen(app: &App, key: &Key) -> bool {
     asked || app.run.as_ref().is_some_and(|r| r.is_waiting(key))
 }
 
-/// The program that this row is about, if it is about one.
-fn own_unit<'a>(app: &'a App, item: &Item) -> Option<&'a Unit> {
-    if let Key::Unit(id) = item.key { app.world.unit(id) } else { None }
+fn agent_of<'a>(app: &'a App, item: &Item) -> Option<&'a Unit> {
+    item.running.iter().filter_map(|id| app.world.unit(*id)).find(|u| u.kind == Kind::Agent)
 }
 
 fn is_measurable(app: &App, key: &Key) -> bool {
