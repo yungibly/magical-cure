@@ -394,6 +394,10 @@ impl App {
             for u in std::mem::take(&mut self.held) {
                 self.update(u);
             }
+            // What was searched for has been cleared.
+            if !self.is_typing() && self.rows.iter().all(|r| self.gone.contains(&r.key)) {
+                self.search = None;
+            }
             self.refresh();
         }
     }
@@ -983,7 +987,7 @@ impl App {
         }
         let keys = self.swept();
         if keys.is_empty() {
-            self.say(if self.run.is_some() { "All of it is on its way." } else { "Nothing can go right now." }, NOTICE);
+            self.say(if self.run.is_some() { "All of it is on its way out." } else { "Nothing can go right now." }, NOTICE);
         } else {
             self.ask(keys);
         }

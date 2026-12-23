@@ -421,7 +421,7 @@ impl Canvas<'_> {
         } else if app.view == View::Running {
             ("No dev servers, no agents.".to_string(), "")
         } else if app.world.worktrees.iter().all(|w| w.is_main) {
-            ("There are no worktrees on this machine yet.".to_string(), "Once an agent makes some, they turn up here.")
+            ("No worktrees here yet.".to_string(), "Once an agent makes one, it turns up.")
         } else {
             return;
         };
@@ -489,7 +489,7 @@ impl Canvas<'_> {
         let memory = plan.steps.iter().map(|s| s.memory).sum();
         let mut back = amount(disk, memory).unwrap_or_default();
         if used + width(&back) + 3 > f.w {
-            back = back.replace(" of disk", "").replace(" of memory", "");
+            back = back.replace(" and ", ", ").replace(" of ", " ");
         }
         self.s.text_right(x, y, f.w, &back, t.soft);
         y += 1 + gap;
@@ -545,7 +545,7 @@ impl Canvas<'_> {
             ("s", "sweep all that can go"),
             ("u", "undo the last clearing"),
             ("t", "delete its build files"),
-            ("p", "keep it, or stop that"),
+            ("p", "keep it, or not"),
             ("d", "show its diff"),
             ("y", "copy its path"),
             ("/", "search"),

@@ -217,6 +217,15 @@ fn what_is_said_yes_to_during_a_plan_comes_after_it() {
 }
 
 #[test]
+fn a_search_ends_when_all_it_found_is_cleared() {
+    let mut s = Stage::usual();
+    s.press("/ p y r i enter x");
+    s.carry_out(&[]);
+    s.wait(1.0);
+    assert!(s.app.search.is_none() && s.app.rows.len() > 5, "{}", s.screen());
+}
+
+#[test]
 fn the_keys_stay_the_same_from_row_to_row() {
     let mut s = Stage::usual();
     let keys = |s: &Stage| s.screen().lines().rev().find(|l| l.contains("? keys")).unwrap().to_string();
