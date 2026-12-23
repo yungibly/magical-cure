@@ -400,6 +400,42 @@ fn what_runs_for_seconds_is_not_shown() {
 }
 
 #[test]
+fn a_shell_in_the_way_is_named_and_left_alone() {
+    let mut world = Demo::settled(Scene::Usual);
+    let cwd = world.worktrees.iter().find(|w| w.name == "invoice-pdf").map(|w| w.path.clone());
+    let mut shell = world.units[0].clone();
+    shell.root.pid = 99_999;
+    shell.kind = Kind::Shell;
+    shell.label = "zsh".into();
+    shell.cwd = cwd;
+    shell.ports.clear();
+    world.units.push(shell);
+    let mut s = Stage::new(world, (100, 40));
+    s.go_to("invoice-pdf");
+    s.press("x");
+    let screen = s.screen();
+    assert!(screen.contains("careful") && screen.contains("shell"), "{screen}");
+    assert!(!screen.contains("stops"), "{screen}");
+}
+
+#[test]
+fn nothing_is_claimed_before_all_repos_are_known() {
+    let ready = Demo::settled(Scene::Usual);
+    let (repo, all) = (ready.repos[0].clone(), ready.worktrees.clone());
+    let mut s = Stage::new(World { looking: true, repos: Vec::new(), worktrees: Vec::new(), ..ready.clone() }, (100, 40));
+    assert!(s.screen().contains("Looking around"));
+    assert!(s.screen().contains("vite :5199") && !s.screen().contains("pyright"), "{}", s.screen());
+    let bare = |w: &Worktree| Worktree { disk: None, ..w.clone() };
+    let mine: Vec<_> = all.iter().filter(|w| w.repo == repo.id).map(bare).collect();
+    s.update(Update::Repo(repo.clone(), mine.clone()));
+    s.update(Update::Looked);
+    let names = |s: &Stage| s.app.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+    let before = names(&s);
+    s.update(Update::Disk(mine[1].path.clone(), Disk { total: 9 << 30, builds: Vec::new() }));
+    assert_eq!(names(&s), before);
+}
+
+#[test]
 fn a_lock_an_agent_left_is_no_pin() {
     let mut world = Demo::settled(Scene::Usual);
     let w = world.worktrees.iter_mut().find(|w| w.name == "invoice-pdf").unwrap();

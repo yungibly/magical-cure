@@ -114,6 +114,8 @@ pub struct App {
     pub world: World,
     pub policy: Policy,
     pub size: (usize, usize),
+    /// Have all sizes been there once?
+    measured: bool,
     /// Now. The world is told once a minute, so that `3m` stands still.
     date: Epoch,
     pub view: View,
@@ -173,6 +175,8 @@ struct Placing {
 
 /// How long a gap stays open for the next row to follow.
 const PAUSE: f64 = 0.6;
+/// After so many seconds, rows are put in order even if some sizes are missing.
+const MEASURING: f64 = 10.0;
 /// Seconds a program has to run before it is shown.
 const BRIEF: Epoch = 10;
 
@@ -180,6 +184,7 @@ impl App {
     pub fn new(world: World, policy: Policy, calm: bool, size: (usize, usize)) -> Self {
         let mut app = App {
             date: world.now,
+            measured: false,
             world,
             policy,
             size,
@@ -502,15 +507,7 @@ impl App {
         let line = |app: &App| app.spot.as_ref().and_then(|s| app.line_of(s));
         let height_on_screen = line(self).map(|n| n as isize - self.top as isize);
         let old = self.spot.clone();
-        let all = triage::items(&self.world, &self.policy);
-        // Once the world agrees that it is gone, it may come back as something new.
-        self.gone.retain(|k| all.iter().any(|i| &i.key == k));
-        self.items = all.into_iter().filter(|i| !self.gone.contains(&i.key) && !self.is_brief(&i.key)).collect();
-        let mut items = std::mem::take(&mut self.items);
-        for item in &mut items {
-            item.running.retain(|id| !self.is_brief(&Key::Unit(*id)));
-        }
-        self.items = items;
+        self.items = self.items_to_show();
         if !self.world.looking {
             let world = &self.world;
             let items = &self.items;
@@ -539,6 +536,29 @@ impl App {
             self.top = line.saturating_add_signed(-from_top);
         }
         self.keep_in_sight();
+    }
+
+    /// What triage says, without what is not to be seen yet or any more.
+    fn items_to_show(&mut self) -> Vec<Item> {
+        let mut items = triage::items(&self.world, &self.policy);
+        // Once the world agrees that it is gone, it may come back as something new.
+        self.gone.retain(|k| items.iter().any(|i| &i.key == k));
+        // The repo of a program that seems to be on its own may not be here yet.
+        let is_early = |k: &Key| {
+            self.world.looking && matches!(k, Key::Unit(id) if self.world.unit(*id).is_some_and(|u| !u.cwd_gone))
+        };
+        items.retain(|i| !self.gone.contains(&i.key) && !self.is_brief(&i.key) && !is_early(&i.key));
+        for item in &mut items {
+            item.running.retain(|id| !self.is_brief(&Key::Unit(*id)));
+        }
+        // Triage puts what weighs most first. While the sizes come in, that would
+        // be a new order with each of them.
+        let missing = || self.world.worktrees.iter().any(|w| w.exists && w.disk.is_none());
+        self.measured |= self.time > MEASURING || !self.world.looking && !missing();
+        if !self.measured {
+            items.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.name.cmp(&b.name)));
+        }
+        items
     }
 
     fn programs(&self) -> Vec<Item> {
