@@ -563,13 +563,6 @@ pub fn start_of(pid: u32) -> Option<u64> {
 }
 
 #[cfg(test)]
-fn everything_below(ids: &[ProcId]) -> Vec<ProcId> {
-    let mut sampler = Sampler::new();
-    sampler.read_table();
-    sampler.below(ids, |_, _| true)
-}
-
-#[cfg(test)]
 mod tests {
     use super::live::Stage;
     use super::*;
@@ -581,6 +574,20 @@ mod tests {
             Slice::Service => Parent::Service,
             _ => Parent::Nobody,
         }
+    }
+
+    /// Also one that has nothing to do with what was started first any more.
+    #[test]
+    fn a_stage_leaves_nothing_behind() {
+        let stage = Stage::new();
+        let web = stage.folder("web");
+        stage.detach(&web, "(python3 @/serve.py &)");
+        stage.port(&web);
+        let (units, _) = Sampler::new().sample();
+        let id = units.iter().find(|u| u.cwd.as_deref() == Some(&web)).unwrap().root;
+        std::fs::remove_dir_all(&web).unwrap();
+        drop(stage);
+        assert!(!is_alive(id));
     }
 
     #[test]
