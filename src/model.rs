@@ -114,6 +114,26 @@ pub struct Worktree {
     pub trouble: Option<String>,
 }
 
+impl Worktree {
+    /// The reason, if a person has pinned it.
+    pub fn pin(&self) -> Option<&str> {
+        self.pinned.as_deref().filter(|_| self.locked_by().is_none())
+    }
+
+    /// Claude Code locks a worktree while an agent works in it, which need not
+    /// be the folder that it runs in: `claude agent a1b2 (pid 4711)`. If it is
+    /// killed, the lock stays. So this is no pin, but the pid of somebody who is
+    /// in there, if still alive.
+    pub fn locked_by(&self) -> Option<u32> {
+        let why = self.pinned.as_deref()?;
+        if !(why.starts_with("claude agent ") || why.starts_with("claude session ")) {
+            return None;
+        }
+        let pid = why.rsplit_once("(pid ")?.1;
+        pid.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     /// The two status letters of `git status --porcelain`, e.g. `" M"`, `"??"`.

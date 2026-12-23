@@ -120,7 +120,7 @@ impl<'a> Look<'a> {
             let home = home(self.world, unit);
             let around = home.and_then(|w| homes.get(&w.path)).copied();
             // A pin covers what runs in there: the demo needs its server.
-            let pinned = home.is_some_and(|w| w.pinned.is_some());
+            let pinned = home.is_some_and(|w| w.pin().is_some());
             let own = self
                 .alone(unit)
                 .filter(|v| !pinned && around.is_none_or(|group| v.group < group));
@@ -172,7 +172,7 @@ impl<'a> Look<'a> {
             return self.judge_missing(w, company, still);
         }
         let work = work(w);
-        if let Some(why) = &w.pinned {
+        if let Some(why) = w.pin() {
             let reason = if why.trim().is_empty() { "pinned".into() } else { first_line(why) };
             return Verdict { group: Group::Kept, reason, careful: work.is_some() };
         }
@@ -220,7 +220,7 @@ impl<'a> Look<'a> {
     fn judge_missing(&self, w: &Worktree, company: Option<Company>, still: Group) -> Verdict {
         let loose = !w.landed.is_safe() && w.branch.is_none();
         let gone = "folder is gone";
-        let (group, reason) = if let Some(why) = &w.pinned {
+        let (group, reason) = if let Some(why) = w.pin() {
             // Pinning is how git is told that a folder is on a disk that comes and goes.
             let why = first_line(why);
             (Group::Kept, if why.is_empty() { format!("pinned, {gone}") } else { format!("{why}, {gone}") })
@@ -247,6 +247,18 @@ impl<'a> Look<'a> {
         if here {
             return Some(Company { who: "you are here".into(), is_agent: false, active: now });
         }
+        if let Some(pid) = w.locked_by() {
+            let holds = |u: &&Unit| u.members.iter().any(|m| m.id.pid == pid);
+            if let Some(agent) = self.world.units.iter().find(holds) {
+                let who = format!("{} is in it", agent.label);
+                return Some(Company { who, is_agent: true, active: agent.active });
+            }
+            // We do not see everything, for example what runs in a container.
+            if now - w.touched < HOUR {
+                let who = "an agent has locked it".into();
+                return Some(Company { who, is_agent: true, active: w.touched });
+            }
+        }
         let rank = |u: &Unit| match u.kind {
             Kind::Agent => 0,
             Kind::Editor => 1,
@@ -259,12 +271,10 @@ impl<'a> Look<'a> {
         let who = match unit.kind {
             Kind::Agent => format!("{} is in it", unit.label),
             Kind::Editor => format!("{} has it open", unit.label),
-            Kind::Lsp => "an editor has it open".into(),
+            Kind::Lsp if unit.parent == Parent::Somebody => "an editor has it open".into(),
             Kind::Shell => "a shell is open in it".into(),
             Kind::Service => format!("{} runs in it", unit.label),
-            Kind::Server | Kind::Build | Kind::Test | Kind::Other => {
-                format!("{} is in use", unit.title())
-            }
+            _ => format!("{} is in use", unit.title()),
         };
         let active = users().map(|u| u.active).max().unwrap_or(0);
         Some(Company { who, is_agent: unit.kind == Kind::Agent, active })
@@ -300,7 +310,7 @@ impl<'a> Look<'a> {
         w.is_main
             || (w.landed == Landed::Base
                 && w.exists
-                && w.pinned.is_none()
+                && w.pin().is_none()
                 && work(w).is_none()
                 && self.world.repo(&w.repo).is_some_and(|r| r.bare))
     }
@@ -452,6 +462,8 @@ impl<'a> Look<'a> {
             }),
             // Some programs clean up their own folder and carry on.
             Kind::Other if u.cwd_gone && !orphan => None,
+            // A test that is about to end the server it tried out.
+            _ if u.cwd_gone && !orphan && self.world.now - u.started < 60 => None,
             _ if u.cwd_gone => verdict(Group::CanGo, gone()),
             Kind::Server | Kind::Lsp | Kind::Build | Kind::Test | Kind::Other => {
                 let patience = match u.kind {
@@ -559,7 +571,7 @@ impl<'a> Look<'a> {
 
 /// The worktree a program is in. A deleted folder below a main checkout was most
 /// likely a worktree of its own, so its programs do not count as the checkout's.
-fn home<'a>(world: &'a World, unit: &Unit) -> Option<&'a Worktree> {
+pub fn home<'a>(world: &'a World, unit: &Unit) -> Option<&'a Worktree> {
     world.home_of(unit).filter(|w| !(unit.cwd_gone && w.is_main))
 }
 
@@ -610,7 +622,8 @@ fn work(w: &Worktree) -> Option<String> {
     })
 }
 
-fn is_long_lived(branch: &str) -> bool {
+/// A branch that a project keeps although it is merged now and then.
+pub fn is_long_lived(branch: &str) -> bool {
     LONG_LIVED.contains(&branch) || branch.starts_with("release/") || branch.starts_with("release-")
 }
 
@@ -674,7 +687,7 @@ pub fn running(world: &World, items: &[Item]) -> Vec<Row> {
             let home = home(world, u);
             let around = home.and_then(|w| groups.get(&Key::Worktree(w.path.clone())));
             let own = groups.get(&Key::Unit(u.root)).filter(|g| **g != Group::InProgress);
-            let pinned = home.is_some_and(|w| w.pinned.is_some());
+            let pinned = home.is_some_and(|w| w.pin().is_some());
             let goes = around == Some(&Group::CanGo);
             let alone = !pinned && u.kind != Kind::Agent && look.alone(u).is_some();
             let left = goes || own.is_some() || alone;
