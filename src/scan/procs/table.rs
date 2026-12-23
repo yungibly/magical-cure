@@ -235,7 +235,7 @@ pub fn read(pid: u32, file: &str) -> Option<Vec<u8>> {
 }
 
 pub fn text(pid: u32, file: &str) -> Option<String> {
-    String::from_utf8(read(pid, file)?).ok()
+    Some(String::from_utf8_lossy(&read(pid, file)?).into_owned())
 }
 
 /// Read for every process each time, so it is worth doing without the extra

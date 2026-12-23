@@ -888,6 +888,17 @@ time.sleep(100)\"";
         assert!((64 << 20..90 << 20).contains(&unit.memory), "{} MB", unit.memory >> 20);
     }
 
+    /// The kernel cuts names after 15 bytes, also in the middle of a letter.
+    #[test]
+    fn a_name_that_is_cut_does_not_hide_the_memory() {
+        let stage = Stage::new();
+        let line = "exec -a vite python3 -c \"import time
+open('/proc/self/comm', 'w').write('\u{e9}' * 8); time.sleep(100)\"";
+        let id = stage.detach(&stage.dir, line);
+        let cut = |id: ProcId| stat_of(id).is_some_and(|s| s.comm.starts_with("\u{e9}"));
+        assert!(stage.unit(&mut Sampler::new(), id, |_| cut(id)).memory > 1 << 20);
+    }
+
     #[test]
     fn cure_does_not_show_itself() {
         let (units, machine) = Sampler::new().sample();
