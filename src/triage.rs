@@ -610,7 +610,8 @@ fn work(w: &Worktree) -> Option<String> {
     })
 }
 
-fn is_long_lived(branch: &str) -> bool {
+/// A branch that a project keeps although it is merged now and then.
+pub fn is_long_lived(branch: &str) -> bool {
     LONG_LIVED.contains(&branch) || branch.starts_with("release/") || branch.starts_with("release-")
 }
 

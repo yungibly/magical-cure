@@ -24,9 +24,9 @@ pub fn is_alive(id: ProcId) -> bool {
     todo!("procs")
 }
 
-/// Who is in a folder right now, or below it: the [`Unit::label`] of an agent,
-/// an editor or a shell, in this order.
-pub fn somebody_in(folder: &std::path::Path) -> Option<String> {
-    let _ = folder;
+/// Look again, right before acting: the name of an agent or editor that is at
+/// work in this folder or below it, leaving out the units in `known`.
+pub fn somebody_in(path: &std::path::Path, known: &[ProcId]) -> Option<String> {
+    let _ = (path, known);
     todo!("procs")
 }

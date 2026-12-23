@@ -122,7 +122,10 @@ fn each_folder(
 fn writable(dir: &Path) -> bool {
     let Ok(name) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
     // SAFETY: `name` is a valid C string that outlives the call.
-    unsafe { libc::access(name.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    let answer = unsafe {
+        libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS)
+    };
+    answer == 0
 }
 
 /// Where something else is mounted in `folder`, or on it. Deleting would go

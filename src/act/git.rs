@@ -128,6 +128,12 @@ impl Git {
         Ok(String::from_utf8_lossy(&out).trim_end_matches('\n').to_owned())
     }
 
+    /// Its output as one path.
+    pub fn path(self) -> Result<PathBuf, String> {
+        let out = self.run()?;
+        Ok(path(out.strip_suffix(b"\n").unwrap_or(&out)))
+    }
+
     /// Its output as NUL-separated paths.
     pub fn paths(self) -> Result<Vec<PathBuf>, String> {
         Ok(self.run()?.split(|b| *b == 0).filter(|p| !p.is_empty()).map(path).collect())
