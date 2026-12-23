@@ -614,12 +614,10 @@ mod tests {
         let mut sampler = Sampler::new();
         assert!(!stage.unit(&mut sampler, id, |u| u.label == "vite").cwd_gone);
         std::fs::remove_dir_all(&web).unwrap();
-        let (units, _) = sampler.sample();
-        let unit = units.iter().find(|u| u.root == id).unwrap();
+        let unit = stage.unit(&mut sampler, id, |_| true);
         assert_eq!((unit.cwd.as_deref(), unit.cwd_gone), (Some(web.as_path()), true));
         std::fs::create_dir(&web).unwrap();
-        let (units, _) = sampler.sample();
-        let unit = units.iter().find(|u| u.root == id).unwrap();
+        let unit = stage.unit(&mut sampler, id, |_| true);
         assert_eq!((unit.cwd.as_deref(), unit.cwd_gone), (Some(web.as_path()), false));
     }
 
@@ -911,34 +909,6 @@ open('/proc/self/comm', 'w').write('\u{e9}' * 8); time.sleep(100)\"";
             }
         }
         assert!(machine.mem_total > machine.mem_used && machine.mem_used > 0);
-    }
-
-    /// For people: `cargo test -- --ignored --nocapture everything`
-    #[test]
-    #[ignore = "prints what runs on this machine"]
-    fn everything() {
-        let mut sampler = Sampler::new();
-        for _ in 0..2 {
-            let start = Instant::now();
-            sampler.sample();
-            println!("{} processes in {:?}", sampler.table.len(), start.elapsed());
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        for u in sampler.sample().0 {
-            let cwd = u.cwd.as_deref().unwrap_or(Path::new("?")).display();
-            let gone = if u.cwd_gone { " (gone)" } else { "" };
-            println!(
-                "\n{} {:?} {:?}, {} MB, {:.1}%, in {cwd}{gone}",
-                u.title(),
-                u.kind,
-                u.parent,
-                u.memory >> 20,
-                u.cpu
-            );
-            for m in u.members {
-                println!("  {:>7} {:>5} MB  {}  {:.100}", m.id.pid, m.memory >> 20, m.name, m.cmdline);
-            }
-        }
     }
 
     /// For people: `cargo test --release -- --ignored --nocapture cost`
