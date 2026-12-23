@@ -136,7 +136,10 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
 /// The arguments, or the words of the title that was written over them.
 fn words(args: &[String]) -> Vec<&str> {
     match args {
-        [title] if title.contains(' ') && !title.starts_with('/') => title.split_ascii_whitespace().collect(),
+        // A path may have blanks in it. Chrome writes one with arguments.
+        [title] if title.contains(' ') && (!title.starts_with('/') || title.contains(" --")) => {
+            title.split_ascii_whitespace().collect()
+        }
         _ => args.iter().map(String::as_str).collect(),
     }
 }
@@ -1003,6 +1006,9 @@ mod tests {
         assert_eq!(title("/usr/bin/node", "npm run dev").role, Role::Launcher);
         assert_eq!(title("/usr/bin/node", "npm exec @upstash/context7-mcp").role, Role::Launcher);
         assert_eq!(title("/usr/bin/node", "claude").role, Role::Agent);
+        let chrome = "/opt/google/chrome/chrome";
+        assert_eq!(title(chrome, "/opt/google/chrome/chrome --type=renderer --lang=en").role, Role::Part);
+        assert_eq!(title("/w/my shop/api", "/w/my shop/api").label, "api");
     }
 
     #[test]
