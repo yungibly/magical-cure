@@ -5,15 +5,17 @@
 //! in the order they became true.
 
 use crate::act;
-use crate::model::{Disk, Epoch, Key, Machine, Plan, Repo, Unit, Update, What, World, Worktree};
+use crate::model::{Disk, Epoch, Key, Landed, Machine, Plan, Repo, Unit, Update, What, World, Worktree};
 use crate::scan;
 use crate::scan::repos::Scope;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What the screen talks to. The real one is [`Engine`], the pretend one
@@ -48,12 +50,13 @@ const GLANCE: Duration = Duration::from_secs(30);
 const FRESH_FOR: Duration = Duration::from_secs(600);
 /// A checkout that is being worked in is not measured again before this.
 const SIZE_GOOD_FOR: Duration = Duration::from_secs(300);
-/// How long quitting waits for a plan that is being carried out.
-const LAST_STEP: Duration = Duration::from_secs(5);
+/// If quitting takes longer than this, the user is told why.
+const MOMENT: Duration = Duration::from_millis(300);
 
 pub struct Engine {
     shared: Arc<Shared>,
     updates: Receiver<Update>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl Engine {
@@ -93,11 +96,11 @@ impl Engine {
         } else {
             jobs.extend([Shared::measure_in_the_background as fn(&Shared); 2]);
         }
-        for job in jobs {
+        let start = |job: fn(&Shared)| {
             let shared = shared.clone();
-            thread::spawn(move || job(&shared));
-        }
-        Engine { shared, updates }
+            thread::spawn(move || job(&shared))
+        };
+        Engine { threads: jobs.into_iter().map(start).collect(), shared, updates }
     }
 
     fn settle(mut self, sizes: bool) -> World {
@@ -131,6 +134,9 @@ impl Backend for Engine {
     }
 
     fn next(&mut self, patience: Duration) -> Option<Update> {
+        // They only end when we do. An old picture that looks like a new one
+        // would be worse than none.
+        assert!(!self.threads.iter().any(JoinHandle::is_finished), "a part of cure has stopped working");
         self.updates.recv_timeout(patience).ok()
     }
 
@@ -150,7 +156,9 @@ impl Backend for Engine {
             repos.sort();
             repos.dedup();
             for id in repos {
-                shared.read(id, false);
+                if !shared.lock().quit {
+                    shared.read(id, false);
+                }
             }
         });
     }
@@ -190,9 +198,12 @@ impl Engine {
         shared.changed.notify_all();
         thread::spawn(move || {
             let turn = shared.acting.lock().unwrap_or_else(PoisonError::into_inner);
-            work(&shared);
+            let stumbled = catch_unwind(AssertUnwindSafe(|| work(&shared))).is_err();
             drop(turn);
             let mut state = shared.lock();
+            if stumbled {
+                state.tell(Update::Done);
+            }
             state.acting -= 1;
             state.sample_now = true;
             shared.changed.notify_all();
@@ -201,13 +212,19 @@ impl Engine {
 }
 
 impl Drop for Engine {
-    /// The threads see `quit` when they next look up. Nobody waits for them,
-    /// except that a removal is not cut off in the middle if it can be helped.
+    /// The threads see `quit` when they next look up. Nobody waits for them, but
+    /// a removal is not cut off in the middle, however long it takes.
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         state.quit = true;
         self.shared.changed.notify_all();
-        let _ = self.shared.changed.wait_timeout_while(state, LAST_STEP, |s| s.acting > 0);
+        let wait = self.shared.changed.wait_timeout_while(state, MOMENT, |s| s.acting > 0);
+        let (state, _) = wait.unwrap_or_else(PoisonError::into_inner);
+        if state.acting > 0 {
+            // The screen is gone by now, and perhaps the terminal as well.
+            let _ = writeln!(std::io::stderr(), "One moment, cure finishes what it has begun.");
+        }
+        drop(self.shared.changed.wait_while(state, |s| s.acting > 0));
     }
 }
 
@@ -486,8 +503,18 @@ impl Shared {
         }
     }
 
-    /// Read a repo and tell if anything about it is new, or in any case.
+    /// Read a repo and tell if anything about it is new, or in any case. With very
+    /// many branches it takes more than one go to judge them all.
     fn read(&self, id: &Path, tell_anyway: bool) {
+        let mut left = usize::MAX;
+        while let Some(unknown) = self.read_once(id, tell_anyway).filter(|n| (1..left).contains(n)) {
+            left = unknown;
+        }
+    }
+
+    /// Returns how many branches are still unknown. None if there is no use in
+    /// going on.
+    fn read_once(&self, id: &Path, tell_anyway: bool) -> Option<usize> {
         let reading = {
             let mut state = self.lock();
             state.readings += 1;
@@ -495,20 +522,22 @@ impl Shared {
         };
         let traces = traces(id);
         let start = Instant::now();
-        let seen = self.eyes.inspect(id, now());
+        // Trouble in one repo must not cost us the others.
+        let seen = catch_unwind(AssertUnwindSafe(|| self.eyes.inspect(id, now()))).ok()?;
 
         let mut state = self.lock();
         let newest = state.newest.entry(id.into()).or_default();
         if *newest > reading {
-            return;
+            return None;
         }
         *newest = reading;
         let Some((repo, worktrees)) = seen else {
             if state.repos.remove(id).is_some() {
                 state.tell(Update::RepoGone(id.into()));
             }
-            return;
+            return None;
         };
+        let unknown = repo.branches.iter().filter(|b| b.landed == Landed::Unknown).count();
         let known = Known { repo, worktrees, traces, read: Instant::now(), took: start.elapsed() };
         let old = state.repos.get(id);
         let is_news = tell_anyway
@@ -534,6 +563,7 @@ impl Shared {
             state.tell_repo(id);
             self.changed.notify_all();
         }
+        (!state.quit).then_some(unknown)
     }
 
     /// Read again what has changed, or probably has. Costs next to nothing if
@@ -554,11 +584,12 @@ impl Shared {
                         known.worktrees.iter().any(|w| c.starts_with(&w.path))
                     })
                 });
-                // A repo that takes long to read is read less often: under 1% of the time.
-                (known.traces, lively, known.read.elapsed(), known.took * 100)
+                // A repo that takes long to read is read less often: 1% of the time if
+                // only something may have changed, 5% if it has.
+                (known.traces, lively, known.read.elapsed(), known.took * 20)
             };
-            let due = lively || age > FRESH_FOR;
-            if (now || age > rest) && (due || traces(&id) != old) {
+            let due = (lively || age > FRESH_FOR) && (now || age > rest * 5);
+            if due || ((now || age > rest) && traces(&id) != old) {
                 self.read(&id, false);
             }
         }
@@ -617,7 +648,8 @@ impl Shared {
                 (checkout, nested)
             };
             let start = Instant::now();
-            let disk = self.eyes.measure(&checkout.path, &nested);
+            let measure = || self.eyes.measure(&checkout.path, &nested);
+            let disk = catch_unwind(AssertUnwindSafe(measure)).unwrap_or_default();
 
             let mut state = self.lock();
             // Not if it was removed, or its builds deleted, in the meantime.
@@ -642,6 +674,15 @@ impl Shared {
     /// Pass on what a plan reports, and what follows from it without looking.
     fn pass_on(&self, plan: &Plan, update: Update) {
         let mut state = self.lock();
+        if state.quit && matches!(update, Update::Clearing(_)) {
+            // The step before is complete, and this one must not begin any more.
+            state.acting = 0;
+            self.changed.notify_all();
+            drop(state);
+            loop {
+                thread::park();
+            }
+        }
         let done = match &update {
             Update::Cleared(outcome) if outcome.result.is_ok() => Some(outcome.key.clone()),
             _ => None,

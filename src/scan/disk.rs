@@ -7,6 +7,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -182,7 +183,8 @@ impl Walk<'_> {
             if let Some(folder) = todo.0.pop() {
                 todo.1 += 1;
                 drop(todo);
-                let mut inner = self.look(folder, &mut tally);
+                // The others wait for this one, whatever happens to it.
+                let mut inner = catch_unwind(AssertUnwindSafe(|| self.look(folder, &mut tally))).unwrap_or_default();
                 todo = self.todo.lock().unwrap();
                 todo.0.append(&mut inner);
                 todo.1 -= 1;

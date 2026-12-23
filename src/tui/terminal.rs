@@ -109,6 +109,8 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         restore();
+        // From here on ctrl+c means now, even if we are still finishing something.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
     }
 }
 

@@ -1,7 +1,7 @@
 //! The engine on a made-up machine. The gates make the bad moments happen on purpose.
 
 use super::*;
-use crate::model::{BuildDir, Freed, Kind, Landed, Outcome, Step};
+use crate::model::{Branch, BuildDir, Freed, Kind, Landed, Outcome, Step};
 use crate::triage::tests::{main_checkout, repo, unit, worktree};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -40,6 +40,7 @@ struct Made {
     inspect_gate: Mutex<Option<Arc<Gate>>>,
     discover_gate: Mutex<Option<Arc<Gate>>>,
     measure_gate: Mutex<Option<Arc<Gate>>>,
+    step_gate: Mutex<Option<Arc<Gate>>>,
 }
 
 impl Eyes for Arc<Made> {
@@ -70,6 +71,7 @@ impl Eyes for Arc<Made> {
     }
     fn inspect(&self, id: &Path, _: Epoch) -> Option<(Repo, Vec<Worktree>)> {
         self.inspected.fetch_add(1, SeqCst);
+        assert!(!id.starts_with("/code/cursed"), "on purpose");
         let seen = self.repos.lock().unwrap().iter().find(|(r, _)| r.id == id).cloned();
         let gate = self.inspect_gate.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -77,10 +79,17 @@ impl Eyes for Arc<Made> {
         }
         seen.map(|(repo, mut worktrees)| {
             worktrees.iter_mut().for_each(|w| w.disk = None);
+            // Each time it gets to know one more branch.
+            for (repo, _) in self.repos.lock().unwrap().iter_mut().filter(|(r, _)| r.id == id) {
+                if let Some(b) = repo.branches.iter_mut().find(|b| b.landed == Landed::Unknown && b.last_commit > 0) {
+                    b.landed = Landed::Merged;
+                }
+            }
             (repo, worktrees)
         })
     }
     fn measure(&self, checkout: &Path, nested: &[PathBuf]) -> Disk {
+        assert!(!checkout.ends_with("b") || self.repos.lock().unwrap().len() == 1, "on purpose");
         let gate = self.measure_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.pass();
@@ -91,6 +100,10 @@ impl Eyes for Arc<Made> {
     fn run(&self, plan: &Plan, send: &mut dyn FnMut(Update)) {
         for step in &plan.steps {
             send(Update::Clearing(step.key.clone()));
+            let gate = self.step_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.pass();
+            }
             if let What::RemoveWorktree { worktree, .. } = &step.what {
                 for (_, worktrees) in self.repos.lock().unwrap().iter_mut() {
                     worktrees.retain(|w| w.path != worktree.path);
@@ -324,6 +337,49 @@ fn dropping_it_does_not_wait_for_anybody_who_looks() {
         assert!(start.elapsed() < Duration::from_secs(1));
         gate.open();
     }
+}
+
+#[test]
+fn trouble_in_one_repo_stays_there() {
+    let made = shop();
+    let mut cursed = repo("cursed");
+    cursed.id = "/code/cursed/.git".into();
+    made.repos.lock().unwrap().insert(0, (cursed, vec![main_checkout("cursed")]));
+    let world = engine(&made, Scope::Everywhere).settle(true);
+    assert_eq!((world.repos.len(), world.worktrees.len()), (1, 3));
+    // This one could not be measured.
+    assert_eq!(world.worktrees[2].disk, Some(Disk::default()));
+}
+
+#[test]
+fn branches_are_judged_until_there_is_no_progress() {
+    let made = shop();
+    let branch = |name: &str, last_commit| Branch { name: name.into(), sha: "1".into(), landed: Landed::Unknown, last_commit };
+    made.repos.lock().unwrap()[0].0.branches = vec![branch("a", 1), branch("b", 1), branch("broken", 0)];
+    let world = engine(&made, Scope::Everywhere).settle(false);
+    let known = world.repos[0].branches.iter().filter(|b| b.landed == Landed::Merged).count();
+    assert_eq!((known, made.inspected.load(SeqCst)), (2, 4));
+}
+
+#[test]
+fn quitting_waits_for_the_step_but_not_for_the_plan() {
+    let made = shop();
+    let gate = Arc::new(Gate::default());
+    *made.step_gate.lock().unwrap() = Some(gate.clone());
+    let mut engine = engine(&made, Scope::Everywhere);
+    until(&mut engine, "looked");
+    let mut both = remove(&worktree("a"));
+    both.steps.extend(remove(&worktree("b")).steps);
+    engine.start(both);
+    engine.start(remove(&main_checkout("shop")));
+    gate.wait_for_somebody();
+    let quitting = thread::spawn(move || drop(engine));
+    thread::sleep(MOMENT * 2);
+    assert!(!quitting.is_finished());
+    gate.open();
+    quitting.join().unwrap();
+    let left: Vec<String> = made.repos.lock().unwrap()[0].1.iter().map(|w| w.name.clone()).collect();
+    assert_eq!(left, ["shop", "b"]);
 }
 
 #[test]
