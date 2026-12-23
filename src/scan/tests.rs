@@ -347,7 +347,6 @@ fn no_common_history() {
     kit.git(&path, &["checkout", "-q", "--orphan", "other"]);
     kit.commit(&path, "from nowhere");
     assert_eq!(kit.landed("pages"), open(1));
-    // Even if the content is the same.
     assert_eq!(kit.look("pages").commits[0].subject, "from nowhere");
 }
 
@@ -754,6 +753,55 @@ fn when_it_was_last_touched() {
     let file = path.join("cart.txt");
     set_time(&file, edited + 1_000_000);
     assert_eq!(kit.look("feature").touched, kit.now());
+}
+
+#[test]
+fn an_agent_that_only_talks_is_a_sign_of_life() {
+    let kit = Kit::new();
+    let projects = kit.dir.join("projects");
+    let path = Path::new("/home/me/shop/.claude/worktrees/fix_it");
+    assert_eq!(super::git::last_conversation_in(&projects, path), 0);
+    let folder = projects.join("-home-me-shop--claude-worktrees-fix-it");
+    write(&folder, "old.jsonl", "");
+    write(&folder, "new.jsonl", "");
+    write(&folder, "notes.txt", "");
+    set_time(&folder.join("old.jsonl"), 1000);
+    set_time(&folder.join("new.jsonl"), 2000);
+    assert_eq!(super::git::last_conversation_in(&projects, path), 2000);
+}
+
+#[test]
+fn a_git_that_hangs_is_given_up_on() {
+    use super::command::{Git, Scratch};
+    let kit = Kit::new();
+    let scratch = Scratch::new().unwrap();
+    let start = std::time::Instant::now();
+    let git = Git::checkout(&kit.shop, &scratch, start + std::time::Duration::from_millis(200));
+    assert!(git.read(["-c", "alias.nap=!sleep 30", "nap"]).is_err());
+    assert!(git.is_late());
+    assert!(git.read(["status"]).is_err());
+    assert!(start.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn what_an_earlier_cure_left_behind_is_removed() {
+    let kit = Kit::empty();
+    let temp = kit.dir.join("temp");
+    let alive = format!("cure-{}-7", std::process::id());
+    // No process has a number this high.
+    let names = ["cure-4294967290-0", "cure-4294967290-1", "cure-4294967290-x", "cure-notes", "other-4294967290-0", &alive];
+    for name in names {
+        write(&temp.join(name), "file", "");
+        let when = if name.ends_with("-1") { std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as Epoch } else { 1_600_000_000 };
+        set_time(&temp.join(name), when);
+    }
+    super::command::sweep(&temp);
+    let mut left: Vec<String> =
+        fs::read_dir(&temp).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    let mut expected = names[1..].to_vec();
+    expected.sort();
+    assert_eq!(left, expected);
 }
 
 fn set_time(path: &Path, when: Epoch) {

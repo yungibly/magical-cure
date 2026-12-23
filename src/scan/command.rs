@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -266,6 +266,8 @@ pub struct Scratch {
 impl Scratch {
     pub fn new() -> Answer<Self> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        SWEEP.call_once(|| sweep(&std::env::temp_dir()));
         let mut problem = String::new();
         // A few tries: a cure that crashed may have left one with our number.
         for _ in 0..20 {
@@ -277,6 +279,29 @@ impl Scratch {
             }
         }
         Err(Trouble(format!("no room to work in {}: {problem}", std::env::temp_dir().display())))
+    }
+}
+
+/// Remove what a cure left behind that was closed in the middle of looking: only
+/// folders with our kind of name, of the same user, over an hour old, whose
+/// process is gone.
+pub(super) fn sweep(temp: &Path) {
+    for entry in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let numbers = name.to_str().and_then(|n| n.strip_prefix("cure-")).and_then(|n| n.split_once('-'));
+        let Some((Ok(pid), Ok(_))) = numbers.map(|(pid, n)| (pid.parse::<u32>(), n.parse::<u64>())) else {
+            continue;
+        };
+        // Of the link itself, if it is one.
+        let Ok(about) = entry.metadata() else {
+            continue;
+        };
+        let is_old = about.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600);
+        // SAFETY: a plain question that cannot fail.
+        let is_ours = about.is_dir() && about.uid() == unsafe { libc::geteuid() };
+        if is_ours && is_old && !Path::new("/proc").join(pid.to_string()).exists() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 

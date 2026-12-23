@@ -693,14 +693,17 @@ fn last_conversation(path: &Path) -> Epoch {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude"),
     };
-    let projects = settings.join("projects");
+    last_conversation_in(&settings.join("projects"), path)
+}
+
+pub(super) fn last_conversation_in(projects: &Path, path: &Path) -> Epoch {
     let name = conversation_folder(path);
     let folders = if name.len() <= 200 {
         vec![projects.join(name)]
     } else {
         // Too long for a file name: cut off, and a hash we cannot guess added.
         let start = &name[..200];
-        let all = fs::read_dir(&projects).into_iter().flatten().flatten();
+        let all = fs::read_dir(projects).into_iter().flatten().flatten();
         all.filter(|e| e.file_name().to_string_lossy().starts_with(start)).map(|e| e.path()).collect()
     };
     let files = folders.iter().filter_map(|f| fs::read_dir(f).ok()).flatten().flatten();
