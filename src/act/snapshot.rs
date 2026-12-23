@@ -119,6 +119,11 @@ impl Snapshot {
         taken
     }
 
+    /// Is the content of this file part of it?
+    pub fn has(&self, path: &Place) -> bool {
+        self.different.iter().any(|f| f.path == *path)
+    }
+
     /// Make a worktree at `path`, which must not exist or be empty, and bring
     /// it into this state. `branch` is the one it will be on, if any.
     /// On failure, what is there is unfinished.

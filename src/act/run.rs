@@ -6,9 +6,9 @@
 
 use super::folder;
 use super::git::{self, Git};
-use super::plan::count;
 use super::undo::{self, Keeping};
-use crate::model::{BuildDir, Freed, Outcome, Plan, Repo, Step, Stop, Update, What, Worktree};
+use crate::model::{BuildDir, Freed, Outcome, Plan, ProcId, Repo, Step, Stop, Update, What, Worktree};
+use crate::triage::count;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -36,9 +36,9 @@ pub fn run(plan: &Plan, send: &mut dyn FnMut(Update)) {
 pub(super) struct Around<'a> {
     /// Read a worktree again.
     pub inspect: &'a dyn Fn(&Repo, &Path) -> Option<Worktree>,
-    /// The [`crate::model::Unit::label`] of an agent, an editor or a shell in a
-    /// folder, in this order. None if there is nobody.
-    pub somebody: &'a dyn Fn(&Path) -> Option<String>,
+    /// The name of an agent, an editor or a shell in a folder, leaving out these
+    /// units.
+    pub somebody: &'a dyn Fn(&Path, &[ProcId]) -> Option<String>,
     pub stop: &'a dyn Fn(&Stop) -> Result<(), String>,
     /// Where copies are kept.
     pub undo: Result<PathBuf, String>,
@@ -155,13 +155,14 @@ impl Run<'_> {
         if !git(&["ls-files", "-z", "--"]).run()?.is_empty() {
             return Err(format!("git keeps track of files in {name}"));
         }
-        let repo = Git::at(root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]).line()?;
-        let linked = git::linked(Path::new(&repo)).map_err(|e| format!("{repo}: {e}"))?;
+        // Relative to where we ask.
+        let repo = root.join(Git::at(root).args(["rev-parse", "--git-common-dir"]).path()?);
+        let linked = git::linked(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
         let inside = linked.iter().any(|l| l.path.starts_with(&dir.path));
-        if inside || Path::new(&repo).starts_with(&dir.path) {
+        if inside || repo.starts_with(&dir.path) {
             return Err(format!("there is a worktree in {name}"));
         }
-        if let Some(who) = (self.around.somebody)(&dir.path) {
+        if let Some(who) = (self.around.somebody)(&dir.path, &[]) {
             return Err(format!("{who} is in {name}"));
         }
         match folder::obstacle(&dir.path) {
@@ -178,9 +179,9 @@ fn check_branch(repo: &Repo, name: &str, sha: &str, except: Option<&Path>) -> Re
         return Err(format!("{name} is what everything is merged into"));
     }
     match git::sha(&repo.id, &git::full(name)) {
-        None => return Err(format!("changed since you looked: the branch {name} is gone")),
+        None => return Err(format!("the branch {name} is gone since you looked")),
         Some(now) if now != sha => {
-            return Err(format!("changed since you looked: the branch {name} has moved"));
+            return Err(format!("the branch {name} has moved since you looked"));
         }
         Some(_) => {}
     }
@@ -205,11 +206,13 @@ impl Removal<'_> {
     /// as it was, except for programs that have been stopped.
     fn run(&self, run: &mut Run) -> Result<Option<PathBuf>, String> {
         let around = run.around;
-        if around.undo.as_ref().is_ok_and(|undo| undo.starts_with(&self.known.path)) {
+        // It need not exist yet.
+        let undo = around.undo.as_ref().ok().and_then(|u| u.ancestors().find_map(|a| a.canonicalize().ok()));
+        if undo.is_some_and(|undo| undo.starts_with(&self.known.path)) {
             return Err("cure keeps its copies in it".into());
         }
         let now = self.look(around)?;
-        self.meet(around, false)?;
+        self.meet(around)?;
         if let Some(why) = folder::obstacle(&self.known.path).filter(|_| self.known.exists) {
             return Err(why);
         }
@@ -239,7 +242,7 @@ impl Removal<'_> {
             }
             keeping.worktree(self.repo, &now, self.branch)?;
         }
-        self.meet(run.around, true)?;
+        self.meet(run.around)?;
         self.take_away(run.keeping()?.trash())
     }
 
@@ -251,10 +254,10 @@ impl Removal<'_> {
             return Err("it is the main checkout".into());
         }
         match (known.exists, fs::symlink_metadata(path)) {
-            (true, Err(_)) => return Err("changed since you looked: its folder is gone".into()),
-            (false, Ok(_)) => return Err("changed since you looked: its folder is back".into()),
+            (true, Err(_)) => return Err("its folder is gone since you looked".into()),
+            (false, Ok(_)) => return Err("its folder is back since you looked".into()),
             (true, Ok(_)) if !fs::canonicalize(path).is_ok_and(|real| real == *path) => {
-                return Err("changed since you looked: there is a link in its path".into());
+                return Err("a link has appeared in its path since you looked".into());
             }
             _ => {}
         }
@@ -266,26 +269,28 @@ impl Removal<'_> {
         }
 
         let mut now = (around.inspect)(repo, path).ok_or("it cannot be read any more")?;
-        if let Some(trouble) = &now.trouble {
-            return Err(format!("it could not be read completely: {trouble}"));
+        // If it was like this before, it was in the plan like this. Then more
+        // than usual is kept.
+        if let Some(trouble) = now.trouble.as_ref().filter(|_| known.trouble.is_none()) {
+            return Err(format!("it cannot be read right now: {trouble}"));
         }
         if let Some(operation) = now.midway.as_ref().filter(|_| now.exists) {
             return Err(format!("git is in the middle of a {operation} there"));
         }
         if now.exists != known.exists || now.branch != known.branch {
-            return Err("changed since you looked: it is on another branch".into());
+            return Err("it has changed to another branch since you looked".into());
         }
         if now.head != known.head {
-            return Err("changed since you looked: its last commit is a different one".into());
+            return Err("its last commit is a new one since you looked".into());
         }
         if now.pinned.is_some() && known.pinned.is_none() {
-            return Err("changed since you looked: it was pinned".into());
+            return Err("it was pinned since you looked".into());
         }
         let before: HashSet<&str> = known.changes.iter().map(|c| c.path.as_str()).collect();
         let new = now.changes.iter().filter(|c| !before.contains(c.path.as_str())).count()
             + now.local_files.iter().filter(|f| !known.local_files.contains(f)).count();
         if new > 0 {
-            return Err(format!("changed since you looked: {}", count(new, "new file", "new files")));
+            return Err(format!("{} since you looked", count(new, "new file", "new files")));
         }
         if let Some(branch) = self.branch {
             check_branch(repo, branch, &known.head, Some(path))?;
@@ -295,15 +300,13 @@ impl Removal<'_> {
         Ok(now)
     }
 
-    /// Is somebody in there whom the plan did not know about? `stopped`: those
-    /// it does stop should be gone by now.
-    fn meet(&self, around: &Around, stopped: bool) -> Result<(), String> {
-        let Some(who) = (around.somebody)(&self.known.path) else { return Ok(()) };
-        let is_stopped = |s: &Stop| s.title.strip_prefix(&who).is_some_and(|t| t.is_empty() || t.starts_with(" :"));
-        let gone = stopped && self.step.stops.iter().any(is_stopped);
-        match self.step.somebody.contains(&who) && !gone {
-            true => Ok(()),
-            false => Err(format!("changed since you looked: {who} is in it")),
+    /// Is somebody in there whom the plan did not know about?
+    fn meet(&self, around: &Around) -> Result<(), String> {
+        let stopped = self.step.stops.iter().map(|s| s.root);
+        let known: Vec<ProcId> = stopped.chain(self.step.somebody.iter().map(|(id, _)| *id)).collect();
+        match (around.somebody)(&self.known.path, &known) {
+            Some(who) => Err(format!("{who} is in it now")),
+            None => Ok(()),
         }
     }
 

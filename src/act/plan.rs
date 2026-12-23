@@ -1,9 +1,9 @@
 //! Items -> Plan. Decides everything; `run` only carries it out.
 
 use crate::model::{
-    Branch, Item, Key, Kind, Landed, Outcome, Plan, ProcId, Repo, Stays, Step, Stop, Unit, What, World,
-    Worktree,
+    BuildDir, Item, Key, Kind, Landed, Outcome, Plan, ProcId, Repo, Stays, Step, Stop, Unit, What, World, Worktree,
 };
+use crate::triage::{self, bytes, count};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -95,7 +95,9 @@ impl Making<'_> {
     fn worktree(&mut self, item: &Item, w: &Worktree) -> Result<Step, String> {
         let world = self.world;
         let repo = world.repo(&w.repo).ok_or("its repository could not be read")?;
-        let is_main = w.is_main || w.path == repo.main || repo.id.starts_with(&w.path);
+        // With a bare repo, the checkout of the base branch is what others are made from.
+        let is_base = repo.bare && w.exists && w.landed == Landed::Base;
+        let is_main = w.is_main || is_base || w.path == repo.main || repo.id.starts_with(&w.path);
         if !is_main {
             self.can_remove(w)?;
         }
@@ -118,12 +120,15 @@ impl Making<'_> {
             keeps: None,
         };
         if is_main {
-            let dirs = w.disk.as_ref().map(|d| d.builds.clone()).unwrap_or_default();
-            if !dirs.is_empty() {
-                step.disk = dirs.iter().map(|d| d.bytes).sum();
-                step.what = What::DeleteBuilds { root: w.path.clone(), dirs };
-            } else if step.stops.is_empty() {
-                return Err("nothing runs in it and nothing is built".into());
+            match build_dirs(w) {
+                Ok(dirs) => {
+                    step.disk = dirs.iter().map(|d| d.bytes).sum();
+                    step.what = What::DeleteBuilds { root: w.path.clone(), dirs };
+                }
+                Err(why) if step.stops.is_empty() => {
+                    return Err(format!("a main checkout is never removed, and {why}"));
+                }
+                Err(_) => {}
             }
             return Ok(step);
         }
@@ -138,9 +143,6 @@ impl Making<'_> {
     fn can_remove(&self, w: &Worktree) -> Result<(), String> {
         if !w.exists {
             return Ok(());
-        }
-        if let Some(trouble) = &w.trouble {
-            return Err(format!("it could not be read completely: {trouble}"));
         }
         if let Some(operation) = &w.midway {
             return Err(format!("git is in the middle of a {operation} there"));
@@ -157,12 +159,18 @@ impl Making<'_> {
 
     /// May this branch go together with `w`?
     fn is_free(&self, repo: &Repo, w: &Worktree, branch: &str) -> bool {
-        let shared = |o: &Worktree| {
-            o.repo == w.repo && o.path != w.path && o.branch.as_deref() == Some(branch)
-        };
         // Without commits there is no branch yet, just its name.
         let exists = !w.head.is_empty() && w.landed != Landed::Unborn;
-        exists && branch != repo.base && w.landed != Landed::Base && !self.world.worktrees.iter().any(shared)
+        // With the folder gone long ago, the branch is where its work lives on.
+        // The row says nothing about that work, so it must not be touched.
+        let only_there = !w.exists && !w.landed.is_safe();
+        // Then the branch is not where HEAD is.
+        let is_midway = w.midway.is_some();
+        let is_base = branch == repo.base || w.landed == Landed::Base || triage::is_long_lived(branch);
+        let is_shared = self.world.worktrees.iter().any(|other| {
+            other.repo == w.repo && other.path != w.path && other.branch.as_deref() == Some(branch)
+        });
+        exists && !only_there && !is_midway && !is_base && !is_shared
     }
 
     fn unit(&mut self, item: &Item, id: ProcId) -> Option<Step> {
@@ -180,9 +188,9 @@ impl Making<'_> {
     }
 
     fn branches(&self, item: &Item, repo: &Repo) -> Option<Step> {
-        let finished = |b: &&Branch| b.landed.is_safe() && b.name != repo.base;
-        let branches: Vec<_> =
-            repo.branches.iter().filter(finished).map(|b| (b.name.clone(), b.sha.clone())).collect();
+        // The same ones that the row is about.
+        let branches = triage::merged_branches(repo, self.world.now);
+        let branches: Vec<_> = branches.into_iter().map(|b| (b.name.clone(), b.sha.clone())).collect();
         (!branches.is_empty()).then(|| Step {
             key: item.key.clone(),
             name: item.name.clone(),
@@ -197,10 +205,7 @@ impl Making<'_> {
 }
 
 fn builds(world: &World, w: &Worktree, key: &Key, name: &str) -> Result<Step, String> {
-    let dirs = w.disk.as_ref().map(|d| d.builds.clone()).unwrap_or_default();
-    if dirs.is_empty() {
-        return Err("there are no build files in it".into());
-    }
+    let dirs = build_dirs(w)?;
     let here = world.units.iter().filter(|u| world.home_of(u).is_some_and(|home| home.path == w.path));
     let needs_them = |u: &&Unit| matches!(u.kind, Kind::Server | Kind::Build | Kind::Test);
     if let Some(unit) = here.clone().find(needs_them) {
@@ -218,6 +223,14 @@ fn builds(world: &World, w: &Worktree, key: &Key, name: &str) -> Result<Step, St
     })
 }
 
+fn build_dirs(w: &Worktree) -> Result<Vec<BuildDir>, String> {
+    match &w.disk {
+        None => Err("its build files are not measured yet".into()),
+        Some(disk) if disk.builds.is_empty() => Err("there are no build files in it".into()),
+        Some(disk) => Ok(disk.builds.clone()),
+    }
+}
+
 fn stop(unit: &Unit) -> Stop {
     Stop {
         root: unit.root,
@@ -226,14 +239,18 @@ fn stop(unit: &Unit) -> Stop {
     }
 }
 
-fn somebody(units: &[&Unit]) -> Vec<String> {
-    let named = |kind: Kind| units.iter().filter(move |u| u.kind == kind).map(|u| u.label.clone());
+fn somebody(units: &[&Unit]) -> Vec<(ProcId, String)> {
+    let named = |kind: Kind| units.iter().filter(move |u| u.kind == kind).map(|u| (u.root, u.label.clone()));
     [Kind::Agent, Kind::Editor, Kind::Shell].into_iter().flat_map(named).collect()
 }
 
 /// What exists only in this worktree, in words. `with_branch`: its branch is
 /// deleted too. If it is not, the commits are safe on it.
 fn keeps(w: &Worktree, with_branch: bool) -> Option<String> {
+    if w.trouble.is_some() && w.exists {
+        // We do not know what there is, so nothing is left out.
+        return Some("everything that is only there".into());
+    }
     let mut parts = Vec::new();
     if with_branch || w.branch.is_none() {
         match w.landed {
@@ -271,6 +288,16 @@ pub struct Totals {
     pub programs: usize,
     pub disk: u64,
     pub memory: u64,
+}
+
+impl Step {
+    /// The branch of a removed worktree, if it is not deleted with it.
+    pub fn branch_that_stays(&self) -> Option<&str> {
+        match &self.what {
+            What::RemoveWorktree { worktree, branch: None, .. } => worktree.branch.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 impl Plan {
@@ -351,11 +378,11 @@ impl Plan {
         }
         let mut text = and(&parts);
         if !text.is_empty() {
-            text += &match (disk, memory) {
-                (0, 0) => ".".into(),
-                (d, 0) => format!(", {} back.", bytes(d)),
-                (0, m) => format!(", {} of memory back.", bytes(m)),
-                (d, m) => format!(", {} of disk and {} of memory back.", bytes(d), bytes(m)),
+            text += &match triage::amount(disk, memory) {
+                None => ".".into(),
+                // Disk is what everybody thinks of.
+                Some(_) if triage::amount(0, memory).is_none() => format!(", {} back.", bytes(disk)),
+                Some(amount) => format!(", {amount} back."),
             };
         }
         let failed = match failed.as_slice() {
@@ -404,23 +431,5 @@ fn and(parts: &[String]) -> String {
         [] => String::new(),
         [one] => one.clone(),
         [most @ .., last] => format!("{} and {last}", most.join(", ")),
-    }
-}
-
-pub(super) fn count(n: usize, one: &str, many: &str) -> String {
-    match n {
-        1 => format!("1 {one}"),
-        n => format!("{n} {many}"),
-    }
-}
-
-/// Stands in for `crate::triage::bytes` until the parts are joined.
-fn bytes(n: u64) -> String {
-    const KB: f64 = 1024.0;
-    let n = n as f64;
-    match n {
-        n if n < KB * KB => format!("{:.0} KB", n / KB),
-        n if n < KB * KB * KB => format!("{:.0} MB", n / KB / KB),
-        n => format!("{:.1} GB", n / KB / KB / KB),
     }
 }

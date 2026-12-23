@@ -347,9 +347,10 @@ pub struct Step {
     pub what: What,
     /// Units stopped first. If one refuses to stop, the step fails.
     pub stops: Vec<Stop>,
-    /// Who is in there right now, by [`Unit::label`], agents first. Worth a
-    /// warning. Agents and editors are in `stops` too; a shell is left alone.
-    pub somebody: Vec<String>,
+    /// Who is in there right now, by [`Unit::root`] and [`Unit::label`], agents
+    /// first. Worth a warning. Agents and editors are in `stops` too; a shell is
+    /// left alone.
+    pub somebody: Vec<(ProcId, String)>,
     pub disk: u64,
     pub memory: u64,
     /// What is only here and will be kept for undo, in words: `2 commits, 3 unsaved files`.

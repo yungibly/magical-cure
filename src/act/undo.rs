@@ -26,7 +26,7 @@ pub struct Keeping {
     dir: PathBuf,
     record: Record,
     /// Held while the plan runs, so that nobody restores half a batch.
-    _lock: File,
+    _lock: Lock,
 }
 
 /// What the last clearing was, for the hint next to `u`.
@@ -109,21 +109,12 @@ impl Keeping {
 
     fn start(root: &Path) -> io::Result<Self> {
         create_private(root)?;
-        let lock = open_lock(root)?;
         // Tidy up, unless another cure is at work right now.
-        if lock.try_lock().is_ok() {
+        if let Some(_alone) = Lock::take(root, Duration::ZERO, File::try_lock)? {
             tidy(root, now());
-            lock.unlock()?;
         }
-        let patience = Instant::now() + Duration::from_secs(10);
-        while let Err(e) = lock.try_lock_shared() {
-            match e {
-                TryLockError::WouldBlock if Instant::now() < patience => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                other => return Err(other.into()),
-            }
-        }
+        let lock = Lock::take(root, Duration::from_secs(10), File::try_lock_shared)?;
+        let lock = lock.ok_or_else(|| io::Error::other("something is being brought back right now"))?;
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let mut millis = since.as_millis();
         let dir = loop {
@@ -166,11 +157,11 @@ impl Keeping {
         let copies = self.dir.join(n.to_string());
         for local in &kept.local {
             let from = worktree.path.join(&local.path.0);
-            copy(&from, &copies.join("files").join(&local.path.0), 0o600)
+            copy(&from, &copies.join("files").join(&local.path.0), 0o600, 0o700)
                 .map_err(|e| format!("{} could not be copied: {e}", local.path.0.display()))?;
         }
         for file in SETUP {
-            match copy(&admin.join(file), &copies.join("setup").join(file), 0o600) {
+            match copy(&admin.join(file), &copies.join("setup").join(file), 0o600, 0o700) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
                     return Err(format!("its git settings could not be copied: {e}"));
                 }
@@ -190,21 +181,22 @@ impl Keeping {
         worktree: &Worktree,
         branch: Option<&str>,
     ) -> Result<KeptWorktree, String> {
+        let builds = worktree.disk.as_ref().map(|d| d.builds.as_slice()).unwrap_or_default();
+        let builds: Vec<PathBuf> = builds.iter().map(|b| b.path.clone()).collect();
         let mut room = LIMIT;
         let mut local = Vec::new();
-        for path in &worktree.local_files {
-            let about = fs::symlink_metadata(worktree.path.join(path))
+        for path in local_files(repo, worktree, &builds)? {
+            let about = fs::symlink_metadata(worktree.path.join(&path))
                 .map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
             let mode = match about.file_type() {
                 t if t.is_symlink() => None,
                 t if t.is_file() => Some(about.permissions().mode() & 0o777),
-                _ => return Err(format!("{} is not a file that can be kept", path.display())),
+                // A socket or a pipe holds nothing.
+                _ => continue,
             };
             room = room.checked_sub(about.len()).ok_or(TOO_LARGE)?;
-            local.push(Local { path: Place(path.clone()), mode });
+            local.push(Local { path: Place(path), mode });
         }
-        let builds = worktree.disk.as_ref().map(|d| d.builds.as_slice()).unwrap_or_default();
-        let builds: Vec<PathBuf> = builds.iter().map(|b| b.path.clone()).collect();
         let subject = Subject {
             path: &worktree.path,
             admin,
@@ -212,11 +204,18 @@ impl Keeping {
             builds: &builds,
             room,
         };
+        let snapshot = Snapshot::take(&subject, &self.dir, self.record.when)?;
+        if snapshot.head.as_deref().unwrap_or_default() != worktree.head {
+            return Err("its last commit is a new one since you looked".into());
+        }
+        // Changes that were hidden from git count as local files, but we have
+        // looked behind that.
+        local.retain(|l| !snapshot.has(&l.path));
         Ok(KeptWorktree {
             path: Place(worktree.path.clone()),
             existed: worktree.exists,
             pinned: worktree.pinned.clone(),
-            snapshot: Snapshot::take(&subject, &self.dir, self.record.when)?,
+            snapshot,
             settings: branch.map(|b| git::branch_settings(&repo.id, b)).unwrap_or_default(),
             local,
         })
@@ -336,6 +335,45 @@ impl Drop for Keeping {
     }
 }
 
+/// The ignored files to copy, one by one.
+fn local_files(repo: &Repo, worktree: &Worktree, builds: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    if !worktree.exists {
+        return Ok(Vec::new());
+    }
+    let root = &worktree.path;
+    let mut paths = worktree.local_files.clone();
+    let ignored = Git::at(root)
+        .args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])
+        .paths()?;
+    // What the main checkout has too is not lost, nor is a link to it. But
+    // without its `.env`, what comes back would not run. And if we could not find
+    // out what is only here, everything might be.
+    let is_link = |path: &Path| fs::symlink_metadata(root.join(path)).is_ok_and(|a| a.is_symlink());
+    let is_small = |p: PathBuf| fs::symlink_metadata(p).is_ok_and(|a| a.is_file() && a.len() <= 1 << 20);
+    let is_in_both = |path: &Path| is_small(root.join(path)) && is_small(repo.main.join(path));
+    paths.extend(ignored.into_iter().filter(|p| worktree.trouble.is_some() || is_link(p) || is_in_both(p)));
+
+    let mut files = Vec::new();
+    let mut todo: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_relative()).collect();
+    while let Some(path) = todo.pop() {
+        let full = root.join(&path);
+        if builds.iter().any(|b| full.starts_with(b)) {
+            continue;
+        }
+        if !fs::symlink_metadata(&full).is_ok_and(|about| about.is_dir()) {
+            files.push(path);
+            continue;
+        }
+        let failed = |e: io::Error| format!("{} cannot be read: {e}", path.display());
+        for entry in fs::read_dir(&full).map_err(failed)? {
+            todo.push(path.join(entry.map_err(failed)?.file_name()));
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 /// The git folder of a worktree. Fails unless the worktree and its repo agree
 /// that they belong together.
 pub(super) fn admin_of(repo: &Repo, path: &Path) -> Result<PathBuf, String> {
@@ -343,7 +381,7 @@ pub(super) fn admin_of(repo: &Repo, path: &Path) -> Result<PathBuf, String> {
     let found = linked.into_iter().find(|l| l.path == path);
     let admin = found.ok_or("git does not know this worktree any more")?.admin;
     if fs::symlink_metadata(path).is_ok() {
-        let own = Git::at(path).args(["rev-parse", "--absolute-git-dir"]).line()?;
+        let own = Git::at(path).args(["rev-parse", "--absolute-git-dir"]).path()?;
         if fs::canonicalize(own).ok() != fs::canonicalize(&admin).ok() {
             return Err("its .git leads somewhere else".into());
         }
@@ -375,11 +413,12 @@ fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
-/// Copy a file or a link; never over something that is there.
-fn copy(from: &Path, to: &Path, mode: u32) -> io::Result<()> {
+/// Copy a file or a link; never over something that is there. `folders` is how
+/// folders are made that are missing on the way.
+fn copy(from: &Path, to: &Path, mode: u32, folders: u32) -> io::Result<()> {
     let about = fs::symlink_metadata(from)?;
     if let Some(parent) = to.parent() {
-        DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        DirBuilder::new().recursive(true).mode(folders).create(parent)?;
     }
     if about.is_symlink() {
         return symlink(fs::read_link(from)?, to);
@@ -407,8 +446,41 @@ fn create_private(dir: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
-fn open_lock(root: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(root.join("lock"))
+/// Runs of a plan may overlap, each has a batch of its own. Bringing back and
+/// tidying up may not overlap with anything.
+struct Lock(File);
+
+impl Lock {
+    /// None if somebody else still has it when `patience` is over.
+    fn take(
+        root: &Path,
+        patience: Duration,
+        how: fn(&File) -> Result<(), TryLockError>,
+    ) -> io::Result<Option<Lock>> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(root.join("lock"))?;
+        let until = Instant::now() + patience;
+        loop {
+            match how(&file) {
+                Ok(()) => return Ok(Some(Lock(file))),
+                Err(TryLockError::Error(e)) => return Err(e),
+                Err(TryLockError::WouldBlock) if Instant::now() >= until => return Ok(None),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Closing is not enough: a program that another thread is just starting
+        // has the file open too, for a moment.
+        let _ = self.0.unlock();
+    }
 }
 
 /// All batches, newest first.
@@ -553,8 +625,10 @@ pub(super) fn restore_in(root: &Path) -> Result<Restored, String> {
     if !root.is_dir() {
         return Err(NOTHING.into());
     }
-    let lock = open_lock(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    lock.try_lock().map_err(|_| "Something is being cleared right now. Try again in a moment.")?;
+    let lock = Lock::take(root, Duration::ZERO, File::try_lock);
+    let _alone = lock
+        .map_err(|e| format!("{}: {e}", root.display()))?
+        .ok_or("Something is being cleared right now. Try again in a moment.")?;
 
     for dir in batches(root) {
         let Ok(mut record) = Record::read(&dir) else { continue };
@@ -679,17 +753,17 @@ impl Back<'_> {
         w.snapshot.put_back(repo, place, branch)?;
         for local in &w.local {
             let from = self.copies().join("files").join(&local.path.0);
-            copy(&from, &place.join(&local.path.0), local.mode.unwrap_or_default())
+            copy(&from, &place.join(&local.path.0), local.mode.unwrap_or_default(), 0o777)
                 .map_err(|e| format!("{}: {e}", local.path.0.display()))?;
         }
-        let admin = Git::at(place).args(["rev-parse", "--absolute-git-dir"]).line()?;
+        let admin = Git::at(place).args(["rev-parse", "--absolute-git-dir"]).path()?;
         for file in SETUP {
             let from = self.copies().join("setup").join(file);
             if from.is_file() {
-                let to = Path::new(&admin).join(file);
+                let to = admin.join(file);
                 // Git may have copied that of the main checkout.
                 let _ = fs::remove_file(&to);
-                copy(&from, &to, 0o644).map_err(|e| format!("{file}: {e}"))?;
+                copy(&from, &to, 0o644, 0o777).map_err(|e| format!("{file}: {e}"))?;
             }
         }
         if let Some(reason) = &w.pinned {
@@ -793,7 +867,7 @@ fn bring_branches(repo: &Path, branches: &[KeptBranch], notes: &mut Vec<String>)
             .map_err(|e| format!("{}: {e}", b.name))?;
         came |= now.new;
         if now.name != b.name {
-            notes.push(format!("{} came back as {}. There is a new {0}.", b.name, now.name));
+            notes.push(format!("{} came back as {}. {0} is taken.", b.name, now.name));
         }
     }
     Ok(came)
