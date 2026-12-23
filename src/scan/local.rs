@@ -44,6 +44,12 @@ const GENERATED_ENDINGS: &[&str] = &[
     "hi", "beam", "elc", "wasm", "map", "stackdump",
 ];
 
+/// Whatever makes a virtual environment for Python, it puts nothing else in it.
+const IN_A_VENV: &[&str] = &[
+    "pyvenv.cfg", "bin", "include", "lib", "lib64", "share", "etc", "man", "Scripts", "Include", "Lib", ".gitignore",
+    "CACHEDIR.TAG", ".lock", ".project",
+];
+
 /// Look at no more than this many files of one ignored folder. If it has more, the
 /// folder is named as a whole.
 const MANY: usize = 2000;
@@ -164,9 +170,19 @@ impl Look<'_> {
 
 fn is_generated_folder(full: &Path) -> bool {
     full.file_name().is_some_and(|name| is_one_of(name, GENERATED_FOLDERS) || name.to_string_lossy().ends_with(".egg-info"))
-        || full.join("CACHEDIR.TAG").exists()
-        || full.join("pyvenv.cfg").exists()
+        || is_marked(full)
         || is_dotnet_output(full)
+        || full.ends_with("deps") && full.with_file_name("mix.exs").exists()
+}
+
+/// Does a file in this folder say that a tool has filled it? Not if somebody
+/// builds right next to their work: `cmake .`, `python -m venv .`.
+pub fn is_marked(full: &Path) -> bool {
+    let has = |name: &str| full.join(name).exists();
+    if has("pyvenv.cfg") {
+        return fs::read_dir(full).is_ok_and(|mut all| all.all(|e| e.is_ok_and(|e| is_one_of(&e.file_name(), IN_A_VENV))));
+    }
+    has("CACHEDIR.TAG") || has("CMakeCache.txt") && !has("CMakeLists.txt")
 }
 
 /// `bin` and `obj` could be anything, except next to a .NET project.

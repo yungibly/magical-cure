@@ -636,6 +636,9 @@ fn changes_are_complete_and_leave_out_other_worktrees() {
 #[test]
 fn hand_made_files_that_git_ignores() {
     let kit = Kit::new();
+    write(&kit.shop, "mix.exs", "defmodule Shop.MixProject do");
+    write(&kit.shop, ".git/info/exclude", "/deps/\n");
+    kit.commit(&kit.shop, "mix");
     write(&kit.shop, ".env", "KEY=1\n");
     write(&kit.shop, ".env.local", "KEY=1\n");
     let path = kit.worktree("feature");
@@ -650,6 +653,14 @@ fn hand_made_files_that_git_ignores() {
     write(&path, "data/import.csv", "1;2");
     write(&path, "data/__pycache__/x.db", "noise");
     write(&path, "data/run", "\u{7f}ELF....");
+    write(&path, "data/env/pyvenv.cfg", "noise");
+    write(&path, "data/env/lib/x.py", "noise");
+    write(&path, "data/debug/CMakeCache.txt", "noise");
+    write(&path, "data/debug/Makefile", "noise");
+    write(&path, "deps/jason/mix.exs", "noise");
+    // Made with `python -m venv .`, right next to the work.
+    write(&path, "data/tool/pyvenv.cfg", "");
+    write(&path, "data/tool/main.py", "work");
     // A download is not.
     for place in ["data/download", "download"] {
         kit.git(&kit.dir, &["clone", "-q", "shop", path.join(place).to_str().unwrap()]);
@@ -659,7 +670,7 @@ fn hand_made_files_that_git_ignores() {
     let feature = kit.look("feature");
     assert_eq!(feature.changes, []);
     let found = feature.local_files;
-    let expected = [".env.local", "data/clone", "data/import.csv", "dev.db"].map(PathBuf::from);
+    let expected = [".env.local", "data/clone", "data/import.csv", "data/tool/main.py", "dev.db"].map(PathBuf::from);
     assert_eq!(found, expected);
     for i in 0..2500 {
         write(&path, &format!("data/{i}.json"), "{}");

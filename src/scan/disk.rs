@@ -1,7 +1,7 @@
 //! How much room a checkout takes, and how much of it can be built again.
 
 use super::command::{complaint, Answer, Git, Scratch};
-use super::{each, nested::is_download};
+use super::{each, local::is_marked, nested::is_download};
 use crate::model::{BuildDir, Disk, Epoch, Machine};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
@@ -30,7 +30,7 @@ const BUILDS_IF_IGNORED: &[&str] =
 const BUILDS_BESIDE: &[(&str, &[&str])] =
     &[("target", &["Cargo.toml", "pom.xml", "build.sbt"]), ("build", &["build.gradle", "build.gradle.kts"])];
 
-/// Files that say of the folder they are in that it can be made again.
+/// Files that say of the folder they are in that it can be made again, see `is_marked`.
 const BUILDS_INSIDE: &[&str] = &["CACHEDIR.TAG", "pyvenv.cfg", "CMakeCache.txt"];
 
 /// Measure `checkout`, leaving out the worktrees nested in it.
@@ -281,7 +281,7 @@ impl Walk<'_> {
 fn is_build(folder: &Folder, has: &dyn Fn(&str) -> bool) -> Option<bool> {
     let name = folder.path.file_name()?.to_str()?;
     let beside = BUILDS_BESIDE.iter().any(|(n, files)| *n == name && folder.beside.iter().any(|b| files.iter().any(|f| b == f)));
-    if BUILDS.contains(&name) || beside || BUILDS_INSIDE.iter().any(|f| has(f)) {
+    if BUILDS.contains(&name) || beside || BUILDS_INSIDE.iter().any(|f| has(f)) && is_marked(&folder.path) {
         return Some(true);
     }
     BUILDS_IF_IGNORED.contains(&name).then_some(false)
@@ -349,6 +349,12 @@ mod tests {
         kit.git(root, &["init", "-q", "out/clone"]);
         kit.git(root, &["init", "-q", "clone"]);
         blob(root, "clone/node_modules/x.js", 2 * MB);
+        // `cmake .` and `python -m venv .`: what is built is next to the work.
+        for (place, mark, work) in [("proto", "CMakeCache.txt", "CMakeLists.txt"), ("tool", "pyvenv.cfg", "main.py")] {
+            write(root, &format!("{place}/{mark}"), "");
+            write(root, &format!("{place}/{work}"), "work");
+            blob(root, &format!("{place}/lib/x"), 2 * MB);
+        }
         // What a tool has cloned is part of the build, but not what is made in it.
         kit.git(root, &["clone", "-q", ".", "dist/download"]);
         kit.git(root, &["clone", "-q", ".", "download"]);
