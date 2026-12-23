@@ -8,7 +8,6 @@
 use super::command::{Answer, Git, Trouble};
 use super::git::Indexed;
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -19,12 +18,6 @@ use std::time::UNIX_EPOCH;
 const COMPLETE: &[&[u8]] = &[b"lfs", b"annex"];
 /// Files read at once.
 const SOME: usize = 100;
-
-struct File<'a> {
-    path: &'a [u8],
-    sha: &'a [u8],
-    on_disk: Vec<u8>,
-}
 
 /// The filters in git's settings that something can hide behind. Nearly
 /// everywhere, there are none.
@@ -42,22 +35,21 @@ pub fn altered(root: &Path, git: &Git, index: &[Indexed], filters: &HashSet<Vec<
         return Ok(vec![]);
     }
     // No links and no submodules.
-    let files = index.iter().filter(|f| f.mode.starts_with(b"100"));
-    let files: Vec<(&[u8], &[u8])> = files.map(|f| (f.path.as_os_str().as_bytes(), f.sha)).collect();
-    let paths: Vec<&[u8]> = files.iter().map(|(path, _)| *path).collect();
+    let files: Vec<&Indexed> = index.iter().filter(|f| f.mode.starts_with(b"100")).collect();
+    let paths: Vec<&[u8]> = files.iter().map(|f| f.path.as_os_str().as_bytes()).collect();
     // PATH, `filter`, NAME, and so on, in the same order.
     let answer = git.ask(["check-attr", "-z", "--stdin", "filter"], &paths.join(&0))?;
     let names = answer.split(|b| *b == 0).skip(2).step_by(3);
-    let filtered: Vec<_> = files.iter().zip(names).filter(|(_, name)| filters.contains(*name)).map(|(file, _)| file).collect();
+    let filtered: Vec<_> = files.iter().zip(names).filter(|(_, name)| filters.contains(*name)).map(|(file, _)| *file).collect();
 
     let mut found = vec![];
     for some in filtered.chunks(SOME) {
         let mut files = vec![];
-        for &&(path, sha) in some {
-            match fs::read(root.join(OsStr::from_bytes(path))) {
-                Ok(on_disk) => files.push(File { path, sha, on_disk }),
+        for file in some {
+            match fs::read(root.join(file.path)) {
+                Ok(on_disk) => files.push((*file, on_disk)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Trouble(format!("{} cannot be read: {e}", String::from_utf8_lossy(path)))),
+                Err(e) => return Err(Trouble(format!("{} cannot be read: {e}", file.path.display()))),
             }
         }
         // Most are just what git has. Only for the others the filter is started.
@@ -68,13 +60,13 @@ pub fn altered(root: &Path, git: &Git, index: &[Indexed], filters: &HashSet<Vec<
                 files.retain(|_| same.next() != Some(true));
             }
         }
-        found.extend(files.iter().map(|f| PathBuf::from(OsStr::from_bytes(f.path))));
+        found.extend(files.iter().map(|(file, _)| file.path.to_path_buf()));
     }
     Ok(found)
 }
 
-/// Which of these files are the same on disk and in git, line endings aside?
-fn compare(git: &Git, files: &[File], with_filter: bool) -> Answer<Vec<bool>> {
+/// Which of these files, with what they hold on disk, are the same in git, line endings aside?
+fn compare(git: &Git, files: &[(&Indexed, Vec<u8>)], with_filter: bool) -> Answer<Vec<bool>> {
     if files.is_empty() {
         return Ok(vec![]);
     }
@@ -83,8 +75,10 @@ fn compare(git: &Git, files: &[File], with_filter: bool) -> Answer<Vec<bool>> {
     let mark = format!("cure-{}-{}", std::process::id(), UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos());
     let mut args = vec!["cat-file".to_owned(), format!("--batch={mark}")];
     args.extend(with_filter.then(|| "--filters".to_owned()));
-    let ask = |f: &File| if with_filter { [f.sha, b" ", f.path, b"\n"].concat() } else { [f.sha, b"\n"].concat() };
-    let out = git.ask(args, &files.iter().flat_map(ask).collect::<Vec<u8>>())?;
+    // With a name git knows which filter. Without `--filters` it has no use for one.
+    let name = |file: &Indexed| if with_filter { [b" ", file.path.as_os_str().as_bytes()].concat() } else { vec![] };
+    let asked: Vec<u8> = files.iter().flat_map(|(file, _)| [file.sha, &name(file), b"\n"].concat()).collect();
+    let out = git.ask(args, &asked)?;
 
     let mut in_git: Vec<Vec<&[u8]>> = vec![];
     for line in lines(out.strip_suffix(b"\n").unwrap_or(&out)) {
@@ -97,7 +91,7 @@ fn compare(git: &Git, files: &[File], with_filter: bool) -> Answer<Vec<bool>> {
     if in_git.len() != files.len() {
         return Err(Trouble("git left out some files".into()));
     }
-    Ok(files.iter().zip(in_git).map(|(f, in_git)| lines(&f.on_disk).eq(in_git)).collect())
+    Ok(files.iter().zip(in_git).map(|((_, on_disk), in_git)| lines(on_disk).eq(in_git)).collect())
 }
 
 fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
