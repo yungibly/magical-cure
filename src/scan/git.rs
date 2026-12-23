@@ -134,13 +134,9 @@ impl Survey {
         });
         let refs = refs.map_err(|_| Trouble("its branches could not be read".into()))??;
         let filters = filters.map_err(|_| Trouble("its settings could not be read".into()))??;
-        let mut list = list?;
-        if list.is_empty() {
-            return Err(Trouble("git lists no checkout for it".into()));
-        }
-
-        let first = list.remove(0);
-        let bare = first.bare;
+        let (bare, list) = list?;
+        let mut list = list.into_iter();
+        let first = list.next().ok_or_else(|| Trouble("git lists no checkout for it".into()))?;
         let main = match bare {
             true => id.to_path_buf(),
             // The main checkout of a submodule is somewhere else entirely, and git
@@ -150,12 +146,12 @@ impl Survey {
         };
         let mut records = vec![];
         if !bare && main != id {
-            records.push(Record { path: main.clone(), git_dir: Some(id.to_path_buf()), is_main: true, ..first.record });
+            records.push(Record { path: main.clone(), git_dir: Some(id.to_path_buf()), is_main: true, ..first });
         }
         let git_dirs = linked_git_dirs(id);
-        records.extend(list.into_iter().map(|entry| {
-            let path = canonical(&entry.path);
-            Record { git_dir: git_dirs.get(&path).cloned(), path, ..entry.record }
+        records.extend(list.map(|record| {
+            let path = canonical(&record.path);
+            Record { git_dir: git_dirs.get(&path).cloned(), path, ..record }
         }));
         for record in &mut records {
             if let Some((what, branch)) = record.git_dir.as_deref().and_then(midway) {
@@ -567,40 +563,35 @@ impl Refs {
 
 // ------------------------------------------------------------------ worktrees
 
-struct Entry {
-    path: PathBuf,
-    bare: bool,
-    record: Record,
-}
-
-fn read_worktree_list(git: &Git) -> Answer<Vec<Entry>> {
+/// Is it a bare repo? And its checkouts, the main one (or the bare repo) first.
+fn read_worktree_list(git: &Git) -> Answer<(bool, Vec<Record>)> {
     let (separator, args) = match version() >= (2, 36) {
         true => (0, &["worktree", "list", "--porcelain", "-z"][..]),
         false => (b'\n', &["worktree", "list", "--porcelain"][..]),
     };
     let out = git.read(args)?;
-    let mut entries: Vec<Entry> = vec![];
+    let (mut bare, mut records) = (false, Vec::<Record>::new());
     for line in out.split(|b| *b == separator) {
         let mut parts = line.splitn(2, |b| *b == b' ');
         let (key, value) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
         if key == b"worktree" {
-            entries.push(Entry { path: path_from(value), bare: false, record: Record::default() });
+            records.push(Record { path: path_from(value), ..Record::default() });
             continue;
         }
-        let Some(entry) = entries.last_mut() else {
+        let Some(record) = records.last_mut() else {
             continue;
         };
         let value = String::from_utf8_lossy(value).into_owned();
         match key {
             // All zeros: there is no commit yet.
-            b"HEAD" if value.bytes().any(|b| b != b'0') => entry.record.head = value,
-            b"branch" => entry.record.branch = Some(value.strip_prefix("refs/heads/").unwrap_or(&value).to_string()),
-            b"bare" => entry.bare = true,
-            b"locked" => entry.record.pinned = Some(value),
+            b"HEAD" if value.bytes().any(|b| b != b'0') => record.head = value,
+            b"branch" => record.branch = Some(value.strip_prefix("refs/heads/").unwrap_or(&value).to_string()),
+            b"bare" => bare = true,
+            b"locked" => record.pinned = Some(value),
             _ => {}
         }
     }
-    Ok(entries)
+    Ok((bare, records))
 }
 
 /// Path of each linked worktree -> its git dir.
@@ -646,33 +637,23 @@ fn worktree_setting(git: &Git, id: &Path) -> Option<PathBuf> {
 
 /// What git is in the middle of, and on which branch it started.
 pub(super) fn midway(git_dir: &Path) -> Option<(String, Option<String>)> {
-    let has = |name: &str| git_dir.join(name).exists();
-    let branch = |file: &str| {
-        let name = fs::read_to_string(git_dir.join(file)).ok()?;
-        let name = name.trim();
-        Some(name.strip_prefix("refs/heads/").unwrap_or(name).to_string()).filter(|n| n != "detached HEAD")
-    };
-    let (what, branch) = if has("rebase-merge") {
-        ("rebase", branch("rebase-merge/head-name"))
-    } else if has("rebase-apply/applying") {
-        ("am", None)
-    } else if has("rebase-apply") {
-        ("rebase", branch("rebase-apply/head-name"))
-    } else if has("MERGE_HEAD") {
-        ("merge", None)
-    } else if has("CHERRY_PICK_HEAD") {
-        ("cherry-pick", None)
-    } else if has("REVERT_HEAD") {
-        ("revert", None)
-    } else if has("sequencer") {
+    // What is there then, what it is, and the file with the branch.
+    const SIGNS: &[(&str, &str, &str)] = &[
+        ("rebase-merge", "rebase", "rebase-merge/head-name"),
+        ("rebase-apply/applying", "am", ""),
+        ("rebase-apply", "rebase", "rebase-apply/head-name"),
+        ("MERGE_HEAD", "merge", ""),
+        ("CHERRY_PICK_HEAD", "cherry-pick", ""),
+        ("REVERT_HEAD", "revert", ""),
         // Between two of several.
-        ("cherry-pick", None)
-    } else if has("BISECT_LOG") {
-        ("bisect", branch("BISECT_START"))
-    } else {
-        return None;
-    };
-    Some((what.into(), branch))
+        ("sequencer", "cherry-pick", ""),
+        ("BISECT_LOG", "bisect", "BISECT_START"),
+    ];
+    let (_, what, file) = SIGNS.iter().find(|(sign, ..)| git_dir.join(sign).exists())?;
+    let name = fs::read_to_string(git_dir.join(file)).unwrap_or_default();
+    let name = name.trim();
+    let branch = name.strip_prefix("refs/heads/").unwrap_or(name);
+    Some((what.to_string(), Some(branch.to_string()).filter(|b| !b.is_empty() && b != "detached HEAD")))
 }
 
 /// What the index has to say that `git status` does not.
