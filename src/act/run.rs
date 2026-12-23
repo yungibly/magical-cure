@@ -8,6 +8,7 @@ use super::folder;
 use super::git::{self, Git};
 use super::undo::{self, Keeping};
 use crate::model::{BuildDir, Freed, Outcome, Plan, ProcId, Repo, Step, Stop, Update, What, Worktree};
+use crate::scan::nested::is_download;
 use crate::triage::count;
 use std::collections::HashSet;
 use std::fs;
@@ -158,10 +159,14 @@ impl Run<'_> {
         }
         // Relative to where we ask.
         let repo = root.join(Git::at(root).args(["rev-parse", "--git-common-dir"]).path()?);
-        let linked = git::linked(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
-        let inside = linked.iter().any(|l| l.path.starts_with(&dir.path));
-        if inside || repo.starts_with(&dir.path) {
-            return Err(format!("there is a worktree in {name}"));
+        if repo.starts_with(&dir.path) || dir.path.join(".git").exists() {
+            return Err(format!("there is a git repository in {name}"));
+        }
+        for git in folder::nested_git(&dir.path)? {
+            let inner = git.parent().unwrap_or(&git);
+            if !is_download(inner, root) {
+                return Err(folder::has_work(inner.strip_prefix(root).unwrap_or(inner)));
+            }
         }
         if let Some(who) = (self.around.somebody)(&dir.path, &[]) {
             return Err(format!("{who} is in {name}"));
@@ -231,21 +236,21 @@ impl Removal<'_> {
         run.stop_all(self.step)?;
         // A server may write on its way out, and somebody may have been busy
         // while we made our copy. Go on when the copy is what is there.
-        let mut tries = 0;
-        loop {
+        for _ in 0..3 {
+            let since = folder::clock();
             let now = self.look(run.around)?;
             let keeping = run.keeping()?;
-            if keeping.is_current(self.repo, &now, self.branch)? {
-                break;
+            if !keeping.is_current(self.repo, &now, self.branch)? {
+                keeping.worktree(self.repo, &now, self.branch)?;
+                continue;
             }
-            tries += 1;
-            if tries == 3 {
-                return Err("something keeps writing to it".into());
+            self.meet(run.around)?;
+            let trash = run.keeping()?.trash().filter(|_| self.known.exists);
+            if self.take_away(trash.as_deref(), since)? {
+                return Ok(trash);
             }
-            keeping.worktree(self.repo, &now, self.branch)?;
         }
-        self.meet(run.around)?;
-        self.take_away(run.keeping()?.trash())
+        Err("something keeps writing to it".into())
     }
 
     /// Is it still what it was when the plan was made? Returns it as it is now.
@@ -263,7 +268,6 @@ impl Removal<'_> {
             }
             _ => {}
         }
-        undo::admin_of(repo, path)?;
         let linked = git::linked(&repo.id).map_err(|e| format!("its repository cannot be read: {e}"))?;
         let inside = linked.iter().find(|l| l.path != *path && l.path.starts_with(path) && l.path.exists());
         if let Some(other) = inside {
@@ -284,6 +288,9 @@ impl Removal<'_> {
         }
         if now.head != known.head {
             return Err("its last commit is a new one since you looked".into());
+        }
+        if known.landed.is_safe() && !now.landed.is_safe() {
+            return Err("its commits are not in the base branch any more".into());
         }
         if now.pinned.is_some() && now.pinned != known.pinned {
             return Err(match now.locked_by() {
@@ -315,40 +322,53 @@ impl Removal<'_> {
         }
     }
 
-    /// Everything here can be taken back until the last thing is done.
-    fn take_away(&self, trash: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    /// Everything here can be taken back until the last thing is done. False if it
+    /// was, because somebody has written to it since we looked.
+    fn take_away(&self, trash: Option<&Path>, since: Duration) -> Result<bool, String> {
         let (path, repo) = (&self.known.path, &self.repo.id);
-        let trash = trash.filter(|_| self.known.exists);
-        if let Some(trash) = &trash {
+        if let Some(trash) = trash {
             // Takes no time, and leaves no half-deleted worktree behind.
-            rename_new(path, trash).map_err(|e| format!("its folder cannot be moved: {e}"))?;
+            fs::rename(path, trash).map_err(|e| format!("its folder cannot be moved: {e}"))?;
         }
-        let back = |why: String| {
-            match trash.as_ref().map(|trash| fs::rename(trash, path)) {
-                Some(Err(e)) => format!("{why}. Its folder is in {}: {e}", trash.as_ref().unwrap().display()),
-                _ => why,
-            }
+        let back = || match trash.map(|trash| (trash, fs::rename(trash, path))) {
+            Some((trash, Err(e))) => Err(format!("its folder is in {} now: {e}", trash.display())),
+            _ => Ok(()),
         };
+        let back_because = |why: String| match back() {
+            Ok(()) => why,
+            Err(e) => format!("{why}. And {e}"),
+        };
+        if let Some(trash) = trash {
+            // Nobody finds it here. So once those are done who have just opened
+            // a file in it, this is the last word.
+            std::thread::sleep(Duration::from_millis(30));
+            if self.is_written_since(trash, since).map_err(back_because)? {
+                return back().map(|()| false);
+            }
+        }
         let branch = self.branch.map(|b| [(b.to_owned(), self.known.head.clone())]);
         let settings = self.branch.map(|b| git::branch_settings(repo, b));
         if let Some(branch) = &branch {
-            git::delete_branches(repo, branch).map_err(&back)?;
+            git::delete_branches(repo, branch).map_err(back_because)?;
         }
         if let Err(why) = undo::forget_worktree(repo, path) {
             if let (Some([(name, sha)]), Some(settings)) = (&branch, &settings) {
                 let _ = git::make_branch(repo, name, sha, settings);
             }
-            return Err(back(why));
+            return Err(back_because(why));
         }
-        Ok(trash)
+        Ok(true)
     }
-}
 
-/// Rename, but never onto something.
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(to) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
-        Err(e) => Err(e),
-        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+    /// The folder, which is in the trash by now, or what git has on record.
+    fn is_written_since(&self, trash: &Path, since: Duration) -> Result<bool, String> {
+        let builds = self.known.disk.iter().flat_map(|d| &d.builds);
+        let mut builds: Vec<PathBuf> =
+            builds.filter_map(|b| Some(trash.join(b.path.strip_prefix(&self.known.path).ok()?))).collect();
+        // In a repo that a tool has downloaded, somebody may have begun to work.
+        builds.retain(|build| folder::nested_git(build).is_ok_and(|inner| inner.is_empty()));
+        let admin = undo::admin_of(self.repo, &self.known.path)?;
+        let record = ["HEAD", "index", "logs/HEAD", "locked"].map(|file| admin.join(file));
+        Ok(record.iter().any(|file| folder::is_written(file, since)) || folder::is_any_written(trash, since, &builds)?)
     }
 }

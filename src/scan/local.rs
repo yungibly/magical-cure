@@ -5,6 +5,8 @@
 //! what is known to be generated is left out by name, and everything else
 //! counts. A file we do not know is a reason to ask, not a reason to be quiet.
 
+use super::nested::is_download;
+use std::collections::HashSet;
 use std::fs::{self, Metadata};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -42,6 +44,12 @@ const GENERATED_ENDINGS: &[&str] = &[
     "hi", "beam", "elc", "wasm", "map", "stackdump",
 ];
 
+/// Whatever makes a virtual environment for Python, it puts nothing else in it.
+const IN_A_VENV: &[&str] = &[
+    "pyvenv.cfg", "bin", "include", "lib", "lib64", "share", "etc", "man", "Scripts", "Include", "Lib", ".gitignore",
+    "CACHEDIR.TAG", ".lock", ".project",
+];
+
 /// Look at no more than this many files of one ignored folder. If it has more, the
 /// folder is named as a whole.
 const MANY: usize = 2000;
@@ -49,15 +57,24 @@ const MANY: usize = 2000;
 const COMPARED: u64 = 16 << 20;
 
 /// The hand-made ones among `ignored` (relative to `root`; a folder stands for
-/// all that is in it), except those that `main` has in the same form. An entry of
-/// the result is a folder if it is a repo of its own or has too many files.
-pub fn hand_made(root: &Path, ignored: &[PathBuf], main: Option<&Path>, worktrees: &[PathBuf]) -> Vec<PathBuf> {
+/// all that is in it), except those that `main` has in the same form. `tracked` are
+/// the folders with files that git keeps track of. An entry of the result is a
+/// folder if it is a repo of its own or has too many files.
+pub fn hand_made(
+    root: &Path,
+    ignored: &[PathBuf],
+    main: Option<&Path>,
+    worktrees: &[PathBuf],
+    tracked: &HashSet<&Path>,
+) -> Vec<PathBuf> {
     let look = Look { root, main, worktrees };
     let mut found = vec![];
     for path in ignored {
-        // `build/*` in .gitignore gives us the files, not the folder.
-        let inside_generated = path.parent().is_some_and(|p| p.iter().any(|part| is_one_of(part, GENERATED_FOLDERS)));
-        if inside_generated {
+        // `build/*` in .gitignore gives us the files, not the folder. But if the
+        // project keeps files of its own in `build`, then no tool fills it.
+        let is_generated =
+            |folder: &Path| folder.file_name().is_some_and(|name| is_one_of(name, GENERATED_FOLDERS)) && !tracked.contains(folder);
+        if path.ancestors().skip(1).any(is_generated) {
             continue;
         }
         let Ok(meta) = root.join(path).symlink_metadata() else {
@@ -113,7 +130,7 @@ impl Look<'_> {
         }
         if full.join(".git").symlink_metadata().is_ok() {
             // Somebody's clone. Its commits may be nowhere else.
-            found.push(folder.to_path_buf());
+            found.extend((!is_download(&full, self.root)).then(|| folder.to_path_buf()));
             return true;
         }
         let Ok(entries) = fs::read_dir(&full) else {
@@ -153,9 +170,19 @@ impl Look<'_> {
 
 fn is_generated_folder(full: &Path) -> bool {
     full.file_name().is_some_and(|name| is_one_of(name, GENERATED_FOLDERS) || name.to_string_lossy().ends_with(".egg-info"))
-        || full.join("CACHEDIR.TAG").exists()
-        || full.join("pyvenv.cfg").exists()
+        || is_marked(full)
         || is_dotnet_output(full)
+        || full.ends_with("deps") && full.with_file_name("mix.exs").exists()
+}
+
+/// Does a file in this folder say that a tool has filled it? Not if somebody
+/// builds right next to their work: `cmake .`, `python -m venv .`.
+pub fn is_marked(full: &Path) -> bool {
+    let has = |name: &str| full.join(name).exists();
+    if has("pyvenv.cfg") {
+        return fs::read_dir(full).is_ok_and(|mut all| all.all(|e| e.is_ok_and(|e| is_one_of(&e.file_name(), IN_A_VENV))));
+    }
+    has("CACHEDIR.TAG") || has("CMakeCache.txt") && !has("CMakeLists.txt")
 }
 
 /// `bin` and `obj` could be anything, except next to a .NET project.

@@ -308,7 +308,7 @@ fn inspect(repo: &Repo, path: &Path) -> Option<Worktree> {
         commits: Vec::new(),
         local_files,
         touched: NOW - 2 * DAY,
-        disk: Some(Disk { total: 5000, builds }),
+        disk: Some(Disk { total: 5000, builds, repos: vec![] }),
         midway,
         trouble: None,
     })
@@ -407,7 +407,7 @@ fn pretend(names: &[&str]) -> World {
         commits: vec![],
         local_files: vec![],
         touched: 0,
-        disk: Some(Disk { total: 100 << 20, builds: vec![] }),
+        disk: Some(Disk { total: 100 << 20, builds: vec![], repos: vec![] }),
         midway: None,
         trouble: None,
     };
@@ -464,7 +464,7 @@ fn a_main_checkout_is_never_removed() {
     assert_eq!(plan.stays[0].why, "a main checkout is never removed, and there are no build files in it");
     assert_eq!(plan.headline(), "There is nothing to clear.");
 
-    world.worktrees[0].disk = Some(Disk { total: 100, builds: vec![build("/shop/target")] });
+    world.worktrees[0].disk = Some(Disk { total: 100, builds: vec![build("/shop/target")], repos: vec![] });
     world.units = vec![unit(1, "vite", Kind::Server, Path::new("/shop"))];
     // Its build folders have a row of their own too.
     let plan = plan_of(&world, &[at("/shop"), Key::Builds("/shop".into())]);
@@ -484,7 +484,7 @@ fn a_main_checkout_is_never_removed() {
 #[test]
 fn a_main_checkout_does_not_answer_for_worktrees_that_are_gone() {
     let mut world = pretend(&[]);
-    world.worktrees[0].disk = Some(Disk { total: 100, builds: vec![build("/shop/target")] });
+    world.worktrees[0].disk = Some(Disk { total: 100, builds: vec![build("/shop/target")], repos: vec![] });
     let mut orphan = unit(1, "vite", Kind::Server, Path::new("/shop/.claude/worktrees/old"));
     orphan.cwd_gone = true;
     world.units = vec![orphan, unit(2, "next", Kind::Server, Path::new("/shop/web"))];
@@ -506,7 +506,7 @@ fn build_folders_that_are_in_use_stay() {
     let mut world = pretend(&[]);
     world.worktrees[0].disk = None;
     assert_eq!(plan::trim(&world, Path::new("/shop")).stays[0].why, "its build files are not measured yet");
-    world.worktrees[0].disk = Some(Disk { total: 100, builds: vec![build("/shop/target")] });
+    world.worktrees[0].disk = Some(Disk { total: 100, builds: vec![build("/shop/target")], repos: vec![] });
     world.units = vec![unit(1, "claude", Kind::Agent, Path::new("/shop"))];
     let plan = plan::trim(&world, Path::new("/shop"));
     assert!(plan.steps[0].stops.is_empty());
@@ -514,7 +514,9 @@ fn build_folders_that_are_in_use_stay() {
     world.units.push(unit(2, "storybook", Kind::Server, Path::new("/shop/web")));
     let plan = plan::trim(&world, Path::new("/shop"));
     assert!(plan.steps.is_empty());
-    assert_eq!(plan.stays[0].why, "storybook :5173 is running on them");
+    assert_eq!(plan.stays[0].why, "storybook :5173 is using its build files");
+    *world.units.last_mut().unwrap() = unit(3, "crawler", Kind::Other, Path::new("/shop"));
+    assert_eq!(plan::trim(&world, Path::new("/shop")).stays[0].why, "crawler is using its build files");
 }
 
 #[test]
@@ -649,6 +651,42 @@ fn a_clean_worktree_comes_back_without_its_build_folders() {
     assert_eq!(lab.sha("wip/w"), None);
     lab.restore();
     assert_same(&state(&w), &before);
+}
+
+#[test]
+fn what_only_sounds_generated_comes_back_if_it_is_little() {
+    let lab = Lab::new();
+    let w = lab.worktree("w");
+    // A plain reader of names takes none of these for work.
+    write(&w.join("node_modules/notes.md"), "written by hand");
+    write(&w.join("web/node_modules/run.sh"), "too");
+    there_and_back(&lab, &w);
+    write(&w.join("vendored/big"), &"x".repeat(17 << 20));
+    lab.clear(&[&w]);
+    lab.restore();
+    assert!(!w.join("vendored").exists() && !w.join("node_modules").exists());
+}
+
+#[test]
+fn commits_that_only_the_log_remembers_come_back() {
+    let lab = Lab::new();
+    let w = lab.worktree("w");
+    commit(&w, "one.rs");
+    commit(&w, "two.rs");
+    let two = git_at(&w, &["rev-parse", "HEAD"]);
+    git_at(&w, &["reset", "-q", "--hard", "main"]);
+    git_at(&w, &["checkout", "-q", "--detach"]);
+    commit(&w, "three.rs");
+    git_at(&w, &["checkout", "-q", "wip/w"]);
+    let log = git_at(&w, &["reflog"]);
+    lab.clear(&[&w]);
+    lab.git(&["gc", "-q", "--prune=now"]);
+    lab.restore();
+    assert_eq!(git_at(&w, &["reflog"]), log);
+    assert_eq!(git_at(&w, &["show", &format!("{two}:one.rs")]), "one.rs");
+    lab.git(&["gc", "-q", "--prune=now"]);
+    git_at(&w, &["reset", "-q", "--hard", &two]);
+    lab.assert_no_traces();
 }
 
 #[test]
@@ -943,21 +981,88 @@ fn a_worktree_inside_another_goes_first_and_comes_back_last() {
 
 // ------------------------------------------------------------ what cannot be kept
 
+/// A filter took something out before git compared, or before it encrypted. That
+/// comes back, and is never in the repo.
+#[test]
+fn what_a_filter_hides_comes_back_and_stays_out_of_the_repo() {
+    let lab = Lab::new();
+    write(&lab.main.join(".gitattributes"), "*.nb filter=strip\n*.key filter=crypt\n");
+    lab.git(&["config", "filter.strip.clean", "grep -v output"]);
+    lab.git(&["config", "filter.crypt.clean", "tr a-z b-za"]);
+    lab.git(&["config", "filter.crypt.smudge", "tr b-za a-z"]);
+    for file in ["book.nb", "same.key", "changed.key"] {
+        write(&lab.main.join(file), "code\n");
+    }
+    lab.git(&["add", "-A"]);
+    lab.git(&["commit", "-q", "-m", "filters"]);
+    let w = lab.worktree("w");
+    write(&w.join("book.nb"), "code\noutput that took an hour\n");
+    git_at(&w, &["add", "book.nb"]);
+    write(&w.join("changed.key"), "hunter2\n");
+    write(&w.join("new.key"), "hunter3\n");
+    write(&w.join("announced.key"), "hunter4\n");
+    git_at(&w, &["add", "-N", "announced.key"]);
+    chmod(&w.join("new.key"), 0o600);
+    let before = state(&w);
+
+    let real = |repo: &Repo, path: &Path| {
+        let worktree = crate::scan::git::inspect_worktree(repo, path, NOW)?;
+        Some(Worktree { disk: Some(Disk::default()), ..worktree })
+    };
+    let mut world = lab.world();
+    world.worktrees = vec![real(&world.repos[0], &w).unwrap()];
+    let plan = lab.plan(&world, &[Key::Worktree(w.clone())]);
+    assert_eq!(plan.steps[0].keeps.as_deref(), Some("3 unsaved files, book.nb"));
+    let around = Around { inspect: &real, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
+    run_around(&around, &plan)[0].as_ref().unwrap();
+    let all = lab.git(&["cat-file", "--batch-all-objects", "--batch"]);
+    assert!(!all.contains("hunter") && !all.contains("output that"));
+    assert_eq!(lab.restore().problems, Vec::<String>::new());
+    assert_same(&state(&w), &before);
+    lab.assert_no_traces();
+}
+
 #[test]
 fn a_repository_inside_is_never_removed() {
-    for place in ["clone", "vendored/deep/clone"] {
+    // Build folders are measured long before: somebody may have been there since.
+    for place in ["clone", "vendored/deep/clone", "target/clone"] {
         let lab = Lab::new();
         let w = lab.worktree("w");
         write(&w.join(place).join("x"), "work of its own");
         git_at(&w.join(place), &["init", "-q"]);
         let before = state(&w);
         let results = lab.run(&lab.plan_for(&[&w]));
-        assert_left_alone(&lab, &w, &before, &results, &format!("{place} is a git repository of its own"));
-        // In a build folder it was fetched by the build.
-        fs::remove_dir_all(w.join(place)).unwrap();
-        git_at(&w, &["init", "-q", "target/dep"]);
-        lab.clear(&[&w]);
+        let why = format!("{place} is a git repository with work that may be only there. Push it or move it elsewhere");
+        assert_left_alone(&lab, &w, &before, &results, &why);
+        // Once it is measured, it is known before.
+        let mut world = lab.world();
+        world.worktrees[1].disk.as_mut().unwrap().repos = vec![place.into()];
+        assert_eq!(lab.plan(&world, &[Key::Worktree(w)]).stays[0].why, why);
     }
+}
+
+#[test]
+fn what_a_tool_has_cloned_goes_with_its_folder() {
+    let lab = Lab::new();
+    let w = lab.worktree("w");
+    write(&w.join("new.rs"), "x");
+    let before = state(&w);
+    // One that git ignores, one that it does not, and one in a build folder.
+    for place in ["vendored/lib", "clone", "target/_deps/lib"] {
+        lab.git(&["clone", "-q", ".", w.join(place).to_str().unwrap()]);
+    }
+    lab.clear(&[&w]);
+    assert!(!w.exists());
+    let restored = lab.restore();
+    assert_eq!(restored.problems, Vec::<String>::new());
+    let _ = fs::remove_dir_all(w.join("vendored"));
+    assert_same(&state(&w), &before);
+
+    // The build folder alone.
+    let target = lab.main.join("target");
+    lab.git(&["clone", "-q", ".", "target/_deps/lib"]);
+    lab.run(&delete_builds(&lab, &[&target])).remove(0).unwrap();
+    assert!(!target.exists());
 }
 
 #[test]
@@ -965,6 +1070,7 @@ fn submodules_go_only_if_nothing_is_only_there() {
     let lab = Lab::new();
     let library = lab.dir.join("library");
     git_at(&lab.dir, &["init", "-q", "-b", "main", "library"]);
+    write(&library.join(".gitignore"), ".env\n");
     commit(&library, "lib.rs");
     lab.git(&["submodule", "--quiet", "add", library.to_str().unwrap(), "lib"]);
     lab.git(&["commit", "-q", "-m", "submodule"]);
@@ -977,6 +1083,24 @@ fn submodules_go_only_if_nothing_is_only_there() {
     let before = state(&w);
     let results = lab.run(&lab.plan_for(&[&w]));
     assert_left_alone(&lab, &w, &before, &results, "the submodule lib has changes of its own");
+
+    // Ignored there, which only somebody who asks the submodule can know.
+    git_at(&lib, &["checkout", "-q", "lib.rs"]);
+    write(&lib.join(".env"), "KEY=1");
+    let before = state(&w);
+    let mut plan = lab.plan_for(&[&w]);
+    let What::RemoveWorktree { worktree, .. } = &mut plan.steps[0].what else { panic!() };
+    worktree.local_files.push("lib/.env".into());
+    let asks = |repo: &Repo, path: &Path| {
+        let mut worktree = inspect(repo, path)?;
+        worktree.local_files.push("lib/.env".into());
+        Some(worktree)
+    };
+    let around = Around { inspect: &asks, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
+    let results = run_around(&around, &plan);
+    assert_left_alone(&lab, &w, &before, &results, "lib/.env is in a submodule");
+    fs::remove_file(lib.join(".env")).unwrap();
+    write(&lib.join("lib.rs"), "edited");
 
     // Committed on both sides: `git status` has nothing to say.
     git_at(&lib, &["commit", "-q", "-am", "only here"]);
@@ -994,6 +1118,24 @@ fn submodules_go_only_if_nothing_is_only_there() {
     assert!(restored.problems[0].starts_with("Submodules of w are empty: lib."), "{:?}", restored.problems);
     git_at(&w, &["submodule", "--quiet", "update", "--init"]);
     assert_eq!(state(&w).files, clean.files);
+
+    // A submodule can have submodules. They can have a clone in them.
+    git_at(&lib, &["submodule", "--quiet", "add", library.to_str().unwrap(), "deep/lib"]);
+    git_at(&lib, &["commit", "-q", "-m", "a submodule"]);
+    git_at(&lib, &["push", "-q", "origin", "HEAD:refs/heads/deep"]);
+    git_at(&w, &["commit", "-q", "-am", "use it"]);
+    let clean = state(&w);
+    git_at(&lib, &["init", "-q", "deep/lib/vendored"]);
+    write(&lib.join("deep/lib/vendored/x"), "x");
+    fs::write(lab.main.join(".git/worktrees/w/modules/lib/modules/deep/lib/info/exclude"), "vendored\n").unwrap();
+    let before = state(&w);
+    let results = lab.run(&lab.plan_for(&[&w]));
+    assert_left_alone(&lab, &w, &before, &results, "lib/deep/lib/vendored is a git repository with work");
+    fs::remove_dir_all(lib.join("deep/lib/vendored")).unwrap();
+    lab.clear(&[&w]);
+    lab.restore();
+    git_at(&w, &["submodule", "--quiet", "update", "--init", "--recursive"]);
+    assert_eq!(state(&w).files, clean.files);
 }
 
 #[test]
@@ -1008,15 +1150,12 @@ fn a_merge_that_is_not_finished_stays() {
     assert!(plan.steps.is_empty());
     assert_eq!(plan.stays[0].why, "git is in the middle of a merge there");
 
-    // Also if nobody else noticed.
-    let blind = |repo: &Repo, path: &Path| inspect(repo, path).map(|w| Worktree { midway: None, ..w });
-    let mut world = lab.world();
-    world.worktrees.iter_mut().for_each(|w| w.midway = None);
-    let plan = lab.plan(&world, &[Key::Worktree(w.clone())]);
+    // Also if it began since.
+    git_at(&w, &["merge", "--abort"]);
+    let plan = lab.plan_for(&[&w]);
+    try_git(&w, &["merge", "main"]).unwrap_err();
     let before = state(&w);
-    let around =
-        Around { inspect: &blind, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
-    let results = run_around(&around, &plan);
+    let results = lab.run(&plan);
     assert_left_alone(&lab, &w, &before, &results, "git is in the middle of a merge there");
 }
 
@@ -1122,6 +1261,19 @@ fn new_commits_stop_the_step() {
     meanwhile("its last commit is a new one since you looked", |_, w| {
         git_at(w, &["commit", "-q", "--allow-empty", "-m", "more"]);
     });
+}
+
+#[test]
+fn a_merge_that_was_taken_back_stops_the_step() {
+    let lab = Lab::new();
+    let w = lab.worktree("w");
+    commit(&w, "own.rs");
+    lab.git(&["merge", "-q", "--ff-only", "wip/w"]);
+    let plan = lab.plan_for(&[&w]);
+    lab.git(&["reset", "-q", "--hard", "HEAD~"]);
+    let before = state(&w);
+    let results = lab.run(&plan);
+    assert_left_alone(&lab, &w, &before, &results, "its commits are not in the base branch any more");
 }
 
 #[test]
@@ -1335,6 +1487,40 @@ fn a_file_that_is_still_being_written_stops_the_step() {
     lab.assert_no_traces();
 }
 
+/// Nobody can be kept from writing between the last look and the removal.
+#[test]
+fn what_is_written_at_the_very_last_moment_is_not_lost() {
+    let at_last = |file: &str, times: usize| {
+        let lab = Lab::new();
+        let w = lab.worktree("w");
+        write(&w.join("log.txt"), "0");
+        lab.git(&["clone", "-q", ".", w.join("target/lib").to_str().unwrap()]);
+        let plan = lab.plan_for(&[&w]);
+        // Who is in there is asked once at the start, and then right before removing.
+        let asked = Cell::new(0);
+        let somebody = |_: &Path, _: &[ProcId]| {
+            asked.set(asked.get() + 1);
+            if (2..2 + times).contains(&asked.get()) {
+                write(&w.join(file), &asked.get().to_string());
+            }
+            None
+        };
+        let results = lab.run_with(&plan, &somebody, &|_| Ok(()));
+        let result = results[0].clone().map(drop);
+        if result.is_ok() {
+            lab.restore();
+        }
+        lab.assert_no_traces();
+        (result, fs::read_to_string(w.join(file)).unwrap())
+    };
+    assert_eq!(at_last("log.txt", 1), (Ok(()), "2".into()));
+    assert_eq!(at_last("log.txt", 9), (Err("something keeps writing to it".into()), "3".into()));
+    assert_eq!(at_last("src/new.rs", 1), (Err("1 new file since you looked".into()), "2".into()));
+    // Build folders are left out, but not what somebody begins to change in a clone there.
+    let (result, written) = at_last("target/lib/src/a.rs", 1);
+    assert!(result.unwrap_err().starts_with("target/lib is a git repository with work") && written == "2");
+}
+
 #[test]
 fn one_failure_does_not_stop_the_others() {
     let lab = Lab::new();
@@ -1507,6 +1693,7 @@ fn a_leftover_from_a_crash_is_cleaned_up_and_nothing_else() {
 
     lab.clear(&[&v]);
     assert!(!trash.exists());
+    assert_eq!(git::linked(&repo.id).unwrap(), []);
     assert!(not_ours.iter().all(|dir| dir.join("x").exists()));
     assert_eq!(lab.restore().names, ["v"]);
     let restored = lab.restore();
@@ -1707,8 +1894,7 @@ fn only_the_branches_of_the_row_are_deleted() {
     let What::DeleteBranches { branches, .. } = &plan.steps[0].what else { panic!("{plan:?}") };
     let names: Vec<&str> = branches.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["fix-cart", "search"]);
-    assert_eq!(row.name, format!("{} merged branches", names.len()));
-    assert!(row.reason.contains("fix-cart"), "{}", row.reason);
+    assert_eq!(row.name, format!("{} branches", names.len()));
     assert_eq!(plan.headline(), "Delete 2 merged branches?");
 }
 
@@ -1877,12 +2063,16 @@ fn a_build_folder_has_to_be_one() {
     fails(&lab.main, "is not inside the checkout");
     fails(&lab.main.join("src/../../precious"), "is not inside the checkout");
     fails(&lab.main.join("src"), "git keeps track of files in src");
-    fails(&lab.main.join(".git"), "there is a worktree in .git");
+    fails(&lab.main.join(".git"), "there is a git repository in .git");
     let inner = lab.main.join("vendored/w");
     lab.git(&["worktree", "add", "-q", inner.to_str().unwrap()]);
-    fails(&lab.main.join("vendored"), "there is a worktree in vendored");
+    fails(&lab.main.join("vendored"), "vendored/w is a git repository with work");
     let results = lab.run_with(&delete_builds(&lab, &[&target]), &|_, _| Some("zsh".into()), &|_| Ok(()));
     assert_eq!(results, [Err("zsh is in target".into())]);
+    lab.git(&["init", "-q", "build"]);
+    fails(&lab.main.join("build"), "there is a git repository in build");
+    lab.git(&["init", "-q", "out/clone"]);
+    fails(&lab.main.join("out"), "out/clone is a git repository with work");
 }
 
 // --------------------------------------------------------------- bringing back

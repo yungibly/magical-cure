@@ -204,7 +204,8 @@ impl Painter {
         self.shown = None;
     }
 
-    pub fn paint(&mut self, next: &Surface, out: &mut impl Write) -> io::Result<()> {
+    /// Returns how many bytes it took.
+    pub fn paint(&mut self, next: &Surface, out: &mut impl Write) -> io::Result<usize> {
         self.buf.clear();
         let prev = self.shown.as_ref().filter(|p| p.cols == next.cols && p.rows == next.rows);
         if prev.is_none() {
@@ -225,10 +226,13 @@ impl Painter {
                 if at != Some(x) {
                     let _ = write!(self.buf, "\x1b[{};{}H", y + 1, x + 1);
                 }
-                if style != Some(cell.style) {
-                    push_style(&mut self.buf, cell.style, self.depth);
-                    style = Some(cell.style);
+                let mut wanted = cell.style;
+                if let Some(now) = style.filter(|_| cell.ch == ' ' && !wanted.reverse) {
+                    // Of a blank, only its ground is seen.
+                    wanted = Style { bg: wanted.bg, reverse: false, ..now };
                 }
+                change_style(&mut self.buf, style, wanted, self.depth);
+                style = Some(wanted);
                 let mut utf = [0u8; 4];
                 self.buf.extend_from_slice(cell.ch.encode_utf8(&mut utf).as_bytes());
                 at = Some(x + cell.ch.width().unwrap_or(1).max(1));
@@ -241,32 +245,42 @@ impl Painter {
             out.flush()?;
         }
         self.shown = Some(next.clone());
-        Ok(())
+        Ok(self.buf.len())
     }
 }
 
-fn push_style(buf: &mut Vec<u8>, s: Style, depth: Depth) {
-    buf.extend_from_slice(b"\x1b[0");
-    for (on, code) in [(s.bold, ";1"), (s.dim, ";2"), (s.reverse, ";7")] {
-        if on {
-            buf.extend_from_slice(code.as_bytes());
+/// Go from one style to another, saying only what is different: a screen full of
+/// light is mostly this.
+fn change_style(buf: &mut Vec<u8>, from: Option<Style>, to: Style, depth: Depth) {
+    let known = from.filter(|f| (f.bold, f.dim, f.reverse) == (to.bold, to.dim, to.reverse));
+    let mut codes = String::new();
+    if known.is_none() {
+        codes.push('0');
+        for (on, code) in [(to.bold, ";1"), (to.dim, ";2"), (to.reverse, ";7")] {
+            codes += if on { code } else { "" };
         }
     }
-    push_ink(buf, s.fg, depth, 38);
-    push_ink(buf, s.bg, depth, 48);
-    buf.push(b'm');
+    let (fg, bg) = known.map_or((Ink::Default, Ink::Default), |f| (f.fg, f.bg));
+    for (from, to, base) in [(fg, to.fg, 38), (bg, to.bg, 48)] {
+        if from != to && depth > Depth::None {
+            codes += if codes.is_empty() { "" } else { ";" };
+            codes += &code(to, depth, base);
+        }
+    }
+    if !codes.is_empty() {
+        let _ = write!(buf, "\x1b[{codes}m");
+    }
 }
 
-fn push_ink(buf: &mut Vec<u8>, ink: Ink, depth: Depth, base: u8) {
-    let _ = match (ink, depth) {
-        (Ink::Default, _) | (_, Depth::None) => Ok(()),
-        (Ink::Ansi(n), _) if n < 8 => write!(buf, ";{}", base - 8 + n),
-        (Ink::Ansi(n), _) => write!(buf, ";{}", base + 52 + (n & 7)),
-        (Ink::Rgb(r, g, b), Depth::True) => write!(buf, ";{base};2;{r};{g};{b}"),
-        (Ink::Rgb(r, g, b), Depth::Ansi256) => write!(buf, ";{base};5;{}", to_256(r, g, b)),
+fn code(ink: Ink, depth: Depth, base: u8) -> String {
+    match (ink, depth) {
+        (Ink::Ansi(n), _) if n < 8 => format!("{}", base - 8 + n),
+        (Ink::Ansi(n), _) => format!("{}", base + 52 + (n & 7)),
+        (Ink::Rgb(r, g, b), Depth::True) => format!("{base};2;{r};{g};{b}"),
+        (Ink::Rgb(r, g, b), Depth::Ansi256) => format!("{base};5;{}", to_256(r, g, b)),
         // The theme picks from the 16 itself; a stray Rgb is left plain.
-        (Ink::Rgb(..), Depth::Ansi16) => Ok(()),
-    };
+        _ => format!("{}", base + 1),
+    }
 }
 
 /// Nearest entry of the 256-colour cube or its grey ramp.

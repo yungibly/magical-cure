@@ -1,8 +1,7 @@
 //! Real processes for tests: started in a folder of their own, away from the
 //! test itself, and ended with it.
 
-use super::{is_alive, table, ProcId, Sampler, Unit};
-use std::cell::RefCell;
+use super::{table, ProcId, Sampler, Unit};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -17,7 +16,6 @@ time.sleep(100)
 
 pub struct Stage {
     pub dir: PathBuf,
-    started: RefCell<Vec<ProcId>>,
 }
 
 impl Stage {
@@ -29,7 +27,7 @@ impl Stage {
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::write(dir.join("serve.py"), SERVE).unwrap();
         std::fs::write(dir.join("wait.py"), "import time\ntime.sleep(100)\n").unwrap();
-        Stage { dir, started: RefCell::default() }
+        Stage { dir }
     }
 
     pub fn folder(&self, name: &str) -> PathBuf {
@@ -50,9 +48,7 @@ impl Stage {
             .output()
             .unwrap();
         let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        let id = table::Proc::default().stat(pid).map(|s| ProcId { pid, start: s.start }).unwrap();
-        self.started.borrow_mut().push(id);
-        id
+        table::Proc::default().stat(pid).map(|s| ProcId { pid, start: s.start }).unwrap()
     }
 
     /// The unit with this process in it, once `ready` says yes.
@@ -77,14 +73,24 @@ impl Stage {
     }
 }
 
-/// Everything of ours that came from the stage ends with it.
+/// Everything that came from the stage ends with it. It is found by its folder:
+/// what was started in the background has lost its parents by now.
 impl Drop for Stage {
     fn drop(&mut self) {
-        let started = self.started.take();
-        let below = super::everything_below(&started);
-        for id in started.iter().chain(&below).filter(|id| is_alive(**id)) {
-            // SAFETY: a process this test started.
-            unsafe { libc::kill(id.pid as i32, libc::SIGKILL) };
+        // More than once, as one may have started another before it was killed.
+        for _ in 0..1000 {
+            let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+            let pids = pids.filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+            let here: Vec<u32> =
+                pids.filter(|p| table::cwd_of(*p).0.is_some_and(|c| c.starts_with(&self.dir))).collect();
+            if here.is_empty() {
+                break;
+            }
+            for pid in here {
+                // SAFETY: a process this test started, in a folder of its own.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }

@@ -30,6 +30,12 @@ pub struct Options {
 const QUIET: Duration = Duration::from_millis(200);
 const BUSY: Duration = Duration::from_millis(40);
 
+/// Bytes a second that may be drawn. The light of a finish on a large screen is a
+/// lot of them, and over a slow line keys would have to wait behind it. So big
+/// frames come less often; there is no saying how fast the line really is.
+const HERE: f64 = 4e6;
+const FAR_AWAY: f64 = 1e6;
+
 /// Run until the user quits.
 pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
     let mut term = Terminal::open()?;
@@ -37,6 +43,10 @@ pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
     let calm = options.calm || theme.depth < surface::Depth::Ansi256;
     let mut painter = Painter::new(theme.depth);
     let mut out = io::stdout().lock();
+    let is_far = ["SSH_CONNECTION", "SSH_TTY"].iter().any(|name| std::env::var_os(name).is_some());
+    let speed = if is_far { FAR_AWAY } else { HERE };
+    // Not before this may the next frame be drawn.
+    let mut free = 0.0;
     let start = Instant::now();
     let world = backend.world();
     // The pretend machine has its own calendar.
@@ -51,6 +61,7 @@ pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
     loop {
         for effect in effects.drain(..) {
             match effect {
+                // If something is being cleared, the engine finishes that and says so.
                 Effect::Quit => return Ok(()),
                 Effect::Start(plan) => backend.start(plan),
                 Effect::Undo => backend.undo(),
@@ -85,15 +96,16 @@ pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
         }
 
         app.tick(start.elapsed().as_secs_f64(), seconds_now() + ahead);
-        if app.dirty {
+        if app.dirty && app.time >= free {
             app.draw(&theme);
             if let Some(s) = &app.shown.surface {
-                painter.paint(s, &mut out)?;
+                free = app.time + painter.paint(s, &mut out)? as f64 / speed;
             }
         }
 
         let look = if app.is_busy() { BUSY } else { QUIET };
-        let wait = app.next_frame().map_or(look, |s| look.min(Duration::from_secs_f64(s.min(60.0))));
+        let frame = if app.dirty { Some(free - app.time) } else { app.next_frame() };
+        let wait = frame.map_or(look, |s| look.min(Duration::from_secs_f64(s.clamp(0.001, 60.0))));
         if terminal::poll(wait)? {
             app.tick(start.elapsed().as_secs_f64(), seconds_now() + ahead);
             while terminal::poll(Duration::ZERO)? {
@@ -114,6 +126,7 @@ pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
                 app.undoable = backend.undoable();
             }
         }
+        effects.extend(app.next_plan());
         match terminal::signal() {
             Some(Signal::End) => return Ok(()),
             // Something else may have drawn here while we were stopped.

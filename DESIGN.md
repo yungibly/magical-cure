@@ -12,7 +12,7 @@ One list. Every row is a *thing left around*, whatever its kind:
 |---|---|---|
 | worktree | `fix-cart-rounding`, merged | removing it, its branch and what runs in it |
 | running | `vite :5199`, its folder is gone | stopping it |
-| branches | `14 merged branches` in one repo | deleting them |
+| branches | `14 branches` of one repo, merged | deleting them |
 | build files | `storefront/target`, not built in 3 weeks | deleting the folder |
 
 Rows are grouped by how sure we are, never by kind:
@@ -32,13 +32,16 @@ These are the product. A change that breaks one is a bug, however nice it looks.
 
 - **"Can go" means nothing is lost.** All of its commits are in the base branch
   (merged, squashed or cherry-picked), nothing is uncommitted, no hand-made
-  ignored files (`.env`, a database) differ from the main checkout, and nobody
-  is using it. In doubt, it is not in this group, and the row says what the
-  doubt is. If git fails, that is a doubt.
+  ignored files (`.env`, a database) differ from the main checkout, no filter
+  hides a change from git (nbstripout: the output of a notebook), no other repo
+  with work in it is inside, and nobody is using it. In doubt, it is not in this
+  group, and the row says what the doubt is. If git fails, that is a doubt.
 - **Clearing a worktree or a branch can be undone.** Before removing, cure
-  keeps the commits, the uncommitted files and the hand-made ignored files.
+  keeps the commits, the uncommitted files and the hand-made ignored files. What
+  git ignores or filters may be secret, so it is kept outside of the repo.
   `u` brings back the last clearing. If the copy cannot be made, nothing is
-  removed.
+  removed. Another repo inside cannot be copied, so it has to be a download, like
+  those in CMake's `_deps`: clean, and with nothing that its remote does not have.
 - **A worktree with somebody in it is never swept.** A live agent, an editor, or
   the shell cure was started from.
 - **Only what was shown is touched.** The confirmation, `--dry-run` and the
@@ -86,7 +89,7 @@ of sparkle.
  ▌  fix-cart-rounding   storefront   merged                vite :5174         223 MB  188 MB    1d
   ✦ upgrade-react-20    storefront   squash-merged         tsserver           254 MB  236 MB    3d
     vite :5199                       its folder is gone                       153 MB            2d
-    14 merged branches  storefront   claude/header-sticky, …                                   12d
+    14 branches         storefront   merged                                                    12d
     ghosty              notes        folder is gone                                             8d
 
     Gone quiet
@@ -100,7 +103,7 @@ of sparkle.
   ♡ a11y-pass           storefront   demo for friday                                  131 MB   12d
     storefront                       main checkout         storybook :6006    163 MB            5h
 
-    space mark   x clear   s sweep   enter open   tab running   p keep   t trim   ? keys
+    space mark   x clear   s sweep   enter open   tab running   ? keys
 ```
 
 It is set like a table in print: no boxes, no lines, one left edge that names,
@@ -120,7 +123,10 @@ it: the bar of the cursor, `✦`, `♡`, and `●` where there is no running col
   running column (an agent then is a `●` in the margin), disk, memory. A name is
   cut only if there is nothing else left; but a few long ones do not take the
   room of everybody else. A reason that is long flows on into the running column
-  if nothing runs there.
+  if nothing runs there. A column with nothing in it is left out.
+- **A worktree next to its repo** (`billing-api-invoice-pdf`) is called what is
+  left without the repo, which stands beside it. Both names work on the command
+  line.
 - `enter` or `→` opens a row in place: branch, folder, what is not in the base
   branch, unsaved files, and each program on its own line, which the cursor can
   reach so that one server can be stopped alone. `←` closes. Branch names that
@@ -134,20 +140,28 @@ it: the bar of the cursor, `✦`, `♡`, and `●` where there is no running col
   does not repeat the list as a list of steps; it says what happens, in facts:
   *removes*, *deletes*, *stops*, *careful* (somebody is in there), *only here*
   (what is kept for undo), *stays* (asked for, but not possible). An agent that
-  would be stopped is named first, in amber, with what it is doing.
+  would be stopped is named first, in amber, with what it is doing. The worktrees
+  are named only if some of their rows are out of sight.
 - **Clearing is seen where it happens.** The row says `clearing`, then turns into
   light and is gone. Gaps close together, not one by one, so that the list does
   not twitch. The finish belongs to three or more things that all went well. The
-  list can be used all the while. What could not be cleared stays, with the
+  list can be used all the while: what is said yes to during a plan comes after
+  it. A step that takes long twinkles. What could not be cleared stays, with the
   reason on its row.
+- **A frame costs bytes.** The light of a finish is up to 70 KB a frame on a large
+  screen, so after a big frame the next one waits, longer over ssh. It is a
+  function of the time, so fewer frames are as fast.
 - **The list stands still.** The cursor stays on its row, and the row where it is
   on the screen, whatever comes and goes. Order is by weight in coarse steps;
   while the first sizes come in, by name. Memory moves only if it changed by
   more than a few percent. Nothing is said about a program on its own before all
   repos are known.
-- One line of keys, only those that do something on this row. The rest is under
-  `?`, with what the four groups mean.
-- Works from 60x16 up. Content stops growing at 124 columns.
+- One line of keys, the same from row to row, so that it can be learned and does
+  not flicker while the cursor moves. An opened row adds what can be done with it
+  (diff, keep, trim). The rest is under `?`, with what the four groups mean.
+- Works from 60x16 up. Content stops growing at 124 columns and then stands in the
+  middle, like a page: longer rows cannot be followed by eye, and one side of a
+  screen left empty looks like something is missing.
 
 ### Colours
 

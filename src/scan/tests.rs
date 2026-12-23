@@ -681,6 +681,9 @@ fn changes_are_complete_and_leave_out_other_worktrees() {
 #[test]
 fn hand_made_files_that_git_ignores() {
     let kit = Kit::new();
+    write(&kit.shop, "mix.exs", "defmodule Shop.MixProject do");
+    write(&kit.shop, ".git/info/exclude", "/deps/\n");
+    kit.commit(&kit.shop, "mix");
     write(&kit.shop, ".env", "KEY=1\n");
     write(&kit.shop, ".env.local", "KEY=1\n");
     let path = kit.worktree("feature");
@@ -695,15 +698,46 @@ fn hand_made_files_that_git_ignores() {
     write(&path, "data/import.csv", "1;2");
     write(&path, "data/__pycache__/x.db", "noise");
     write(&path, "data/run", "\u{7f}ELF....");
+    write(&path, "data/env/pyvenv.cfg", "noise");
+    write(&path, "data/env/lib/x.py", "noise");
+    write(&path, "data/debug/CMakeCache.txt", "noise");
+    write(&path, "data/debug/Makefile", "noise");
+    write(&path, "deps/jason/mix.exs", "noise");
+    // Made with `python -m venv .`, right next to the work.
+    write(&path, "data/tool/pyvenv.cfg", "");
+    write(&path, "data/tool/main.py", "work");
+    // A download is not.
+    for place in ["data/download", "download"] {
+        kit.git(&kit.dir, &["clone", "-q", "shop", path.join(place).to_str().unwrap()]);
+    }
     let clone = path.join("data/clone");
     kit.git(&path, &["init", "-q", clone.to_str().unwrap()]);
-    let found = kit.look("feature").local_files;
-    let expected = [".env.local", "data/clone", "data/import.csv", "dev.db"].map(PathBuf::from);
+    let feature = kit.look("feature");
+    assert_eq!(feature.changes, []);
+    let found = feature.local_files;
+    let expected = [".env.local", "data/clone", "data/import.csv", "data/tool/main.py", "dev.db"].map(PathBuf::from);
     assert_eq!(found, expected);
     for i in 0..2500 {
         write(&path, &format!("data/{i}.json"), "{}");
     }
     assert_eq!(kit.look("feature").local_files, [".env.local", "data", "dev.db"].map(PathBuf::from));
+}
+
+#[test]
+fn a_build_folder_that_the_project_has_files_in_is_not_generated() {
+    let kit = Kit::new();
+    write(&kit.shop, ".gitignore", ".env*\n*.js\nnode_modules/\ndist/*\n!dist/.gitkeep\n");
+    write(&kit.shop, "build/release.sh", "make\n");
+    write(&kit.shop, "vendor/lib/lib.go", "package lib\n");
+    write(&kit.shop, "dist/.gitkeep", "");
+    kit.commit(&kit.shop, "scripts");
+    let path = kit.worktree("feature");
+    write(&path, "build/.env.release", "KEY=1\n");
+    write(&path, "build/node_modules/a/.env", "noise");
+    write(&path, "vendor/lib/.env", "KEY=1\n");
+    // This one is only kept so that it exists.
+    write(&path, "dist/bundle.js", "noise");
+    assert_eq!(kit.look("feature").local_files, ["build/.env.release", "vendor/lib/.env"].map(PathBuf::from));
 }
 
 #[test]
@@ -721,6 +755,57 @@ fn edits_that_git_was_told_not_to_mention() {
 }
 
 #[test]
+fn edits_that_a_filter_hides() {
+    let kit = Kit::new();
+    let set = |name: &str, clean: &str, smudge: &str| {
+        kit.git(&kit.shop, &["config", &format!("filter.{name}.clean"), clean]);
+        kit.git(&kit.shop, &["config", &format!("filter.{name}.smudge"), smudge]);
+    };
+    set("strip", "sed -e /output/d", "cat");
+    set("crypt", "tr a-z b-za", "tr b-za a-z");
+    kit.git(&kit.shop, &["config", "filter.crypt.required", "true"]);
+    // Would fetch it.
+    set("annex", "sed -e /output/d", "touch fetched; cat");
+    write(&kit.shop, ".gitattributes", "*.nb text filter=strip\n*.key filter=crypt\n*.bin filter=annex\n*.none filter=other\n");
+    for file in ["my books/a b.nb", "ü.nb", "windows.nb", "same.nb", "secret.key", "large.bin", "x.none"] {
+        write(&kit.shop, file, "code\n");
+    }
+    kit.commit(&kit.shop, "books");
+    let path = kit.worktree("feature");
+    assert_eq!(fs::read_to_string(path.join("secret.key")).unwrap(), "code\n");
+    fs::remove_file(path.join("fetched")).unwrap();
+    let nothing = kit.look("feature");
+    assert_eq!((nothing.local_files, nothing.trouble), (vec![], None));
+
+    write(&path, "my books/a b.nb", "code\noutput that took an hour\n");
+    write(&path, "ü.nb", "output\ncode\n");
+    write(&path, "windows.nb", "code\r\n");
+    write(&path, "large.bin", "code\noutput\n");
+    write(&path, "same.nb", "code\noutput\n");
+    write(&kit.shop, "same.nb", "code\noutput\n");
+    kit.git(&path, &["add", "-A"]);
+    let found = kit.look("feature");
+    assert_eq!((found.changes, found.trouble), (vec![], None));
+    assert_eq!(found.local_files, ["my books/a b.nb", "ü.nb"].map(PathBuf::from));
+    assert!(!path.join("fetched").exists());
+
+    // One that has changed is named once. And in doubt, it is only here.
+    write(&path, "ü.nb", "more code\noutput\n");
+    set("crypt", "tr a-z b-za", "false");
+    write(&kit.shop, "secret.key", "another\n");
+    let found = kit.look("feature");
+    assert_eq!((found.changes.len(), found.trouble), (1, None));
+    assert_eq!(found.local_files, ["my books/a b.nb", "secret.key"].map(PathBuf::from));
+
+    // Only this worktree has the filter.
+    kit.git(&kit.shop, &["config", "extensions.worktreeConfig", "true"]);
+    kit.git(&path, &["config", "--worktree", "filter.other.clean", "sed -e /output/d"]);
+    write(&path, "x.none", "code\noutput\n");
+    kit.git(&path, &["add", "x.none"]);
+    assert_eq!(kit.look("feature").local_files, ["my books/a b.nb", "secret.key", "x.none"].map(PathBuf::from));
+}
+
+#[test]
 fn commits_in_a_submodule_that_exist_nowhere_else() {
     let kit = Kit::new();
     kit.git(&kit.dir, &["clone", "-q", "--bare", "shop", "library.git"]);
@@ -732,6 +817,11 @@ fn commits_in_a_submodule_that_exist_nowhere_else() {
     let inner = path.join("library");
     write(&inner, "a.txt", "a");
     assert_eq!(kit.look("feature").changes.len(), 1);
+    // Git says nothing about these two.
+    write(&inner, ".env", "KEY=1");
+    kit.git(&inner, &["update-index", "--assume-unchanged", "tax.txt"]);
+    change(&inner, "tax.txt", 3, "only here");
+    assert_eq!(kit.look("feature").local_files, ["library/.env", "library/tax.txt"].map(PathBuf::from));
     kit.commit(&inner, "in the library");
     kit.commit(&path, "newer library");
     kit.git(&kit.shop, &["merge", "-q", "feature"]);
@@ -777,6 +867,13 @@ fn in_the_middle_of_something() {
     kit.git(&path, &["rebase", "--abort"]);
     kit.try_git(&path, &["merge", "main"]).unwrap_err();
     assert_eq!(kit.look("feature").midway.as_deref(), Some("merge"));
+    kit.git(&path, &["merge", "--abort"]);
+    // The first of two is done, the other one is still to come.
+    change(&kit.shop, "cart.txt", 3, "more");
+    kit.commit(&kit.shop, "more cart");
+    kit.try_git(&path, &["cherry-pick", "main~", "main"]).unwrap_err();
+    kit.commit(&path, "both");
+    assert_eq!(kit.look("feature").midway.as_deref(), Some("cherry-pick"));
 }
 
 #[test]
@@ -997,6 +1094,14 @@ fn looking_changes_nothing() {
     set_time(&kit.shop.join("cart.txt"), START);
 
     write(&path, "target/CACHEDIR.TAG", &"x".repeat(2 << 20));
+    let inner = path.join("target/inner");
+    kit.git(&kit.dir, &["clone", "-q", "shop", inner.to_str().unwrap()]);
+    set_time(&inner.join("cart.txt"), START);
+    write(&kit.shop, ".git/info/attributes", "notes.nb filter=strip\n");
+    kit.git(&kit.shop, &["config", "filter.strip.clean", "sed -e /output/d"]);
+    write(&path, "notes.nb", "code\n");
+    kit.commit(&path, "notes");
+    write(&path, "notes.nb", "code\noutput\n");
 
     let look = || {
         let before = listing(&kit.dir);

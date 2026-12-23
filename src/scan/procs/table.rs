@@ -396,11 +396,39 @@ pub fn exe_of(pid: u32) -> String {
 
 /// Is this folder part of somebody's project? Either it is in a git checkout, or
 /// it is gone and was not one of the hidden or system folders programs keep for
-/// themselves. A home folder that is itself a checkout (dotfiles) does not count.
+/// themselves. A home folder that is itself a checkout (dotfiles) does not count,
+/// nor does what is installed in a project.
 pub fn is_project(path: &Path, gone: bool, home: &Path) -> bool {
-    let up = || path.ancestors().take_while(|p| *p != home && p.parent().is_some());
-    up().any(|p| p.join(".git").exists())
-        || (gone && up().next().is_some() && !is_installed(path) && !path.to_string_lossy().contains("/."))
+    if path.iter().any(|part| part == "node_modules") {
+        return false;
+    }
+    up(path, home).any(|p| p.join(".git").exists())
+        || (gone && up(path, home).next().is_some() && !is_installed(path) && !is_hidden(path))
+}
+
+fn up<'a>(path: &'a Path, home: &'a Path) -> impl Iterator<Item = &'a Path> {
+    path.ancestors().take_while(move |p| *p != home && p.parent().is_some())
+}
+
+fn is_hidden(path: &Path) -> bool {
+    path.to_string_lossy().contains("/.")
+}
+
+/// Does the file of an unknown program that runs in `cwd` come from a project, or
+/// from the folder for scratch files? Editors' helpers, plugins and desktop
+/// programs are started from a checkout too, but they are kept elsewhere.
+pub fn is_homemade(file: &Path, cwd: &Path, gone: bool, home: &Path) -> bool {
+    let path = cwd.join(file).canonicalize();
+    let lost = path.is_err();
+    let path = path.unwrap_or_else(|_| cwd.join(file));
+    // Some plugins are checkouts themselves, in a hidden folder. So are the
+    // worktrees of some agents, but then it runs in there.
+    let is_project = |p: &Path| (cwd.starts_with(p) || !is_hidden(p)) && p.join(".git").exists();
+    !is_installed(file)
+        && (up(&path, home).any(is_project)
+            || (path.starts_with(std::env::temp_dir()) && !is_hidden(&path))
+            // It went with the folder. What is kept elsewhere would still be there.
+            || (gone && lost))
 }
 
 /// Is this file or folder part of the system or of an installed program?
@@ -550,10 +578,33 @@ mod tests {
         let home = tmp.join("home");
         assert!(is_project(&repo.join("web"), false, &home));
         assert!(is_project(&repo.join(".claude/worktrees/gone"), true, &home));
+        assert!(!is_project(&repo.join("node_modules/pyright/dist"), false, &home));
         assert!(!is_project(&home.join("code"), false, &home));
         assert!(is_project(&home.join("code/shop-gone"), true, &home));
         assert!(!is_project(&home.join(".cache/app"), true, &home));
         assert!(!is_project(Path::new("/opt/app-1.2"), true, &home));
+        fs::write(repo.join("worker.py"), "").unwrap();
+        fs::create_dir_all(home.join(".apps")).unwrap();
+        fs::write(home.join(".apps/draw"), "").unwrap();
+        assert!(is_homemade(Path::new("../worker.py"), &repo.join("web"), false, &home));
+        assert!(!is_homemade(Path::new("../../.apps/draw"), &repo, false, &home));
+        let is_homemade = |file: &str, cwd: &Path| is_homemade(&home.join(file), cwd, !cwd.exists(), &home);
+        let tree = home.join(".agent/worktrees/feat");
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join(".git"), "").unwrap();
+        for (file, cwd) in [
+            ("code/shop/worker.py", &repo),
+            ("code/shop/.venv/bin/worker", &repo),
+            ("code/shop/worker.py", &tree),
+            (".agent/worktrees/feat/worker.py", &tree),
+            (".agent/worktrees/gone/worker.py", &home.join(".agent/worktrees/gone")),
+        ] {
+            assert!(is_homemade(file, cwd), "{file}");
+        }
+        fs::create_dir_all(home.join(".tmux/plugins/x/.git")).unwrap();
+        for file in [".tmux/plugins/x/run.sh", ".vscode-server/code-1a", ".local/bin/tool", "/home/u/apps/draw/draw"] {
+            assert!(!is_homemade(file, &repo), "{file}");
+        }
         // Dotfiles kept in git do not make everything a project.
         fs::create_dir_all(home.join(".git")).unwrap();
         assert!(!is_project(&home.join("code"), false, &home));

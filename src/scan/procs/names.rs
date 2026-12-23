@@ -18,8 +18,6 @@ pub enum Role {
     Mcp,
     /// A tool people know by name: vite, pytest.
     Tool,
-    /// The same, but it goes on in the background by design: postgres, sccache.
-    Daemon,
     /// Starts another program again and again, or several at once: nodemon,
     /// turbo, make. Gives its name only if nothing below it has a better one.
     Runner,
@@ -50,10 +48,17 @@ pub struct Class {
     pub role: Role,
     pub kind: Kind,
     pub label: Cow<'static, str>,
+    /// For what we know nothing about: the script or program file. None if it
+    /// was given code instead.
+    pub file: Option<String>,
 }
 
 fn class(role: Role, kind: Kind, label: impl Into<Cow<'static, str>>) -> Class {
-    Class { role, kind, label: label.into() }
+    Class { role, kind, label: label.into(), file: None }
+}
+
+fn own(file: &str, label: String) -> Class {
+    Class { file: Some(file.trim_start_matches("file://").to_string()), ..class(Role::Program, Kind::Other, label) }
 }
 
 /// `comm` is the kernel's name for the process, `exe` the path of its program,
@@ -66,11 +71,14 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
     let name = base(first);
     let exe_name = base(exe);
 
-    if is_shell(&name) {
-        let role = if waits_for_commands(rest) { Role::Shell } else { Role::Script };
-        return class(role, Kind::Shell, name);
+    if is_in(SHELLS, &name) {
+        return match shell_script(rest) {
+            None => class(Role::Shell, Kind::Shell, name),
+            Some("") => class(Role::Script, Kind::Shell, format!("{name} -c")),
+            Some(file) => Class { role: Role::Script, kind: Kind::Shell, ..own(file, file_name(file).to_string()) },
+        };
     }
-    if is_wrapper(&name) {
+    if is_in(WRAPPERS, &name) {
         return class(Role::Wrapper, Kind::Other, name);
     }
 
@@ -83,13 +91,13 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
     // Editors run their extensions' scripts with their own binary.
     let own_script = |a: &&&str| a.contains("/resources/app/") || a.contains("/extensions/");
     let script = rest.iter().filter(own_script).find(|a| a.starts_with('/') && has_script_ending(a));
-    if let (Some(path), Some(_)) = (script, editor(&name).or_else(|| editor(&exe_name))) {
+    if let (Some(path), Some(_)) = (script, find(EDITORS, &name).or_else(|| find(EDITORS, &exe_name))) {
         let found = by_script(path, &[]);
         let role = if found.role == Role::Lsp { Role::Lsp } else { Role::Part };
         return Class { role, ..found };
     }
 
-    if is_browser(&name) || is_browser(&exe_name) {
+    if is_in(BROWSERS, &name) || is_in(BROWSERS, &exe_name) {
         return match is_driven(exe, rest) {
             true => class(Role::Helper, Kind::Test, browser_label(&name, rest)),
             false => class(Role::Outside, Kind::Other, name),
@@ -98,7 +106,7 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
 
     let language = language(&name).or_else(|| match tool(&name, rest) {
         // A program that wrote a title over its arguments: `next-server (v15)`.
-        None if agent(&name).is_none() && editor(&name).is_none() => language(&exe_name),
+        None if find(AGENTS, &name).is_none() && find(EDITORS, &name).is_none() => language(&exe_name),
         _ => None,
     });
     if let Some(language) = language {
@@ -108,14 +116,14 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
     }
 
     let in_claude = exe.contains("/claude/versions/").then_some("claude");
-    let agent = agent(&name).or_else(|| agent(&exe_name)).or(in_claude).or_else(|| agent(comm));
+    let agent = find(AGENTS, &name).or_else(|| find(AGENTS, &exe_name)).or(in_claude).or_else(|| find(AGENTS, comm));
     if let Some(label) = agent {
         return agent_class(label, rest);
     }
-    if let Some(label) = editor(&name).or_else(|| editor(&exe_name)) {
+    if let Some(label) = find(EDITORS, &name).or_else(|| find(EDITORS, &exe_name)) {
         return class(Role::Editor, Kind::Editor, label);
     }
-    if is_outside(&name) || is_outside(&exe_name) {
+    if is_in(OUTSIDE, &name) || is_in(OUTSIDE, &exe_name) {
         return class(Role::Outside, Kind::Other, name);
     }
     if let Some(found) = tool(&name, rest).or_else(|| tool(&exe_name, rest)) {
@@ -129,14 +137,20 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
     }
     let shown = file_name(first).trim_start_matches('-').to_string();
     // A script that gave itself a title is still a script, wherever node is.
-    let installed = language.is_none() && (exe.is_empty() || is_installed(Path::new(exe)));
-    class(if installed { Role::Unknown } else { Role::Program }, Kind::Other, shown)
+    match language {
+        Some(_) => class(Role::Program, Kind::Other, shown),
+        None if exe.is_empty() || is_installed(Path::new(exe)) => class(Role::Unknown, Kind::Other, shown),
+        None => own(exe, shown),
+    }
 }
 
 /// The arguments, or the words of the title that was written over them.
 fn words(args: &[String]) -> Vec<&str> {
     match args {
-        [title] if title.contains(' ') && !title.starts_with('/') => title.split_ascii_whitespace().collect(),
+        // A path may have blanks in it. Chrome writes one with arguments.
+        [title] if title.contains(' ') && (!title.starts_with('/') || title.contains(" --")) => {
+            title.split_ascii_whitespace().collect()
+        }
         _ => args.iter().map(String::as_str).collect(),
     }
 }
@@ -150,29 +164,31 @@ fn base(path: &str) -> String {
     file_name(path).trim_start_matches(['-', '[', '(']).trim_end_matches([':', ')', ']']).to_ascii_lowercase()
 }
 
-// ---------------------------------------------------------------- shells
-
-fn is_shell(name: &str) -> bool {
-    matches!(
-        name,
-        "sh" | "bash"
-            | "zsh"
-            | "fish"
-            | "dash"
-            | "ash"
-            | "ksh"
-            | "mksh"
-            | "tcsh"
-            | "csh"
-            | "nu"
-            | "xonsh"
-            | "elvish"
-            | "pwsh"
-    )
+/// Looks a name up in a table of lines like `vim: vim vi gvim`: what stands in
+/// front is what people call the program. Without that, each name in the line
+/// is the one people use.
+fn find(table: &'static str, name: &str) -> Option<&'static str> {
+    // Most names are in no table, and to see that is much quicker this way.
+    if !table.contains(name) {
+        return None;
+    }
+    table.lines().find_map(|line| match line.split_once(": ") {
+        Some((label, names)) => names.split(' ').any(|n| n == name).then(|| label.trim_start()),
+        None => line.split_whitespace().find(|n| *n == name),
+    })
 }
 
-/// True for `bash`, `zsh -il`; false for `sh -c ...` and `bash dev.sh`.
-fn waits_for_commands(rest: &[&str]) -> bool {
+fn is_in(table: &'static str, name: &str) -> bool {
+    find(table, name).is_some()
+}
+
+// ---------------------------------------------------------------- shells
+
+const SHELLS: &str = "sh bash zsh fish dash ash ksh mksh tcsh csh nu xonsh elvish pwsh";
+
+/// None for `bash`, `zsh -il`, which wait for commands; `dev.sh` for `bash dev.sh`;
+/// nothing for `sh -c ...`.
+fn shell_script<'a>(rest: &[&'a str]) -> Option<&'a str> {
     let mut args = rest.iter();
     while let Some(arg) = args.next() {
         match *arg {
@@ -180,103 +196,44 @@ fn waits_for_commands(rest: &[&str]) -> bool {
             | "--env-config" => {
                 args.next();
             }
-            "--command" | "-Command" | "-File" | "--commands" => return false,
+            "--command" | "-Command" | "-File" | "--commands" => return Some(""),
             a if a.starts_with("--") => {}
             a if a.starts_with('-') || a.starts_with('+') => {
                 if a.contains('c') {
-                    return false;
+                    return Some("");
                 }
             }
-            _ => return false,
+            file => return Some(file),
         }
     }
-    true
+    None
 }
 
-fn is_wrapper(name: &str) -> bool {
-    matches!(
-        name,
-        "env"
-            | "setsid"
-            | "nohup"
-            | "nice"
-            | "ionice"
-            | "chrt"
-            | "taskset"
-            | "timeout"
-            | "stdbuf"
-            | "unbuffer"
-            | "time"
-            | "script"
-            | "xargs"
-            | "sudo"
-            | "doas"
-            | "flock"
-            | "dotenv"
-            | "dotenvx"
-            | "cross-env"
-            | "cross-env-shell"
-            | "env-cmd"
-            | "direnv"
-            | "nix"
-            | "nix-shell"
-            | "devbox"
-            | "mise"
-            | "asdf"
-            | "rtx"
-            | "volta"
-            | "volta-shim"
-            | "fnm"
-            | "proto"
-            | "infisical"
-            | "doppler"
-            | "op"
-            | "chamber"
-            | "aws-vault"
-            | "strace"
-            | "ltrace"
-            | "rr"
-            | "valgrind"
-            | "bwrap"
-            | "firejail"
-            | "codex-linux-sandbox"
-            | "xvfb-run"
-            | "dbus-run-session"
-            | "rustup"
-            | "prlimit"
-    )
-}
+const WRAPPERS: &str = "
+    env setsid nohup nice ionice chrt taskset timeout stdbuf unbuffer time script xargs sudo doas flock prlimit
+    dotenv dotenvx cross-env cross-env-shell env-cmd direnv nix nix-shell devbox mise asdf rtx volta volta-shim fnm
+    proto rustup infisical doppler op chamber aws-vault strace ltrace rr valgrind bwrap firejail codex-linux-sandbox
+    xvfb-run dbus-run-session";
 
 // ------------------------------------------------- agents, editors, the rest
 
-fn agent(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "claude" | "claude-code" | "@anthropic-ai/claude-code" => "claude",
-        "codex" | "@openai/codex" => "codex",
-        "opencode" | "opencode-ai" => "opencode",
-        "gemini" | "gemini-cli" | "@google/gemini-cli" => "gemini",
-        "aider" | "aider-chat" => "aider",
-        "amp" | "@sourcegraph/amp" => "amp",
-        "goose" => "goose",
-        "crush" | "@charmland/crush" => "crush",
-        "cursor-agent" => "cursor-agent",
-        "copilot" | "@github/copilot" => "copilot",
-        "qwen" | "qwen-code" | "@qwen-code/qwen-code" => "qwen",
-        "pi" | "pi-coding-agent" | "@mariozechner/pi-coding-agent" => "pi",
-        "droid" => "droid",
-        "auggie" | "@augmentcode/auggie" => "auggie",
-        "cline" => "cline",
-        "kilo" | "kilocode" | "@kilocode/cli" => "kilocode",
-        "kimi" | "kimi-cli" => "kimi",
-        "kiro-cli" | "qchat" => "kiro",
-        "plandex" => "plandex",
-        "openhands" => "openhands",
-        "codebuff" => "codebuff",
-        "gptme" => "gptme",
-        "vibe" | "mistral-vibe" => "vibe",
-        _ => return None,
-    })
-}
+const AGENTS: &str = "
+    claude: claude claude-code @anthropic-ai/claude-code
+    codex: codex @openai/codex
+    opencode: opencode opencode-ai
+    gemini: gemini gemini-cli @google/gemini-cli
+    aider: aider aider-chat
+    amp: amp @sourcegraph/amp
+    crush: crush @charmland/crush
+    copilot: copilot @github/copilot
+    qwen: qwen qwen-code @qwen-code/qwen-code
+    pi: pi pi-coding-agent @mariozechner/pi-coding-agent
+    auggie: auggie @augmentcode/auggie
+    kilocode: kilo kilocode @kilocode/cli
+    kimi: kimi kimi-cli
+    kiro: kiro-cli qchat
+    vibe: vibe mistral-vibe
+    cursor-agent goose droid cline plandex openhands codebuff gptme";
 
 /// The same program can also be told to be something else.
 fn agent_class(label: &'static str, rest: &[&str]) -> Class {
@@ -287,66 +244,31 @@ fn agent_class(label: &'static str, rest: &[&str]) -> Class {
     }
 }
 
-fn editor(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "code" | "code-insiders" | "code-oss" | "code-server" | "codium" | "vscodium" => "vs code",
-        "cursor" => "cursor",
-        "windsurf" => "windsurf",
-        "kiro" => "kiro",
-        "trae" => "trae",
-        "positron" => "positron",
-        "antigravity" => "antigravity",
-        "zed" | "zed-editor" | "zeditor" | "zed-remote-server" => "zed",
-        "vim" | "vi" | "gvim" | "vimx" | "vim.basic" | "vim.tiny" | "vim.gtk3" => "vim",
-        "nvim" | "nvim-qt" | "neovide" => "nvim",
-        "emacs" | "emacs-gtk" | "emacs-nox" | "emacs-pgtk" | "emacsclient" => "emacs",
-        "hx" | "helix" => "helix",
-        "kak" => "kakoune",
-        "nano" => "nano",
-        "micro" => "micro",
-        "subl" | "sublime_text" => "sublime text",
-        "idea" | "idea64" | "idea.sh" => "idea",
-        "webstorm" | "webstorm64" => "webstorm",
-        "pycharm" | "pycharm64" => "pycharm",
-        "goland" | "goland64" => "goland",
-        "rustrover" | "rustrover64" => "rustrover",
-        "clion" | "clion64" => "clion",
-        "phpstorm" | "phpstorm64" => "phpstorm",
-        "rubymine" | "rubymine64" => "rubymine",
-        "studio" | "studio64" | "android-studio" => "android studio",
-        "lapce" => "lapce",
-        "gedit" | "gnome-text-editor" | "kate" => "editor",
-        _ => return None,
-    })
-}
+const EDITORS: &str = "
+    vs code: code code-insiders code-oss code-server codium vscodium
+    zed: zed zed-editor zeditor zed-remote-server
+    vim: vim vi gvim vimx vim.basic vim.tiny vim.gtk3
+    nvim: nvim nvim-qt neovide
+    emacs: emacs emacs-gtk emacs-nox emacs-pgtk emacsclient
+    helix: hx helix
+    kakoune: kak
+    sublime text: subl sublime_text
+    idea: idea idea64 idea.sh
+    webstorm: webstorm webstorm64
+    pycharm: pycharm pycharm64
+    goland: goland goland64
+    rustrover: rustrover rustrover64
+    clion: clion clion64
+    phpstorm: phpstorm phpstorm64
+    rubymine: rubymine rubymine64
+    android studio: studio studio64 android-studio
+    editor: gedit gnome-text-editor kate
+    cursor windsurf kiro trae positron antigravity nano micro lapce";
 
-fn is_browser(name: &str) -> bool {
-    matches!(
-        name,
-        "chrome"
-            | "google-chrome"
-            | "google-chrome-stable"
-            | "chromium"
-            | "chromium-browser"
-            | "headless_shell"
-            | "chrome-headless-shell"
-            | "firefox"
-            | "firefox-bin"
-            | "firefox-esr"
-            | "librewolf"
-            | "zen"
-            | "zen-bin"
-            | "brave"
-            | "brave-browser"
-            | "msedge"
-            | "microsoft-edge"
-            | "opera"
-            | "vivaldi"
-            | "vivaldi-bin"
-            | "epiphany"
-            | "minibrowser"
-    )
-}
+const BROWSERS: &str = "
+    chrome google-chrome google-chrome-stable chromium chromium-browser headless_shell chrome-headless-shell firefox
+    firefox-bin firefox-esr librewolf zen zen-bin brave brave-browser msedge microsoft-edge opera vivaldi vivaldi-bin
+    epiphany minibrowser";
 
 /// Is a program at the wheel of this browser, rather than a person?
 fn is_driven(exe: &str, rest: &[&str]) -> bool {
@@ -377,29 +299,19 @@ fn browser_label(name: &str, rest: &[&str]) -> &'static str {
     }
 }
 
-fn is_outside(name: &str) -> bool {
-    matches!(
-        name,
-        // Terminals and what keeps them open.
-        "gnome-terminal-server" | "gnome-terminal" | "kgx" | "ptyxis" | "ptyxis-agent" | "kitty" | "kitten" | "alacritty"
-            | "wezterm" | "wezterm-gui" | "wezterm-mux-server" | "foot" | "footclient" | "ghostty" | "konsole" | "xterm"
-            | "uxterm" | "urxvt" | "urxvtd" | "st" | "tilix" | "terminator" | "xfce4-terminal" | "rio" | "warp"
-            | "warp-terminal" | "tabby" | "hyper" | "contour" | "tmux" | "screen" | "zellij" | "dtach" | "abduco" | "ttyd"
-            // The way in and out of the machine.
-            | "sshd" | "sshd-session" | "sshd-auth" | "ssh" | "ssh-agent" | "autossh" | "mosh-server" | "mosh-client"
-            | "et" | "etserver" | "etterminal" | "login" | "su" | "agetty"
-            // What starts programs on purpose.
-            | "systemd" | "init" | "sd-pam" | "tini" | "dumb-init" | "docker-init" | "catatonit" | "supervisord" | "pm2"
-            | "cron" | "crond" | "atd" | "runsv" | "runsvdir" | "s6-svscan" | "s6-supervise" | "containerd-shim"
-            | "containerd-shim-runc-v2" | "conmon" | "docker-proxy" | "slirp4netns" | "pasta" | "rootlesskit"
-            // Desktop programs that listen on a port or may be started from a checkout.
-            | "gnome-shell" | "plasmashell" | "kwin_wayland" | "xorg" | "xwayland" | "sway" | "hyprland" | "nautilus"
-            | "dolphin" | "thunderbird" | "discord" | "slack" | "spotify" | "steam" | "obsidian" | "signal-desktop"
-            | "telegram-desktop" | "zoom" | "teams" | "1password" | "dropbox" | "syncthing" | "vlc" | "mpv" | "gimp"
-            | "blender" | "soffice.bin" | "oosplash" | "claude-desktop" | "chatgpt" | "postman" | "insomnia" | "dbeaver"
-            | "docker-desktop" | "jetbrains-toolbox"
-    )
-}
+/// Terminals and what keeps them open; the way in and out of the machine; what
+/// starts programs on purpose; desktop programs that listen on a port or may be
+/// started from a checkout.
+const OUTSIDE: &str = "
+    gnome-terminal-server gnome-terminal kgx ptyxis ptyxis-agent kitty kitten alacritty wezterm wezterm-gui
+    wezterm-mux-server foot footclient ghostty konsole xterm uxterm urxvt urxvtd st tilix terminator xfce4-terminal rio
+    warp warp-terminal tabby hyper contour tmux screen zellij dtach abduco ttyd
+    sshd sshd-session sshd-auth ssh ssh-agent autossh mosh-server mosh-client et etserver etterminal login su agetty
+    systemd init sd-pam tini dumb-init docker-init catatonit supervisord pm2 cron crond atd runsv runsvdir s6-svscan
+    s6-supervise containerd-shim containerd-shim-runc-v2 conmon docker-proxy slirp4netns pasta rootlesskit
+    gnome-shell plasmashell kwin_wayland xorg xwayland sway hyprland nautilus dolphin thunderbird discord slack spotify
+    steam obsidian signal-desktop telegram-desktop zoom teams 1password dropbox syncthing vlc mpv gimp blender
+    soffice.bin oosplash claude-desktop chatgpt postman insomnia dbeaver docker-desktop jetbrains-toolbox";
 
 /// `context7-mcp`, `mcp_server_git`, `@modelcontextprotocol/server-github`
 fn is_mcp(name: &str) -> bool {
@@ -451,7 +363,7 @@ fn by_language(language: Language, exe: &str, words: &[&str]) -> Option<Class> {
     if self::language(&base(name)) != Some(language) {
         return None;
     }
-    match language {
+    let found = match language {
         Language::Node => node(rest),
         Language::Bun => bun(rest),
         Language::Deno => deno(rest),
@@ -473,7 +385,10 @@ fn by_language(language: Language, exe: &str, words: &[&str]) -> Option<Class> {
         Language::Java => Some(java(rest)),
         Language::Dotnet => Some(dotnet(rest)),
         Language::Erlang => Some(erlang(rest)),
-    }
+    }?;
+    // `node .`
+    let says_nothing = found.label.chars().all(|c| c == '.');
+    Some(if says_nothing { class(found.role, found.kind, base(name)) } else { found })
 }
 
 /// An interpreter that was given code instead of a file.
@@ -612,7 +527,7 @@ fn python_module(exe: &str, module: &str, rest: &[&str]) -> Class {
     // `uvicorn`, `pytest`, `celery.bin.celery`, `mcp_server_git`
     let module = module.trim_end_matches(".__main__");
     let top = module.split('.').next().unwrap_or(module);
-    if let Some(label) = agent(module) {
+    if let Some(label) = find(AGENTS, module) {
         return agent_class(label, rest);
     }
     if is_mcp(module) {
@@ -628,8 +543,8 @@ fn java(rest: &[&str]) -> Class {
     let what = jar.copied().or(main.map(|(class, _)| class)).unwrap_or("java");
     let all = |s: &str| rest.iter().any(|a| a.contains(s));
     match what {
-        w if w.ends_with("GradleDaemon") => class(Role::Daemon, Kind::Service, "gradle daemon"),
-        w if w.ends_with("KotlinCompileDaemon") => class(Role::Daemon, Kind::Service, "kotlin daemon"),
+        w if w.ends_with("GradleDaemon") => class(Role::Tool, Kind::Service, "gradle daemon"),
+        w if w.ends_with("KotlinCompileDaemon") => class(Role::Tool, Kind::Service, "kotlin daemon"),
         w if w.ends_with("GradleWrapperMain") || w.ends_with("gradle-wrapper.jar") || w.ends_with("GradleMain") => {
             class(Role::Runner, Kind::Build, "gradle")
         }
@@ -638,16 +553,16 @@ fn java(rest: &[&str]) -> Class {
         w if w.starts_with("com.intellij") || w.starts_with("com.jetbrains") => {
             class(Role::Editor, Kind::Editor, "idea")
         }
-        w if w.contains("kafka.Kafka") => class(Role::Daemon, Kind::Service, "kafka"),
-        w if w.contains("elasticsearch") => class(Role::Daemon, Kind::Service, "elasticsearch"),
-        w if w.contains("DynamoDBLocal") => class(Role::Daemon, Kind::Service, "dynamodb"),
+        w if w.contains("kafka.Kafka") => class(Role::Tool, Kind::Service, "kafka"),
+        w if w.contains("elasticsearch") => class(Role::Tool, Kind::Service, "elasticsearch"),
+        w if w.contains("DynamoDBLocal") => class(Role::Tool, Kind::Service, "dynamodb"),
         w if w.contains("sbt-launch") || all("sbt.launcher") => class(Role::Runner, Kind::Build, "sbt"),
         w if w.contains("kotlin-language-server") => class(Role::Lsp, Kind::Lsp, "kotlin-language-server"),
         w if w.starts_with("scala.meta.metals") => class(Role::Lsp, Kind::Lsp, "metals"),
         w if w.contains("cloud-firestore-emulator") || w.contains("firebase-database-emulator") => {
             class(Role::Tool, Kind::Server, "firebase")
         }
-        w if w.ends_with(".jar") => class(Role::Program, Kind::Other, file_name(w).to_string()),
+        w if w.ends_with(".jar") => own(w, file_name(w).to_string()),
         w => class(Role::Program, Kind::Other, w.rsplit(['.', '/']).next().unwrap_or(w).to_string()),
     }
 }
@@ -660,11 +575,11 @@ fn dotnet(rest: &[&str]) -> Class {
         Some(("exec", after)) => dotnet(after),
         Some((path, _)) if path.ends_with(".dll") => match file_name(path).trim_end_matches(".dll") {
             // Both stay around after a build to make the next one faster.
-            "MSBuild" => class(Role::Daemon, Kind::Build, "msbuild"),
-            "VBCSCompiler" => class(Role::Daemon, Kind::Build, "roslyn compiler"),
+            "MSBuild" => class(Role::Tool, Kind::Build, "msbuild"),
+            "VBCSCompiler" => class(Role::Tool, Kind::Build, "roslyn compiler"),
             "OmniSharp" => class(Role::Lsp, Kind::Lsp, "omnisharp"),
             "Microsoft.CodeAnalysis.LanguageServer" => class(Role::Lsp, Kind::Lsp, "roslyn"),
-            name => class(Role::Program, Kind::Other, name.to_string()),
+            name => own(path, name.to_string()),
         },
         Some((verb, _)) => class(Role::Tool, Kind::Build, format!("dotnet {verb}")),
         None => nameless("dotnet"),
@@ -680,7 +595,7 @@ fn erlang(rest: &[&str]) -> Class {
             class(Role::Lsp, Kind::Lsp, "elixir-ls")
         }
         _ if mentions("erlang_ls") => class(Role::Lsp, Kind::Lsp, "erlang-ls"),
-        _ if mentions("rabbit") => class(Role::Daemon, Kind::Service, "rabbitmq"),
+        _ if mentions("rabbit") => class(Role::Tool, Kind::Service, "rabbitmq"),
         _ if has("mix") && has("test") => class(Role::Tool, Kind::Test, "mix test"),
         _ if has("mix") => class(Role::Program, Kind::Other, "mix"),
         _ => nameless("erlang"),
@@ -700,7 +615,11 @@ fn by_script(path: &str, rest: &[&str]) -> Class {
     let lower = stem.to_ascii_lowercase();
 
     let package = parts.iter().rposition(|p| *p == "node_modules").map(|i| &parts[i + 1..]).filter(|p| p.len() > 1);
-    let package = package.map(|p| if p[0].starts_with('@') { format!("{}/{}", p[0], p[1]) } else { p[0].to_string() });
+    let package = package.map(|p| match p[0] {
+        ".bin" => p[1].to_string(),
+        scope if scope.starts_with('@') => format!("{scope}/{}", p[1]),
+        name => name.to_string(),
+    });
     // Without a package, the folder says more than `index.js` does.
     let folder = || parts.iter().rev().skip(1).find(|p| !is_generic_folder(p)).map(|p| p.to_ascii_lowercase());
     let from = package.clone().or_else(folder).unwrap_or_default();
@@ -708,7 +627,7 @@ fn by_script(path: &str, rest: &[&str]) -> Class {
     if is_generic(&lower) || package.is_some() {
         // Somebody's project may be called `gemini`; `gemini-cli` is no accident.
         let certain = package.is_some() || from == "claude" || from.contains('-');
-        if let Some(label) = agent(&from).filter(|_| certain) {
+        if let Some(label) = find(AGENTS, &from).filter(|_| certain) {
             return agent_class(label, rest);
         }
         if is_mcp(&from) {
@@ -717,11 +636,11 @@ fn by_script(path: &str, rest: &[&str]) -> Class {
         }
     }
     // Installed programs have no ending. `pi.py` is about circles.
-    if let Some(label) = agent(&lower).filter(|_| !has_script_ending(file)) {
+    if let Some(label) = find(AGENTS, &lower).filter(|_| !has_script_ending(file)) {
         return agent_class(label, rest);
     }
-    if parts.windows(3).any(|w| w == ["nx", "src", "daemon"]) {
-        return class(Role::Daemon, Kind::Build, "nx daemon");
+    if parts.contains(&"nx") && parts.windows(2).any(|w| w == ["src", "daemon"]) {
+        return class(Role::Tool, Kind::Build, "nx daemon");
     }
     if parts.iter().any(|p| matches!(*p, ".vscode-server" | ".cursor-server" | ".windsurf-server" | ".vscode-remote"))
         && !parts.contains(&"extensions")
@@ -743,12 +662,12 @@ fn by_script(path: &str, rest: &[&str]) -> Class {
         if is_mcp(&lower) {
             return class(Role::Mcp, Kind::Other, stem.to_string());
         }
-        if is_wrapper(&lower) {
+        if is_in(WRAPPERS, &lower) {
             return class(Role::Wrapper, Kind::Other, lower);
         }
     }
     if let Some(package) = package {
-        return package_tool(&package, rest).unwrap_or_else(|| class(Role::Program, Kind::Other, package));
+        return package_tool(&package, rest).unwrap_or_else(|| own(path, package));
     }
 
     let relative = !path.starts_with('/') && !path.starts_with("file:");
@@ -758,8 +677,10 @@ fn by_script(path: &str, rest: &[&str]) -> Class {
         Some(folder) if relative && is_generic(&lower) => folder.to_string(),
         _ => file.to_string(),
     };
-    let role = if is_installed(Path::new(path)) { Role::Unknown } else { Role::Program };
-    class(role, Kind::Other, label)
+    if is_installed(Path::new(path)) {
+        return class(Role::Unknown, Kind::Other, label);
+    }
+    own(path, label)
 }
 
 /// The parts of a path, with `.` and `..` worked out: `.bin/../vite/bin/vite.js`
@@ -818,31 +739,28 @@ fn is_generic_folder(name: &str) -> bool {
     ) || name.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// Packages whose files are called something else.
+/// Packages that are called something else than the tool in them.
+const PACKAGES: &str = "
+    ng: @angular/cli @angular/build
+    remix: @remix-run/dev
+    react-router: @react-router/dev
+    svelte-kit: @sveltejs/kit
+    playwright: @playwright/test playwright-core
+    vue-cli-service: @vue/cli-service
+    docusaurus: @docusaurus/core
+    nest: @nestjs/cli
+    tailwindcss: @tailwindcss/cli
+    storybook: @storybook/cli
+    eleventy: @11ty/eleventy
+    npm-run-all: npm-run-all2
+    inngest: inngest-cli
+    firebase: firebase-tools
+    react-scripts: react-dev-utils
+    tsc: typescript";
+
 fn package_tool(package: &str, rest: &[&str]) -> Option<Class> {
     let short = package.rsplit('/').next().unwrap_or(package);
-    match package {
-        "@angular/cli" | "@angular/build" => tool("ng", rest),
-        "@remix-run/dev" => tool("remix", rest),
-        "@react-router/dev" => tool("react-router", rest),
-        "@sveltejs/kit" => tool("svelte-kit", rest),
-        "@playwright/test" | "playwright-core" => tool("playwright", rest),
-        "@vue/cli-service" => tool("vue-cli-service", rest),
-        "@docusaurus/core" => tool("docusaurus", rest),
-        "@nestjs/cli" => tool("nest", rest),
-        "@tailwindcss/cli" => tool("tailwindcss", rest),
-        "@storybook/cli" => tool("storybook", rest),
-        "@11ty/eleventy" => tool("eleventy", rest),
-        "npm-run-all2" => tool("npm-run-all", rest),
-        "inngest-cli" => tool("inngest", rest),
-        "firebase-tools" => tool("firebase", rest),
-        "react-dev-utils" => tool("react-scripts", rest),
-        "typescript" => tool("tsc", rest),
-        "jest-worker" | "tinypool" | "piscina" | "workerpool" | "thread-loader" => {
-            Some(class(Role::Helper, Kind::Other, short.to_string()))
-        }
-        _ => tool(package, rest).or_else(|| tool(short, rest)),
-    }
+    tool(find(PACKAGES, package).unwrap_or(package), rest).or_else(|| tool(short, rest))
 }
 
 /// `target/debug/deps/api-0123456789abcdef`, `/tmp/go-build1/b001/api.test`
@@ -858,293 +776,132 @@ fn test_binary(exe: &str) -> Option<Class> {
 
 // -------------------------------------------------------------------- tools
 
-/// Everything with a name of its own. `rest` are the arguments after it.
+/// Everything with a name of its own that is the same whatever it is told to do.
+const TOOLS: &[(Role, Kind, &str)] = &[
+    (Role::Launcher, Kind::Other, "
+        npm: npm npm-cli
+        npx: npx npx-cli
+        pnpm: pnpm pnpx pnpm-exec
+        yarn: yarn yarnpkg
+        bun: bunx
+        uv: uv uvx
+        conda: conda mamba micromamba
+        bundler: bundle bundler
+        corepack poetry pdm pipenv hatch rye pipx pixi composer"),
+    (Role::Runner, Kind::Build, "
+        concurrently: concurrently conc
+        npm-run-all: npm-run-all run-p run-s
+        vercel: vercel vc
+        netlify: netlify ntl
+        make: make gmake
+        maven: mvn mvnw
+        gradle: gradle gradlew
+        ts-node: ts-node ts-node-dev tsnd
+        bazel: bazel bazelisk
+        nodemon turbo nx lerna wireit foreman overmind hivemind honcho goreman process-compose mprocs tilt skaffold just
+        task mage rake invoke tsx vite-node node-dev watchexec watchfiles watchmedo entr bacon air reflex gow modd cmake
+        ninja wasm-pack"),
+    (Role::Tool, Kind::Server, "
+        next: next next-server
+        nuxt: nuxt nuxi
+        remix: remix remix-serve
+        react-router: react-router react-router-serve
+        webpack: webpack-dev-server
+        storybook: storybook start-storybook sb
+        angular: ng
+        vue: vue-cli-service
+        react-scripts: react-scripts craco
+        celery: celery celeryd
+        jupyter: jupyter jupyter-lab jupyter-notebook jupyter-server
+        sphinx: sphinx-autobuild
+        dioxus: dx
+        vite astro svelte-kit rsbuild parcel gatsby docusaurus vitepress eleventy expo metro react-native ionic nest
+        wrangler miniflare firebase supabase convex partykit inngest stripe ngrok cloudflared prisma drizzle-kit
+        http-server serve live-server browser-sync json-server uvicorn gunicorn hypercorn daphne granian fastapi flask
+        streamlit gradio tensorboard mlflow mkdocs rails puma unicorn sidekiq jekyll rackup hugo zola mdbook caddy trunk
+        tauri electron-vite electron-forge"),
+    (Role::Helper, Kind::Server, "workerd"),
+    (Role::Tool, Kind::Other, "electron"),
+    (Role::Helper, Kind::Other, "
+        jupyter kernel: ipykernel_launcher
+        jest-worker tinypool piscina workerpool thread-loader"),
+    (Role::Tool, Kind::Build, "
+        tsc: tsc tsgo vue-tsc
+        tailwind: tailwindcss tailwind
+        flutter: dart flutter
+        buck2: buck2d
+        webpack: webpack webpack-cli
+        rspack esbuild rollup tsup tsdown swc sass postcss gulp grunt graphql-codegen eslint prettier mypy zig ruff biome
+        eslint_d prettierd"),
+    (Role::Helper, Kind::Build, "
+        compiler: rustc rustdoc cc cc1 cc1plus collect2 ld lld ld.lld rust-lld mold as gcc g++ c++ clang clang++ \
+        clang-driver clippy-driver"),
+    (Role::Tool, Kind::Test, "
+        web-test-runner: wtr web-test-runner
+        pytest: pytest py.test pytest-watch ptw
+        jest vitest playwright cypress mocha ava karma tox nox rspec phpunit"),
+    (Role::Lsp, Kind::Lsp, "
+        tsserver: typescript-language-server tsserver vtsls typingsinstaller
+        rust-analyzer: rust-analyzer rust-analyzer-proc-macro-srv
+        pyright: pyright pyright-langserver
+        basedpyright: basedpyright basedpyright-langserver
+        svelte: svelteserver
+        eslint: eslintserver
+        gopls pylsp clangd ccls zls nil nixd jdtls solargraph ruby-lsp omnisharp tinymist texlab marksman terraform-ls
+        elixir-ls ocamllsp sourcekit-lsp docker-langserver"),
+    (Role::Tool, Kind::Service, "
+        postgres: postgres postmaster
+        mysql: mysqld mariadbd
+        redis: redis-server
+        valkey: valkey-server
+        mongodb: mongod
+        nats: nats-server
+        clickhouse: clickhouse clickhouse-server
+        surrealdb: surreal
+        typesense: typesense-server
+        mailpit: mailpit mailhog
+        docker: docker podman dockerd containerd buildkitd com.docker.backend
+        docker compose: docker-compose podman-compose
+        colima: colima limactl
+        php-fpm memcached minio etcd meilisearch qdrant temporal nginx traefik ollama llama-server sccache watchman
+        adb"),
+];
+
+/// A tool people know by name. `rest` are the arguments after it.
 fn tool(name: &str, rest: &[&str]) -> Option<Class> {
-    use Kind::*;
     let verb = rest.iter().find(|a| !a.starts_with('-') && !a.starts_with('+')).copied().unwrap_or("");
-    let has = |flag: &str| rest.contains(&flag);
-    let t = |kind: Kind, label: &'static str| Some(class(Role::Tool, kind, label));
-    let server = |label: &'static str| t(if verb == "build" { Build } else { Server }, label);
-    let lsp = |label: &'static str| Some(class(Role::Lsp, Lsp, label));
-    let runner = |label: &'static str| Some(class(Role::Runner, Build, label));
-    let launcher = |label: &'static str| Some(class(Role::Launcher, Other, label));
-    let service = |label: &'static str| Some(class(Role::Daemon, Service, label));
-    let daemon = |label: &'static str| Some(class(Role::Daemon, Build, label));
-    let helper = |label: &'static str| Some(class(Role::Helper, Build, label));
-
-    match name {
-        // Package managers.
-        "npm" | "npm-cli" => launcher("npm"),
-        "npx" | "npx-cli" => launcher("npx"),
-        "pnpm" | "pnpx" | "pnpm-exec" => launcher("pnpm"),
-        "yarn" | "yarnpkg" => launcher("yarn"),
-        "bunx" => launcher("bun"),
-        "corepack" => launcher("corepack"),
-        "uv" | "uvx" => launcher("uv"),
-        "poetry" => launcher("poetry"),
-        "pdm" => launcher("pdm"),
-        "pipenv" => launcher("pipenv"),
-        "hatch" => launcher("hatch"),
-        "rye" => launcher("rye"),
-        "pipx" => launcher("pipx"),
-        "pixi" => launcher("pixi"),
-        "conda" | "mamba" | "micromamba" => launcher("conda"),
-        "bundle" | "bundler" => launcher("bundler"),
-        "composer" => launcher("composer"),
-
-        // Several at once, or again and again.
-        "nodemon" => runner("nodemon"),
-        "turbo" if verb == "daemon" || has("daemon") => daemon("turbo daemon"),
-        "turbo" => runner("turbo"),
-        "nx" => runner("nx"),
-        "lerna" => runner("lerna"),
-        "wireit" => runner("wireit"),
-        "concurrently" | "conc" => runner("concurrently"),
-        "npm-run-all" | "run-p" | "run-s" => runner("npm-run-all"),
-        "foreman" => runner("foreman"),
-        "overmind" => runner("overmind"),
-        "hivemind" => runner("hivemind"),
-        "honcho" => runner("honcho"),
-        "goreman" => runner("goreman"),
-        "process-compose" => runner("process-compose"),
-        "mprocs" => runner("mprocs"),
-        "tilt" => runner("tilt"),
-        "skaffold" => runner("skaffold"),
-        "vercel" | "vc" => runner("vercel"),
-        "netlify" | "ntl" => runner("netlify"),
-        "make" | "gmake" => runner("make"),
-        "just" => runner("just"),
-        "task" => runner("task"),
-        "mage" => runner("mage"),
-        "rake" => runner("rake"),
-        "invoke" => runner("invoke"),
-        "mvn" | "mvnw" => runner("maven"),
-        "gradle" | "gradlew" => runner("gradle"),
-        "tsx" => runner("tsx"),
-        "ts-node" | "ts-node-dev" | "tsnd" => runner("ts-node"),
-        "vite-node" => runner("vite-node"),
-        "node-dev" => runner("node-dev"),
-        "watchexec" => runner("watchexec"),
-        "watchfiles" => runner("watchfiles"),
-        "watchmedo" => runner("watchmedo"),
-        "entr" => runner("entr"),
-        "bacon" => runner("bacon"),
-        "air" => runner("air"),
-        "reflex" => runner("reflex"),
-        "gow" => runner("gow"),
-        "modd" => runner("modd"),
-        "cargo" => cargo(verb),
-        "go" => match verb {
-            "run" => runner("go run"),
-            "test" => t(Test, "go test"),
-            "build" | "install" | "vet" | "generate" => t(Build, "go build"),
-            _ => None,
+    let has = |flag: &str| rest.iter().any(|a| a.starts_with(flag));
+    // Some are one thing or another, depending on what they are told to do.
+    let (role, kind, label) = match (name, verb) {
+        ("cargo", _) => return cargo(verb),
+        ("go", "run") => (Role::Runner, Kind::Build, "go run"),
+        ("go", "test") => (Role::Tool, Kind::Test, "go test"),
+        ("go", "build" | "install" | "vet" | "generate") => (Role::Tool, Kind::Build, "go build"),
+        ("turbo", _) if rest.contains(&"daemon") => (Role::Tool, Kind::Build, "turbo daemon"),
+        ("docker" | "podman", "compose") => (Role::Tool, Kind::Service, "docker compose"),
+        ("webpack" | "webpack-cli", "serve" | "server") => (Role::Tool, Kind::Server, "webpack"),
+        ("rspack", "serve" | "dev") => (Role::Tool, Kind::Server, "rspack"),
+        ("esbuild", _) if has("--service") || has("--ping") => (Role::Helper, Kind::Build, "esbuild"),
+        ("esbuild", _) if has("--serve") => (Role::Tool, Kind::Server, "esbuild"),
+        ("tsc" | "tsgo", _) if has("--lsp") => (Role::Lsp, Kind::Lsp, "tsgo"),
+        ("ruff", "server") => (Role::Lsp, Kind::Lsp, "ruff"),
+        ("ty", "server") => (Role::Lsp, Kind::Lsp, "ty"),
+        ("biome", "lsp-proxy" | "__run_server") => (Role::Lsp, Kind::Lsp, "biome"),
+        ("taplo", "lsp") => (Role::Lsp, Kind::Lsp, "taplo"),
+        ("gleam", "lsp") => (Role::Lsp, Kind::Lsp, "gleam"),
+        ("dart", "language-server") => (Role::Lsp, Kind::Lsp, "dart"),
+        _ => match TOOLS.iter().find_map(|(role, kind, names)| Some((*role, *kind, find(names, name)?))) {
+            Some((role, Kind::Server, label)) if verb == "build" => (role, Kind::Build, label),
+            Some(found) => found,
+            None => {
+                let endings = ["-language-server", "-langserver", "_language_server", "-lsp"];
+                let is_lsp = endings.iter().any(|e| name.ends_with(e));
+                let lsp = is_lsp.then(|| class(Role::Lsp, Kind::Lsp, name.to_string()));
+                return lsp.or_else(|| cargo(name.strip_prefix("cargo-")?));
+            }
         },
-
-        // Servers.
-        "vite" => server("vite"),
-        "next" | "next-server" => server("next"),
-        "nuxt" | "nuxi" => server("nuxt"),
-        "astro" => server("astro"),
-        "remix" | "remix-serve" => server("remix"),
-        "react-router" | "react-router-serve" => server("react-router"),
-        "svelte-kit" => server("svelte-kit"),
-        "webpack-dev-server" => server("webpack"),
-        "webpack" | "webpack-cli" => t(if verb == "serve" || verb == "server" { Server } else { Build }, "webpack"),
-        "rspack" => t(if verb == "serve" || verb == "dev" { Server } else { Build }, "rspack"),
-        "rsbuild" => server("rsbuild"),
-        "parcel" => server("parcel"),
-        "storybook" | "start-storybook" | "sb" => server("storybook"),
-        "ng" => server("angular"),
-        "vue-cli-service" => server("vue"),
-        "react-scripts" | "craco" => server("react-scripts"),
-        "gatsby" => server("gatsby"),
-        "docusaurus" => server("docusaurus"),
-        "vitepress" => server("vitepress"),
-        "eleventy" => server("eleventy"),
-        "expo" => server("expo"),
-        "metro" => server("metro"),
-        "react-native" => server("react-native"),
-        "ionic" => server("ionic"),
-        "nest" => server("nest"),
-        "wrangler" => server("wrangler"),
-        "miniflare" => server("miniflare"),
-        "workerd" => Some(class(Role::Helper, Server, "workerd")),
-        "firebase" => server("firebase"),
-        "supabase" => server("supabase"),
-        "convex" => server("convex"),
-        "partykit" => server("partykit"),
-        "inngest" => server("inngest"),
-        "stripe" => server("stripe"),
-        "ngrok" => server("ngrok"),
-        "cloudflared" => server("cloudflared"),
-        "prisma" => server("prisma"),
-        "drizzle-kit" => server("drizzle-kit"),
-        "http-server" => server("http-server"),
-        "serve" => server("serve"),
-        "live-server" => server("live-server"),
-        "browser-sync" => server("browser-sync"),
-        "json-server" => server("json-server"),
-        "uvicorn" => server("uvicorn"),
-        "gunicorn" => server("gunicorn"),
-        "hypercorn" => server("hypercorn"),
-        "daphne" => server("daphne"),
-        "granian" => server("granian"),
-        "fastapi" => server("fastapi"),
-        "flask" => server("flask"),
-        "celery" | "celeryd" => server("celery"),
-        "streamlit" => server("streamlit"),
-        "gradio" => server("gradio"),
-        "jupyter" | "jupyter-lab" | "jupyter-notebook" | "jupyter-server" => server("jupyter"),
-        "ipykernel_launcher" => Some(class(Role::Helper, Other, "jupyter kernel")),
-        "tensorboard" => server("tensorboard"),
-        "mlflow" => server("mlflow"),
-        "mkdocs" => server("mkdocs"),
-        "sphinx-autobuild" => server("sphinx"),
-        "rails" => server("rails"),
-        "puma" => server("puma"),
-        "unicorn" => server("unicorn"),
-        "sidekiq" => server("sidekiq"),
-        "jekyll" => server("jekyll"),
-        "rackup" => server("rackup"),
-        "hugo" => server("hugo"),
-        "zola" => server("zola"),
-        "mdbook" => server("mdbook"),
-        "caddy" => server("caddy"),
-        "trunk" => server("trunk"),
-        "dx" => server("dioxus"),
-        "tauri" => server("tauri"),
-        "electron-vite" => server("electron-vite"),
-        "electron-forge" => server("electron-forge"),
-        "electron" => t(Other, "electron"),
-        "php-fpm" => service("php-fpm"),
-
-        // Builds.
-        "esbuild" if rest.iter().any(|a| a.starts_with("--service") || a.starts_with("--ping")) => helper("esbuild"),
-        "esbuild" => t(if rest.iter().any(|a| a.starts_with("--serve")) { Server } else { Build }, "esbuild"),
-        "tsc" | "tsgo" if has("--lsp") => lsp("tsgo"),
-        "tsc" | "tsgo" | "vue-tsc" => t(Build, "tsc"),
-        "rollup" => t(Build, "rollup"),
-        "tsup" => t(Build, "tsup"),
-        "tsdown" => t(Build, "tsdown"),
-        "swc" => t(Build, "swc"),
-        "sass" => t(Build, "sass"),
-        "tailwindcss" | "tailwind" => t(Build, "tailwind"),
-        "postcss" => t(Build, "postcss"),
-        "gulp" => t(Build, "gulp"),
-        "grunt" => t(Build, "grunt"),
-        "graphql-codegen" => t(Build, "graphql-codegen"),
-        "eslint" => t(Build, "eslint"),
-        "prettier" => t(Build, "prettier"),
-        "mypy" => t(Build, "mypy"),
-        "cmake" => runner("cmake"),
-        "ninja" => runner("ninja"),
-        "zig" => t(Build, "zig"),
-        "bazel" | "bazelisk" => runner("bazel"),
-        "wasm-pack" => runner("wasm-pack"),
-        "rustc" | "rustdoc" | "cc" | "cc1" | "cc1plus" | "collect2" | "ld" | "lld" | "ld.lld" | "rust-lld" | "mold"
-        | "as" | "gcc" | "g++" | "c++" | "clang" | "clang++" | "clang-driver" | "clippy-driver" => helper("compiler"),
-
-        // Tests.
-        "jest" => t(Test, "jest"),
-        "vitest" => t(Test, "vitest"),
-        "playwright" => t(Test, "playwright"),
-        "cypress" => t(Test, "cypress"),
-        "mocha" => t(Test, "mocha"),
-        "ava" => t(Test, "ava"),
-        "karma" => t(Test, "karma"),
-        "wtr" | "web-test-runner" => t(Test, "web-test-runner"),
-        "pytest" | "py.test" => t(Test, "pytest"),
-        "tox" => t(Test, "tox"),
-        "nox" => t(Test, "nox"),
-        "rspec" => t(Test, "rspec"),
-        "phpunit" => t(Test, "phpunit"),
-
-        // Language servers.
-        "typescript-language-server" | "tsserver" | "vtsls" | "typingsinstaller" => lsp("tsserver"),
-        "rust-analyzer" | "rust-analyzer-proc-macro-srv" => lsp("rust-analyzer"),
-        "gopls" => lsp("gopls"),
-        "pyright-langserver" | "pyright" => lsp("pyright"),
-        "basedpyright-langserver" | "basedpyright" => lsp("basedpyright"),
-        "pylsp" => lsp("pylsp"),
-        "clangd" => lsp("clangd"),
-        "ccls" => lsp("ccls"),
-        "zls" => lsp("zls"),
-        "nil" => lsp("nil"),
-        "nixd" => lsp("nixd"),
-        "jdtls" => lsp("jdtls"),
-        "svelteserver" => lsp("svelte"),
-        "eslintserver" => lsp("eslint"),
-        "solargraph" => lsp("solargraph"),
-        "ruby-lsp" => lsp("ruby-lsp"),
-        "omnisharp" => lsp("omnisharp"),
-        "tinymist" => lsp("tinymist"),
-        "texlab" => lsp("texlab"),
-        "marksman" => lsp("marksman"),
-        "terraform-ls" => lsp("terraform-ls"),
-        "elixir-ls" => lsp("elixir-ls"),
-        "ocamllsp" => lsp("ocamllsp"),
-        "sourcekit-lsp" => lsp("sourcekit-lsp"),
-        "docker-langserver" => lsp("docker-langserver"),
-        "ruff" => {
-            if verb == "server" {
-                lsp("ruff")
-            } else {
-                t(Build, "ruff")
-            }
-        }
-        "ty" if verb == "server" => lsp("ty"),
-        "biome" => {
-            if matches!(verb, "lsp-proxy" | "__run_server") {
-                lsp("biome")
-            } else {
-                t(Build, "biome")
-            }
-        }
-        "taplo" if verb == "lsp" => lsp("taplo"),
-        "gleam" if verb == "lsp" => lsp("gleam"),
-        "dart" if verb == "language-server" => lsp("dart"),
-        "dart" | "flutter" => t(Build, "flutter"),
-        _ if ["-language-server", "-langserver", "_language_server", "-lsp"].iter().any(|e| name.ends_with(e)) => {
-            Some(class(Role::Lsp, Lsp, name.to_string()))
-        }
-
-        _ if name.starts_with("cargo-") => cargo(&name["cargo-".len()..]),
-
-        // Shared by nature.
-        "postgres" | "postmaster" => service("postgres"),
-        "mysqld" | "mariadbd" => service("mysql"),
-        "redis-server" => service("redis"),
-        "valkey-server" => service("valkey"),
-        "mongod" => service("mongodb"),
-        "memcached" => service("memcached"),
-        "minio" => service("minio"),
-        "nats-server" => service("nats"),
-        "clickhouse" | "clickhouse-server" => service("clickhouse"),
-        "surreal" => service("surrealdb"),
-        "etcd" => service("etcd"),
-        "meilisearch" => service("meilisearch"),
-        "typesense-server" => service("typesense"),
-        "qdrant" => service("qdrant"),
-        "temporal" => service("temporal"),
-        "mailpit" | "mailhog" => service("mailpit"),
-        "nginx" => service("nginx"),
-        "traefik" => service("traefik"),
-        "docker" | "podman" | "docker-compose" | "podman-compose" => {
-            service(if verb == "compose" || name.ends_with("compose") { "docker compose" } else { "docker" })
-        }
-        "dockerd" | "containerd" | "buildkitd" | "com.docker.backend" => service("docker"),
-        "colima" | "limactl" => service("colima"),
-        "ollama" => service("ollama"),
-        "llama-server" => service("llama-server"),
-        "sccache" => service("sccache"),
-        "watchman" => service("watchman"),
-        "buck2d" => service("buck2"),
-        "eslint_d" => service("eslint_d"),
-        "prettierd" => service("prettierd"),
-        "adb" => service("adb"),
-        _ => None,
-    }
+    };
+    Some(class(role, kind, label))
 }
 
 fn cargo(verb: &str) -> Option<Class> {
@@ -1203,6 +960,7 @@ mod tests {
             ("python3 -X dev -W ignore -m flask --app shop run", "flask", Server),
             ("python3 -m debugpy --listen 5678 -m uvicorn app:app", "uvicorn", Server),
             ("python3 -Xfrozen_modules=off -m pytest -x", "pytest", Test),
+            ("python3 /w/.venv/bin/ptw", "pytest", Test),
             ("ruby bin/rails server", "rails", Server),
             ("php artisan serve", "laravel", Server),
             ("php -S localhost:8000 -t public", "php -S", Server),
@@ -1237,8 +995,20 @@ mod tests {
         ] {
             let c = of(line);
             assert_eq!((c.label.as_ref(), c.kind), (label, kind), "{line}");
-            assert!(matches!(c.role, Role::Tool | Role::Lsp | Role::Daemon | Role::Program), "{line}: {:?}", c.role);
+            assert!(matches!(c.role, Role::Tool | Role::Lsp | Role::Program), "{line}: {:?}", c.role);
         }
+    }
+
+    /// The second one would never be found.
+    #[test]
+    fn no_name_is_in_the_table_twice() {
+        let lines = TOOLS.iter().flat_map(|(_, _, names)| names.lines());
+        let mut names: Vec<&str> =
+            lines.flat_map(|l| l.split_once(": ").map_or(l, |(_, names)| names).split_whitespace()).collect();
+        let all = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), all);
     }
 
     #[test]
@@ -1258,6 +1028,9 @@ mod tests {
         assert_eq!(title("/usr/bin/node", "npm run dev").role, Role::Launcher);
         assert_eq!(title("/usr/bin/node", "npm exec @upstash/context7-mcp").role, Role::Launcher);
         assert_eq!(title("/usr/bin/node", "claude").role, Role::Agent);
+        let chrome = "/opt/google/chrome/chrome";
+        assert_eq!(title(chrome, "/opt/google/chrome/chrome --type=renderer --lang=en").role, Role::Part);
+        assert_eq!(title("/w/my shop/api", "/w/my shop/api").label, "api");
     }
 
     #[test]
@@ -1277,7 +1050,9 @@ mod tests {
             ("java -cp a:b com.example.ShopApplication", "ShopApplication"),
             ("dotnet /w/bin/Debug/net8.0/Shop.Api.dll", "Shop.Api"),
             ("node /w/node_modules/some-dev-thing/dist/index.js", "some-dev-thing"),
+            ("node /w/node_modules/.bin/some-dev-thing", "some-dev-thing"),
             ("node -e setInterval(()=>{},1)", "node"),
+            ("node .", "node"),
             ("python3 pi.py", "pi.py"),
             ("python3 scripts/task.py", "task.py"),
             ("node /home/u/code/gemini/index.js", "index.js"),
@@ -1287,6 +1062,23 @@ mod tests {
         }
         assert_eq!(of("python3 /usr/bin/networkd-dispatcher --run-startup-triggers").role, Role::Unknown);
         assert_eq!(of("/home/u/.local/bin/mybot").role, Role::Unknown);
+    }
+
+    #[test]
+    fn where_an_unknown_program_is_kept() {
+        for (line, file) in [
+            ("python3 -u worker.py --all", Some("worker.py")),
+            ("node /w/scripts/build-index.js", Some("/w/scripts/build-index.js")),
+            ("node /w/node_modules/some-dev-thing/dist/index.js", Some("/w/node_modules/some-dev-thing/dist/index.js")),
+            ("bash ./watch.sh", Some("./watch.sh")),
+            ("/w/target/release/crawler --port 1", Some("/w/target/release/crawler")),
+            ("java -jar build/shop.jar", Some("build/shop.jar")),
+            ("python3 -c while(1):pass", None),
+            ("python3 -m shop.worker", None),
+            ("bash -c true", None),
+        ] {
+            assert_eq!(of(line).file.as_deref(), file, "{line}");
+        }
     }
 
     #[test]
@@ -1351,10 +1143,17 @@ mod tests {
         {
             assert_eq!(of(line).role, Role::Shell, "{line}");
         }
-        for line in
-            ["sh -c vite", "bash -lc true", "bash dev.sh", "zsh -o errexit -c x", "/bin/bash -c source x", "bash -ic x"]
-        {
-            assert_eq!(of(line).role, Role::Script, "{line}");
+        for (line, label) in [
+            ("sh -c vite", "sh -c"),
+            ("bash -lc true", "bash -c"),
+            ("zsh -o errexit -c x", "zsh -c"),
+            ("/bin/bash -c source x", "bash -c"),
+            ("bash -ic x", "bash -c"),
+            ("bash dev.sh", "dev.sh"),
+            ("/bin/sh -e ./bin/watch --all", "watch"),
+        ] {
+            let c = of(line);
+            assert_eq!((c.role, c.label.as_ref()), (Role::Script, label), "{line}");
         }
         assert_eq!(of("timeout 60 node x").role, Role::Wrapper);
         assert_eq!(of("node /w/node_modules/.bin/cross-env A=1 vite").role, Role::Wrapper);
@@ -1376,8 +1175,9 @@ mod tests {
             ("/h/.cargo/bin/cargo-watch watch -x run", Role::Runner, "cargo watch"),
             ("cargo run --bin api", Role::Runner, "cargo run"),
             ("make dev", Role::Runner, "make"),
-            ("/w/node_modules/turbo-linux-64/bin/turbo --skip-infer daemon", Role::Daemon, "turbo daemon"),
-            ("node /w/node_modules/nx/src/daemon/server/start.js", Role::Daemon, "nx daemon"),
+            ("/w/node_modules/turbo-linux-64/bin/turbo --skip-infer daemon", Role::Tool, "turbo daemon"),
+            ("node /w/node_modules/nx/src/daemon/server/start.js", Role::Tool, "nx daemon"),
+            ("node /w/node_modules/nx/dist/src/daemon/server/start.js", Role::Tool, "nx daemon"),
         ] {
             let c = of(line);
             assert_eq!((c.role, c.label.as_ref()), (role, label), "{line}");

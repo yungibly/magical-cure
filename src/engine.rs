@@ -225,7 +225,7 @@ impl Drop for Engine {
         let (state, _) = wait.unwrap_or_else(PoisonError::into_inner);
         if state.acting > 0 {
             // The screen is gone by now, and perhaps the terminal as well.
-            let _ = writeln!(std::io::stderr(), "One moment, cure finishes what it has begun.");
+            let _ = writeln!(std::io::stderr(), "Finishing what has begun…");
         }
         drop(self.shared.changed.wait_while(state, |s| s.acting > 0));
     }

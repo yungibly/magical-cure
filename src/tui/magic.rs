@@ -46,6 +46,7 @@ const BEAT: f64 = 0.7;
 const CROSS: f64 = 0.26;
 const LETTER: f64 = 0.2;
 const FINISH: f64 = 1.2;
+const TWINKLE: f64 = 0.4;
 
 impl Magic {
     pub fn new(calm: bool) -> Self {
@@ -121,6 +122,12 @@ impl Magic {
                 || self.beat.is_some_and(|b| now < b + BEAT)
                 || self.clearings.iter().any(|c| now < c.start + CROSS + LETTER)
                 || self.finish.is_some_and(|(_, start)| now < start + FINISH))
+    }
+
+    /// The mark of a row that is being cleared. That can take a while, so it
+    /// twinkles.
+    pub fn mark(&self, now: f64) -> char {
+        if self.calm || (now / TWINKLE) as i64 % 2 == 0 { '✦' } else { '✧' }
     }
 
     /// The heart, 7 columns by 3 rows.
@@ -449,7 +456,10 @@ fn draw_finish(s: &mut Surface, l: &Light, area: Area, t: f32) {
                     // In steps too small to see: it halves what has to be sent.
                     let even = |light: f32| (light * 64.0).round() / 64.0;
                     let pixel = |light: f32| (light >= least).then(|| l.lit(base, even(light)));
-                    half(s, x, y, pixel(a), pixel(b));
+                    match (pixel(a), pixel(b)) {
+                        (Some(a), Some(b)) if a == b => s.put(x, y, ' ', Style::default().on(ink(a))),
+                        (a, b) => half(s, x, y, a, b),
+                    }
                 }
                 '▀' | '▄' | '█' => {}
                 _ if l.few => {}

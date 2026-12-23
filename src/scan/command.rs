@@ -1,6 +1,7 @@
 //! Runs git so that it reads and nothing else: no lock files, no network, no
-//! prompts, no pager, no programs from the repo's settings, and never for
-//! longer than we are willing to wait.
+//! prompts, no pager, no programs from the repo's settings except filters (it
+//! cannot compare files without), and never for longer than we are willing to
+//! wait.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -51,6 +52,11 @@ impl Git {
         // To compare a large file, git-lfs stores a copy of it: not in the repo, please.
         git.option("-c").option(joined("lfs.storage=", &scratch.path.join("lfs")));
         git
+    }
+
+    /// In another checkout, with the same patience.
+    pub fn elsewhere(&self, dir: &Path, scratch: &Scratch) -> Self {
+        Git::checkout(dir, scratch, self.until)
     }
 
     /// In a git dir, for questions about refs and the list of worktrees.

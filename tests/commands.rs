@@ -1,8 +1,11 @@
 //! The commands from outside, on a real repo in a folder of its own.
 
 use serde_json::Value;
+use std::cell::RefCell;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 struct Home(PathBuf);
 
@@ -88,7 +91,47 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
+        // What a failed test has left running in there.
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else { continue };
+            if std::fs::read_link(entry.path().join("cwd")).is_ok_and(|c| c.starts_with(&self.0)) {
+                // SAFETY: a process that this test started, in a folder of its own.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `python3 -m http.server` on a port of its own.
+struct Server {
+    port: u16,
+    child: RefCell<Child>,
+}
+
+impl Server {
+    fn new(folder: &Path) -> Server {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut python = Command::new("python3");
+        python.args(["-m", "http.server", "--bind", "127.0.0.1", &port.to_string()]);
+        let child = python.current_dir(folder).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < end, "it does not listen");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Server { port, child: child.into() }
+    }
+
+    fn runs(&self) -> bool {
+        self.child.borrow_mut().try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let mut child = self.child.borrow_mut();
+        let _ = child.kill().and_then(|()| child.wait());
     }
 }
 
@@ -177,7 +220,7 @@ fn a_pinned_worktree_is_left_alone() {
     let done = home.worktree("done");
     let path = done.to_str().unwrap();
     assert_eq!(home.cure(&["pin", path]).0, 0);
-    assert!(home.list().contains(&"kept: done, pinned".into()));
+    assert!(home.list().contains(&"kept: done, merged".into()));
     let (code, said) = home.cure(&["clear", path, "--force"]);
     assert_eq!((code, done.exists()), (2, true), "{said}");
     assert_eq!(home.cure(&["unpin", path]).0, 0);
@@ -247,6 +290,52 @@ fn closing_the_terminal_ends_it() {
     });
     let _ = cure.kill();
     assert!(ended);
+}
+
+#[test]
+fn stopping_what_is_on_a_port() {
+    let home = Home::new("stop");
+    let (done, open) = (home.worktree("done"), home.worktree("open"));
+    let (first, second, third) = (Server::new(&done), Server::new(&done), Server::new(&open));
+    let (code, said) = home.cure(&["stop", &format!(":{}", first.port), "-n"]);
+    assert_eq!((code, first.runs()), (0, true), "{said}");
+    let (code, said) = home.cure(&["stop", &format!(":{}", first.port), "-y"]);
+    assert_eq!((code, first.runs(), second.runs()), (0, false, true), "{said}");
+    assert!(said.starts_with(&format!("Stopped http.server :{}", first.port)), "{said}");
+    assert_eq!(home.cure(&["stop", &format!(":{}", first.port), "-y"]).0, 3);
+    let (code, said) = home.cure(&["stop", done.to_str().unwrap(), "-y"]);
+    assert_eq!((code, second.runs(), third.runs()), (0, false, true), "{said}");
+}
+
+/// What an agent has started in the background and left there.
+#[test]
+fn a_worker_goes_with_its_worktree() {
+    let home = Home::new("worker");
+    let (done, open) = (home.worktree("done"), home.worktree("open"));
+    let start = |folder: &Path| -> u32 {
+        std::fs::write(home.0.join("worker.py"), "import time; time.sleep(60)").unwrap();
+        let line = "python3 ../../../../worker.py >/dev/null 2>&1 & echo $!";
+        let mut shell = Command::new("setsid");
+        // An agent that runs this test would count as its owner.
+        shell.env_clear().env("PATH", std::env::var("PATH").unwrap());
+        let out = shell.args(["sh", "-c", line]).current_dir(folder).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
+    };
+    let (pid, other) = (start(&done), start(&open));
+    let runs = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.contains("worker"));
+    let end = Instant::now() + Duration::from_secs(10);
+    while !(runs(pid) && runs(other)) {
+        assert!(Instant::now() < end, "it does not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let list = home.list();
+    assert!(list.contains(&"in-progress: done, merged, but worker.py is in use".into()), "{list:?}");
+    assert_eq!((home.cure(&["clear", done.to_str().unwrap(), "-y"]).0, runs(pid)), (2, true));
+    let (code, said) = home.cure(&["clear", done.to_str().unwrap(), "--force"]);
+    assert_eq!((code, done.exists(), runs(pid), runs(other)), (0, false, false, true), "{said}");
+    assert_eq!(home.cure(&["stop", open.to_str().unwrap(), "-y"]).0, 0);
+    assert!(!runs(other) && open.exists());
 }
 
 #[test]

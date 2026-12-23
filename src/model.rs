@@ -104,7 +104,8 @@ pub struct Worktree {
     /// Hand-made files git ignores (`.env`, `dev.db`), relative to `path`, that
     /// the main checkout does not have in the same form. An entry can be a folder:
     /// a repo of its own, or one with too many files to list. Tracked files that
-    /// git was told not to look at (`--skip-worktree`) are here too if changed.
+    /// git was told not to look at (`--skip-worktree`) are here too if changed, and
+    /// those that a filter like nbstripout hides a change in.
     pub local_files: Vec<PathBuf>,
     /// Newest sign of life: commit, edited file, agent transcript, checkout.
     pub touched: Epoch,
@@ -155,6 +156,9 @@ pub struct Disk {
     pub total: u64,
     /// Folders that can be built again, largest first.
     pub builds: Vec<BuildDir>,
+    /// Other repos in it that may hold work, submodules aside, relative to the
+    /// checkout: `vendor/foo`. They would go with it, and cannot be kept.
+    pub repos: Vec<String>,
 }
 
 impl Disk {

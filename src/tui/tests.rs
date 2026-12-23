@@ -170,6 +170,77 @@ fn sweeping_takes_what_can_go_and_is_seen() {
 }
 
 #[test]
+fn a_question_lights_only_what_it_is_about() {
+    let mut s = Stage::usual();
+    s.go_to("search-facets");
+    s.press("space");
+    let row = |s: &Stage| s.screen().lines().nth(s.find("search-facets ").1).unwrap().to_string();
+    assert!(row(&s).contains('✦'));
+    s.press("s");
+    assert!(!row(&s).contains('✦'), "{}", s.screen());
+}
+
+#[test]
+fn the_question_names_worktrees_only_if_some_are_out_of_sight() {
+    let mut s = Stage::usual();
+    s.press("s");
+    assert!(!s.screen().contains("worktrees  "), "{}", s.screen());
+    s.app.resize(80, 24);
+    s.draw();
+    assert!(s.screen().contains("worktrees  "), "{}", s.screen());
+}
+
+#[test]
+fn what_is_said_yes_to_during_a_plan_comes_after_it() {
+    let mut s = Stage::usual();
+    s.go_to("scratch");
+    s.press("x");
+    let Some(Effect::Start(first)) = s.press("enter").pop() else { panic!() };
+    s.go_to("offline-sync");
+    s.press("x");
+    assert!(s.press("enter").is_empty());
+    // Neither of them is asked about again, and a sweep takes the rest.
+    s.go_to("offline-sync");
+    s.press("x");
+    assert!(s.app.sheet.is_none());
+    s.press("s");
+    let names: Vec<_> = s.app.sheet.as_ref().unwrap().plan.steps.iter().map(|s| s.name.clone()).collect();
+    assert!(names.len() == 6 && !names.contains(&"scratch".into()) && !names.contains(&"offline-sync".into()), "{names:?}");
+    s.press("esc");
+    let step = &first.steps[0];
+    assert!(s.app.next_plan().is_none());
+    s.update(Update::Cleared(Outcome { key: step.key.clone(), name: step.name.clone(), result: Ok(Freed::default()) }));
+    s.update(Update::Done);
+    let Some(Effect::Start(second)) = s.app.next_plan() else { panic!() };
+    assert_eq!(second.steps[0].name, "offline-sync");
+    assert!(s.app.next_plan().is_none());
+}
+
+#[test]
+fn a_search_ends_when_all_it_found_is_cleared() {
+    let mut s = Stage::usual();
+    s.press("/ p y r i enter x");
+    s.carry_out(&[]);
+    s.wait(1.0);
+    assert!(s.app.search.is_none() && s.app.rows.len() > 5, "{}", s.screen());
+}
+
+#[test]
+fn the_keys_stay_the_same_from_row_to_row() {
+    let mut s = Stage::usual();
+    let keys = |s: &Stage| s.screen().lines().rev().find(|l| l.contains("? keys")).unwrap().to_string();
+    let first = keys(&s);
+    for name in ["ghosty", "14 branches", "invoice-pdf", "checkout-redesign"] {
+        s.go_to(name);
+        assert_eq!(keys(&s), first);
+    }
+    s.press("enter");
+    for key in ["d diff", "p keep", "t trim"] {
+        assert!(keys(&s).contains(key), "{}", keys(&s));
+    }
+}
+
+#[test]
 fn escape_leaves_everything_but_cure() {
     let mut s = Stage::usual();
     for open in ["?", "s", "x", "/ a b", "enter", "space", "/ v i t e enter", "tab /"] {
@@ -186,7 +257,7 @@ fn escape_leaves_everything_but_cure() {
 #[test]
 fn search_finds_branches_programs_and_ports() {
     let mut s = Stage::usual();
-    for (text, name) in [(": 3 0 0 0", "search-facets"), ("s r c s e t", "perf-images"), ("w i s h l", "14 merged branches"), ("p y r i", "idempotency-keys")] {
+    for (text, name) in [(": 3 0 0 0", "search-facets"), ("s r c s e t", "perf-images"), ("w i s h l", "14 branches"), ("p y r i", "idempotency-keys")] {
         s.press(&format!("/ {text}"));
         assert_eq!(s.app.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), [name]);
         s.press("esc");
@@ -431,7 +502,7 @@ fn nothing_is_claimed_before_all_repos_are_known() {
     s.update(Update::Looked);
     let names = |s: &Stage| s.app.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
     let before = names(&s);
-    s.update(Update::Disk(mine[1].path.clone(), Disk { total: 9 << 30, builds: Vec::new() }));
+    s.update(Update::Disk(mine[1].path.clone(), Disk { total: 9 << 30, builds: Vec::new(), repos: vec![] }));
     assert_eq!(names(&s), before);
 }
 
@@ -444,7 +515,7 @@ fn a_program_is_not_named_twice_on_a_row() {
     }
     let s = Stage::new(world, (140, 45));
     let row = |s: &Stage| s.screen().lines().find(|l| l.contains("fix-cart-rounding")).unwrap().to_string();
-    assert!(row(&s).contains("merged, but in use"), "{}", s.screen());
+    assert!(row(&s).contains("merged, in use"), "{}", s.screen());
     assert_eq!(row(&s).matches("vite").count(), 1);
 }
 

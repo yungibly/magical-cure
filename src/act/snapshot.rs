@@ -4,13 +4,14 @@
 //! disk. A ref to the last one keeps git from collecting any of them, and
 //! `git show` can read them without cure.
 //!
-//! File contents are stored byte for byte. `git add` would send them through
-//! the filters of the repo (line endings, LFS, notebooks without their output)
-//! and what comes back would not always be what was there.
+//! File contents are stored byte for byte. `git add` would convert them (line
+//! endings, `$Id$`), and what comes back would not always be what was there.
+//! Those that a filter would change are not stored here at all, see `take`.
 
 use super::folder;
 use super::git::{self, Git};
 use crate::model::Epoch;
+use crate::scan::nested::{has_own_commits, is_download};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
@@ -96,8 +97,6 @@ pub struct Subject<'a> {
     pub admin: &'a Path,
     /// False if the folder is gone and only git's record of it is left.
     pub exists: bool,
-    /// Folders that can be built again. Not looked into.
-    pub builds: &'a [PathBuf],
     /// How much of [`LIMIT`] is left for files that git does not ignore.
     pub room: u64,
 }
@@ -105,7 +104,9 @@ pub struct Subject<'a> {
 impl Snapshot {
     /// Writes objects to the repo and nothing else; without a ref to `files`
     /// git will collect them one day. The same state gives the same snapshot.
-    pub fn take(of: &Subject, scratch: &Path, when: Epoch) -> Result<Snapshot, String> {
+    /// Changed files that have a filter are not in it but returned: what is in
+    /// them may be encrypted in the repo, and must not get there as it is.
+    pub fn take(of: &Subject, scratch: &Path, when: Epoch) -> Result<(Snapshot, Vec<PathBuf>), String> {
         let index = scratch.join("index");
         let _ = fs::remove_file(&index);
         match fs::copy(of.admin.join("index"), &index) {
@@ -125,9 +126,16 @@ impl Snapshot {
     }
 
     /// Make a worktree at `path`, which must not exist or be empty, and bring
-    /// it into this state. `branch` is the one it will be on, if any.
+    /// it into this state. `branch` is the one it will be on, if any. `others`
+    /// adds the files that are kept elsewhere.
     /// On failure, what is there is unfinished.
-    pub fn put_back(&self, repo: &Path, path: &Path, branch: Option<&str>) -> Result<(), String> {
+    pub fn put_back(
+        &self,
+        repo: &Path,
+        path: &Path,
+        branch: Option<&str>,
+        others: impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
         // Not `git worktree add PATH BRANCH`: a branch may be called like a
         // tag, or start with a dash. `-f -f`: git may still have a record of
         // this very worktree.
@@ -158,6 +166,7 @@ impl Snapshot {
                     .map_err(|e| format!("{}: {e}", file.path.0.display()))?;
             }
         }
+        others()?;
 
         mark(path, "--skip-worktree", &self.skipped)?;
         let announced: Vec<&Path> = self
@@ -180,7 +189,7 @@ impl Snapshot {
     }
 }
 
-fn take(of: &Subject, index: &Path, when: Epoch) -> Result<Snapshot, String> {
+fn take(of: &Subject, index: &Path, when: Epoch) -> Result<(Snapshot, Vec<PathBuf>), String> {
     let git = || {
         let git = if of.exists { Git::at(of.path) } else { Git::inside(of.admin) };
         git.env("GIT_INDEX_FILE", index)
@@ -227,17 +236,13 @@ fn take(of: &Subject, index: &Path, when: Epoch) -> Result<Snapshot, String> {
         let tree = tree.or_else(|_| git().args(["rev-parse", "HEAD^{tree}"]).line())?;
         taken.staged = commit(&tree, taken.head.as_deref(), "cure: staged")?;
         taken.files = taken.staged.clone();
-        return Ok(taken);
+        return Ok((taken, Vec::new()));
     }
 
-    if let Some(operation) = midway(of.admin) {
-        return Err(format!("git is in the middle of a {operation} there"));
-    }
     let tree = git().args(["write-tree", "--missing-ok"]).line()?;
     taken.staged = commit(&tree, taken.head.as_deref(), "cure: staged")?;
 
-    let links = submodules(&git)?;
-    taken.submodules = check_repositories(of, &links)?;
+    taken.submodules = check_repositories(of, submodules(&git)?)?;
 
     // Git does not look at files with these marks, whatever happens to them.
     // Some people use that to hide a local change. We have to look.
@@ -270,6 +275,7 @@ fn take(of: &Subject, index: &Path, when: Epoch) -> Result<Snapshot, String> {
         .collect();
     let (different, missing) = status(&git)?;
     taken.missing = missing.into_iter().map(Place).collect();
+    let (filtered, different) = split_filtered(&git, different)?;
     taken.different = store(of, different)?;
 
     let mut entries = Vec::new();
@@ -289,23 +295,16 @@ fn take(of: &Subject, index: &Path, when: Epoch) -> Result<Snapshot, String> {
     git().args(["update-index", "-z", "--index-info"]).input(entries).run()?;
     let tree = git().args(["write-tree", "--missing-ok"]).line()?;
     taken.files = commit(&tree, Some(&taken.staged), "cure: files")?;
-    Ok(taken)
+    Ok((taken, filtered))
 }
 
-/// What git has not finished, judging by what it left in the git folder.
-fn midway(admin: &Path) -> Option<&'static str> {
-    [
-        ("rebase-merge", "rebase"),
-        ("rebase-apply", "rebase"),
-        ("MERGE_HEAD", "merge"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-        ("sequencer", "cherry-pick"),
-        ("BISECT_LOG", "bisect"),
-    ]
-    .into_iter()
-    .find(|(file, _)| admin.join(file).exists())
-    .map(|(_, operation)| operation)
+/// Those that git sends through a filter, and the others.
+fn split_filtered(git: &dyn Fn() -> Git, paths: Vec<PathBuf>) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let input = git::list(paths.iter().map(PathBuf::as_path));
+    let answer = git().args(["check-attr", "-z", "--stdin", "filter"]).input(input).run()?;
+    // PATH, `filter`, NAME, and so on, in the same order.
+    let mut names = answer.split(|b| *b == 0).skip(2).step_by(3);
+    Ok(paths.into_iter().partition(|_| !matches!(names.next(), Some(b"unspecified" | b"unset" | b"set") | None)))
 }
 
 /// Where submodules are, filled or not.
@@ -316,16 +315,22 @@ fn submodules(git: &dyn Fn() -> Git) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Other repositories in a worktree are deleted with it, and we cannot keep
-/// them. Only submodules that hold nothing of their own pass. Returns those.
-fn check_repositories(of: &Subject, links: &[PathBuf]) -> Result<Vec<Place>, String> {
+/// them. Only downloads pass, and submodules that hold nothing of their own.
+/// Returns the submodules.
+fn check_repositories(of: &Subject, mut links: Vec<PathBuf>) -> Result<Vec<Place>, String> {
     let mut filled = Vec::new();
     let mut stores = Vec::new();
-    for git in folder::nested_git(of.path, of.builds)? {
+    for git in folder::nested_git(of.path)? {
         let home = git.parent().unwrap_or(&git);
         let name = home.strip_prefix(of.path).unwrap_or(home).to_owned();
         if !links.contains(&name) {
-            return Err(format!("{} is a git repository of its own", name.display()));
+            if !is_download(home, of.path) {
+                return Err(folder::has_work(&name));
+            }
+            continue;
         }
+        // It may have submodules as well.
+        links.extend(submodules(&|| Git::at(home))?.into_iter().map(|inner| name.join(inner)));
         if git.is_dir() {
             stores.push((git, name.display().to_string()));
         }
@@ -348,12 +353,7 @@ fn check_repositories(of: &Subject, links: &[PathBuf]) -> Result<Vec<Place>, Str
         todo.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
     }
     for (store, name) in stores {
-        // Commits and stashes that no remote is known to have.
-        let own = Git::inside(&store)
-            .args(["rev-list", "--count", "HEAD", "--branches", "--glob=refs/stash"])
-            .args(["--not", "--remotes"])
-            .line();
-        if own.as_deref() != Ok("0") {
+        if has_own_commits(&store) {
             return Err(format!("the submodule {name} has commits of its own"));
         }
     }
@@ -378,10 +378,8 @@ fn status(git: &dyn Fn() -> Git) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String>
     for entry in all.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         match entry[0] {
             b'#' => {}
-            b'?' if entry.ends_with(b"/") => {
-                let name = String::from_utf8_lossy(&entry[2..entry.len() - 1]).into_owned();
-                return Err(format!("{name} is a git repository of its own"));
-            }
+            // A folder is a repository, and a download: the others are refused.
+            b'?' if entry.ends_with(b"/") => {}
             b'?' => different.push(git::path(&entry[2..])),
             // 1 XY sub mH mI mW hH hI path
             b'1' if entry.len() > 9 => {

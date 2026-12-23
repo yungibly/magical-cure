@@ -34,7 +34,7 @@ pub fn worktree(name: &str) -> Worktree {
         commits: vec![],
         local_files: vec![],
         touched: NOW - 2 * DAY,
-        disk: Some(Disk { total: 50 * MB, builds: vec![] }),
+        disk: Some(Disk { total: 50 * MB, builds: vec![], repos: vec![] }),
         midway: None,
         trouble: None,
     }
@@ -209,7 +209,8 @@ fn worktrees() {
             "can go: never used",
         ),
         // Pinned.
-        (about(|w| w.pinned = Some("".into()), vec![]), "kept: pinned"),
+        (about(|w| w.pinned = Some("".into()), vec![]), "kept: merged"),
+        (about(|w| (w.pinned, w.landed) = (Some("".into()), Landed::Open { ahead: 2 }), vec![]), "kept: !2 commits"),
         (about(|w| w.pinned = Some("demo for friday\n".into()), vec![]), "kept: demo for friday"),
         (
             about(|w| (w.pinned, w.changes) = (Some("demo".into()), changes(1)), vec![]),
@@ -334,6 +335,12 @@ fn a_worktree_with_somebody_in_it_never_can_go() {
             about(|_| {}, vec![owned(server(9 * HOUR), Parent::Service)]),
             "in progress: merged, but vite :5174 is in use",
         ),
+        // An unknown program of an agent that has ended gets as long as a build.
+        (
+            about(|_| {}, vec![unit(7, "worker.py", Kind::Other, X, 59 * 60)]),
+            "in progress: merged, but worker.py is in use",
+        ),
+        (about(|_| {}, vec![unit(7, "worker.py", Kind::Other, X, HOUR)]), "can go: merged"),
         // Programs that were simply left on go with it.
         (about(|_| {}, vec![server(5)]), "can go: merged"),
         (about(|_| {}, vec![owned(server(2 * HOUR), Parent::Agent(99))]), "can go: merged"),
@@ -380,6 +387,16 @@ fn the_folder_cure_was_started_in_is_not_swept() {
     assert_eq!(all(&world), ["x | in progress: merged, but you are here"]);
     world.here = "/code/shop".into();
     assert_eq!(all(&world), ["x | can go: merged"]);
+}
+
+#[test]
+fn a_worktree_with_another_repo_in_it_waits() {
+    let holding = |repos: &[&str]| {
+        with("x", |w| w.disk.as_mut().unwrap().repos = repos.iter().map(|r| r.to_string()).collect())
+    };
+    let says = |repos: &[&str]| all(&world(vec![holding(repos)], vec![]));
+    assert_eq!(says(&["vendor/foo"]), ["x | in progress: merged, but has another repo inside: vendor/foo"]);
+    assert_eq!(says(&["a", "b", "c"]), ["x | in progress: merged, but has another repo inside: a and 2 more"]);
 }
 
 #[test]
@@ -451,6 +468,8 @@ fn programs() {
         ("language server", vec![busy()], unit(5, "gopls", Kind::Lsp, &at("busy"), HOUR), Some("quiet: left running in busy")),
         ("watcher", vec![busy()], unit(5, "vitest", Kind::Test, &at("busy"), 2 * HOUR), Some("quiet: left running in busy")),
         ("script", vec![], unit(5, "python3", Kind::Other, "/srv/x", 23 * HOUR), None),
+        ("old script", vec![], unit(5, "python3", Kind::Other, "/srv/x", DAY), Some("quiet: left running in /srv/x")),
+        ("script, no folder", vec![], gone(unit(5, "python3", Kind::Other, &at("y"), 5)), Some("can go: its folder is gone")),
         // Never called left behind.
         ("service", vec![], unit(5, "postgres", Kind::Service, "/srv/x", 90 * DAY), None),
         ("service, no folder", vec![], gone(unit(5, "docker", Kind::Service, "/srv/x", 90 * DAY)), None),
@@ -508,7 +527,7 @@ fn builds(dirs: &[(&str, u64, i64)]) -> Option<Disk> {
             touched: NOW - days * DAY,
         })
         .collect();
-    Some(Disk { total: 9000 * MB, builds })
+    Some(Disk { total: 9000 * MB, builds, repos: vec![] })
 }
 
 #[test]
@@ -583,22 +602,14 @@ fn branches() {
     };
     let cases: Vec<(Vec<Branch>, Option<&str>)> = vec![
         (vec![], None),
-        (vec![branch("a", Landed::Merged, 2)], Some("1 merged branch | can go: a")),
+        (vec![branch("a", Landed::Merged, 2)], Some("1 branch | can go: a, merged")),
         (
             vec![branch("a", Landed::Merged, 3), branch("b", Landed::Squashed, 2)],
-            Some("2 merged branches | can go: b, a"),
+            Some("2 branches | can go: merged"),
         ),
         (
-            vec![
-                branch("a", Landed::Merged, 3),
-                branch("b", Landed::Merged, 2),
-                branch("c", Landed::Merged, 5),
-            ],
-            Some("3 merged branches | can go: b, a, …"),
-        ),
-        (
-            vec![branch(&"a".repeat(30), Landed::Merged, 2), branch(&"b".repeat(30), Landed::Merged, 2)],
-            Some("2 merged branches | can go: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, …"),
+            vec![branch("a", Landed::Squashed, 3), branch("b", Landed::Squashed, 2)],
+            Some("2 branches | can go: squash-merged"),
         ),
         // Not worth a word, or a doubt.
         (
@@ -641,6 +652,11 @@ fn names_tell_rows_apart() {
         items(world, &Policy::default()).into_iter().map(|i| i.name).collect()
     };
     assert_eq!(names(&world), ["b2/shop", "fix-cart", "x"]);
+    // The repo stands next to it. But two rows must not have the same name.
+    let mut beside = self::world(vec![worktree("shop-refunds"), worktree("shop-x"), worktree("x"), worktree("shop-2")], vec![]);
+    assert_eq!(names(&beside), ["refunds", "shop-2", "shop-x", "x"]);
+    beside.worktrees.retain(|w| w.name != "x");
+    assert_eq!(names(&beside), ["refunds", "shop-2", "x"]);
     // Two repos with the same name.
     let mut other = repo("shop");
     (other.id, other.main) = ("/old/shop/.git".into(), "/old/shop".into());
@@ -650,7 +666,7 @@ fn names_tell_rows_apart() {
 
 #[test]
 fn order() {
-    let sized = |name: &str, mb: u64| with(name, |w| w.disk = Some(Disk { total: mb * MB, builds: vec![] }));
+    let sized = |name: &str, mb: u64| with(name, |w| w.disk = Some(Disk { total: mb * MB, builds: vec![], repos: vec![] }));
     let quiet = |name: &str, days| with(name, |w| {
         (w.landed, w.touched) = (Landed::Open { ahead: 1 }, NOW - days * DAY)
     });
@@ -744,6 +760,9 @@ fn the_running_view() {
         unit(7, "zsh", Kind::Shell, "/srv", 60),
         unit(8, "codex", Kind::Agent, "/srv/tool", 9 * DAY),
         unit(9, "gopls", Kind::Lsp, &at("old"), 9 * DAY),
+        unit(10, "worker.py", Kind::Other, &at("busy"), 2 * DAY),
+        unit(11, "watch.sh", Kind::Other, &at("busy"), 23 * HOUR),
+        unit(12, "crawler", Kind::Other, &at("done"), 2 * HOUR),
     ];
     let worktrees = vec![
         main_checkout("shop"),
@@ -762,12 +781,15 @@ fn the_running_view() {
         [
             "left next | deleted | its folder is gone",
             "left codex | /srv/tool | idle 9d",
+            "left crawler | done | goes with its worktree",
             "left gopls | old | left running",
             "left storybook | shop | left running",
             "left tsserver | done | goes with its worktree",
+            "left worker.py | busy | left running",
             "used claude | shop | ",
             "used postgres | /srv/pg | a service",
             "used vite :5173 | busy | started by claude, idle 2h",
+            "used watch.sh | busy | idle 23h",
         ]
     );
 }
