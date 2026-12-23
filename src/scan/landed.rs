@@ -365,7 +365,7 @@ fn has_landed(bench: &Bench, base: &State, look: &Look) -> Answer<bool> {
     // dispute, and we have walked past it.
     let start = look.parent.as_deref().unwrap_or(fork);
     let all: Vec<&[u8]> = look.change.paths().collect();
-    let was_kept = |state: &State| Ok(!bench.was_undone(base, &state.commit, (start, &look.head), &all)?);
+    let was_kept = |state: &State| Ok(!bench.was_undone(base, state, fork, (start, &look.head), &all)?);
 
     let states = bench.states(base, fork, &files)?;
     let mut rest = &states[..];

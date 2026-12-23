@@ -49,8 +49,8 @@ impl Bench {
             std::fs::create_dir_all(dir.join("refs"))?;
             std::fs::write(dir.join("HEAD"), "ref: refs/heads/none\n")?;
             let settings = match sample.len() {
-                64 => "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectFormat = sha256\n",
-                _ => "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+                64 => "[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tquotePath = false\n[extensions]\n\tobjectFormat = sha256\n",
+                _ => "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tquotePath = false\n",
             };
             std::fs::write(dir.join("config"), settings)?;
             let objects = common.join("objects");
@@ -261,20 +261,77 @@ impl Bench {
         Ok(patches(&self.git.ask(args, &range(fork, &base.commit, files))?))
     }
 
-    /// True if what came after `state` undid most of what leads from `from` to `to`.
-    pub fn was_undone(&self, base: &State, state: &str, (from, to): (&str, &str), files: &[&[u8]]) -> Answer<bool> {
-        if base.commit == state {
+    /// True if what came after `state` undid most of what leads from `from` to
+    /// `to`. `fork` is where that branch left the base.
+    pub fn was_undone(
+        &self,
+        base: &State,
+        state: &State,
+        fork: &str,
+        (from, to): (&str, &str),
+        files: &[&[u8]],
+    ) -> Answer<bool> {
+        if base.commit == state.commit {
             return Ok(false);
         }
         let how = ["-p", "-U0", "--full-index", "--no-renames"];
-        let ours = lines(&self.git.read(["diff-tree", "-r"].into_iter().chain(how).chain([from, to]))?);
+        let mut names = Names::new();
+        let ours = lines(&self.git.read(["diff-tree", "-r"].into_iter().chain(how).chain([from, to]))?, &names);
         let Some(ours) = ours.first() else {
             return Ok(false);
         };
         let args = ["log", "--first-parent", "-m", "--format=tformat:commit", "--stdin"].into_iter().chain(how);
-        let later = lines(&self.git.ask(args, &range(state, &base.commit, files))?);
-        // It may also have gone bit by bit, so look at all of it together as well.
-        Ok(later.iter().any(|l| l.undo(ours)) || Lines::together(&later).undo(ours))
+        let was_undone = |later: &[Lines]| {
+            // It may also have gone bit by bit, so look at all of it together as well.
+            later.iter().any(|l| l.undo(ours)) || Lines::together(later).undo(ours)
+        };
+        let later = lines(&self.git.ask(args.clone(), &range(&state.commit, &base.commit, files))?, &names);
+        if was_undone(&later) {
+            return Ok(true);
+        }
+        // A file that is gone may have had another name for a while. What happened
+        // to it then counts as well.
+        if !self.is_any_gone(to, &base.commit, files)? {
+            return Ok(false);
+        }
+        for (old, new) in self.renames(fork, &base.commit)? {
+            let first = names.get(&old).unwrap_or(&old).clone();
+            if files.contains(&first.as_slice()) && !files.contains(&new.as_slice()) {
+                names.insert(new, first);
+            }
+        }
+        if names.is_empty() {
+            return Ok(false);
+        }
+        let files: Vec<&[u8]> = files.iter().copied().chain(names.keys().map(|n| n.as_slice())).collect();
+        let mut later = lines(&self.git.ask(args, &range(&state.commit, &base.commit, &files))?, &names);
+        // The renaming itself takes everything out and puts it in again.
+        later = later.iter().map(|l| Lines::together(std::slice::from_ref(l))).collect();
+        Ok(was_undone(&later))
+    }
+
+    /// True if one of `files` is in `before` and not in `now`.
+    fn is_any_gone(&self, before: &str, now: &str, files: &[&[u8]]) -> Answer<bool> {
+        if files.iter().any(|f| f.contains(&b'\n')) {
+            return Ok(true);
+        }
+        let ask = |commit: &str, file: &[u8]| [commit.as_bytes(), b":", file, b"\n"].concat();
+        let input: Vec<u8> = files.iter().flat_map(|f| [ask(before, f), ask(now, f)].concat()).collect();
+        let out = self.git.ask(["cat-file", "--batch-check=there"], &input)?;
+        let there: Vec<bool> = out.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| l == b"there").collect();
+        match there.len() == 2 * files.len() {
+            true => Ok(there.chunks_exact(2).any(|t| t[0] && !t[1])),
+            false => Err(surprise("cat-file")),
+        }
+    }
+
+    /// Old and new name of each file the base has renamed since `fork`, oldest first.
+    fn renames(&self, fork: &str, base: &str) -> Answer<Vec<(Vec<u8>, Vec<u8>)>> {
+        let range = format!("{fork}..{base}");
+        let args = ["log", "--first-parent", "-m", "--reverse", "-M", "--diff-filter=R", "--name-status", "--format=", "-z", &range];
+        let out = self.git.read(args)?;
+        let fields: Vec<&[u8]> = out.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
+        Ok(fields.chunks_exact(3).map(|f| (f[1].to_vec(), f[2].to_vec())).collect())
     }
 
     pub fn patch(&self, from: &str, to: &str) -> Answer<Option<Patch>> {
@@ -290,6 +347,9 @@ pub struct Lines {
     added: HashMap<u64, usize>,
 }
 
+/// Later names of files, each with the name it had at first.
+type Names = HashMap<Vec<u8>, Vec<u8>>;
+
 impl Lines {
     /// What several commits do as a whole. Lines that come and go do not count.
     fn together(all: &[Lines]) -> Lines {
@@ -303,8 +363,8 @@ impl Lines {
     }
 
     /// True if most of `ours` is undone here: what it took out is back, and what
-    /// it put in is gone. If it only put something in, all of it must be gone and
-    /// nothing in its place, or this is just somebody working on it.
+    /// it put in is gone. If it only put something in, all of it must be gone, little
+    /// else, and nothing in its place, or this is just somebody working on it.
     pub fn undo(&self, ours: &Lines) -> bool {
         let count = |lines: &HashMap<u64, usize>| lines.values().sum::<usize>();
         let both = |a: &HashMap<u64, usize>, b: &HashMap<u64, usize>| {
@@ -313,14 +373,14 @@ impl Lines {
         let (removed, added) = (count(&ours.removed), count(&ours.added));
         let (back, gone) = (both(&self.added, &ours.removed), both(&self.removed, &ours.added));
         match removed {
-            0 => added > 0 && gone == added && self.added.is_empty(),
+            0 => added > 0 && gone == added && self.added.is_empty() && count(&self.removed) <= 2 * added,
             _ => back * 2 >= removed && gone * 2 >= added,
         }
     }
 }
 
 /// Reads `log -p -U0 --format=tformat:commit --full-index` or a bare diff.
-fn lines(out: &[u8]) -> Vec<Lines> {
+fn lines(out: &[u8], first_names: &Names) -> Vec<Lines> {
     let mut found: Vec<Lines> = vec![];
     let (mut is_new, mut in_hunk) = (true, false);
     let (mut names, mut index): (&[u8], &[u8]) = (b"", b"");
@@ -336,7 +396,9 @@ fn lines(out: &[u8]) -> Vec<Lines> {
             if is_new {
                 found.push(Lines::default());
             }
-            (is_new, in_hunk, names) = (false, false, of);
+            // `a/NAME b/NAME`
+            let name = of.get(2..of.len().saturating_sub(1) / 2).unwrap_or(of);
+            (is_new, in_hunk, names) = (false, false, first_names.get(name).map_or(name, |n| n.as_slice()));
         } else if let Some(now) = found.last_mut() {
             match line.first() {
                 Some(b'@') => in_hunk = true,

@@ -284,7 +284,20 @@ fn reverted_with_the_line_next_to_it_changed() {
     }
     assert_eq!(kit.landed("in-steps"), open(1));
 
-    // Working on what has landed is no revert.
+    // Under another name, and then the file went as well.
+    let kit = Kit::new();
+    kit.worktree_with_change("renamed");
+    kit.squash("renamed");
+    kit.git(&kit.shop, &["mv", "cart.txt", "basket.txt"]);
+    kit.commit(&kit.shop, "rename");
+    assert_eq!(kit.landed("renamed"), Landed::Squashed);
+    change(&kit.shop, "basket.txt", 10, "cart 10");
+    kit.commit(&kit.shop, "take it back");
+    kit.git(&kit.shop, &["rm", "-q", "basket.txt"]);
+    kit.commit(&kit.shop, "no more baskets");
+    assert_eq!(kit.landed("renamed"), open(1));
+
+    // Working on what has landed is no revert, and neither is removing the file.
     let kit = Kit::new();
     kit.worktree_with_change("feature");
     kit.squash("feature");
@@ -292,6 +305,13 @@ fn reverted_with_the_line_next_to_it_changed() {
     change(&kit.shop, "cart.txt", 11, "next to it");
     kit.commit(&kit.shop, "polish");
     assert_eq!(kit.landed("feature"), Landed::Squashed);
+    let path = kit.worktree("more");
+    write(&path, "tax.txt", &(numbered(1..=30, "tax") + "one more\n"));
+    kit.commit(&path, "one more");
+    kit.squash("more");
+    kit.git(&kit.shop, &["rm", "-q", "tax.txt"]);
+    kit.commit(&kit.shop, "no more taxes");
+    assert_eq!(kit.landed("more"), Landed::Squashed);
 }
 
 #[test]
