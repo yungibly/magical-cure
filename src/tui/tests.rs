@@ -3,7 +3,6 @@
 use super::app::{App, Effect, Spot, View};
 use super::surface::{Depth, Painter};
 use super::theme::Theme;
-use super::view;
 use crate::demo::{Demo, Scene};
 use crate::model::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -26,7 +25,7 @@ impl Stage {
     }
 
     fn draw(&mut self) {
-        self.app.shown = view::draw(&self.app, &self.theme);
+        self.app.draw(&self.theme);
     }
 
     /// `j`, `enter`, `esc`, `tab`, `space`: several at once, separated by spaces.
@@ -401,6 +400,28 @@ fn dump() {
         s.wait(0.08);
         shot(&s);
     }
+}
+
+#[test]
+fn a_row_dissolves_where_it_was_and_the_list_stands_still() {
+    let mut s = Stage::new(Demo::settled(Scene::Usual), (100, 24));
+    s.press("j x");
+    let Some(Effect::Start(plan)) = s.press("enter").pop() else { panic!("no plan") };
+    let others: Vec<String> = s.screen().lines().skip(9).map(str::to_string).collect();
+    let step = &plan.steps[0];
+    s.update(Update::Clearing(step.key.clone()));
+    s.update(Update::Cleared(Outcome {
+        key: step.key.clone(),
+        name: step.name.clone(),
+        result: Ok(Freed { disk: step.disk, memory: step.memory, undoable: true }),
+    }));
+    s.wait(0.05);
+    let now = s.screen();
+    assert_eq!(now.matches('▌').count(), 1);
+    assert!(now.contains("fix-cart-rounding") && now.contains("upgrade-react-20"), "{now}");
+    assert!(now.lines().skip(9).take(10).eq(others.iter().take(10)), "{now}");
+    s.wait(2.0);
+    assert!(!s.screen().contains("idempotency-keys  "), "{}", s.screen());
 }
 
 #[test]

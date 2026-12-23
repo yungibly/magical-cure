@@ -86,8 +86,7 @@ pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
 
         app.tick(start.elapsed().as_secs_f64(), seconds_now() + ahead);
         if app.dirty {
-            app.dirty = false;
-            app.shown = view::draw(&app, &theme);
+            app.draw(&theme);
             if let Some(s) = &app.shown.surface {
                 painter.paint(s, &mut out)?;
             }

@@ -283,8 +283,15 @@ pub fn deeds(plan: &Plan, world: &World) -> Vec<Fact> {
         say(label, format!("{}: {}", stays.name, stays.why), Tone::Soft);
         label = "";
     }
+    // Those with something in them have been named.
+    let rest: Vec<&str> = plan
+        .steps
+        .iter()
+        .filter(|s| s.keeps.is_none() && matches!(s.what, What::RemoveWorktree { .. }))
+        .map(|s| s.name.as_str())
+        .collect();
     if !one {
-        say("worktrees", trees.join(", "), Tone::Faint);
+        say(if rest.len() == trees.len() { "worktrees" } else { "others" }, rest.join(", "), Tone::Faint);
     }
     out
 }

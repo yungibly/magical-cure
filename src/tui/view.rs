@@ -1,6 +1,6 @@
 //! App -> Surface. Pure.
 
-use super::app::{App, Hit, Line, Press, Shown, Spot, View};
+use super::app::{is_about, App, Hit, Line, Press, Shown, Spot, View};
 use super::magic::Area;
 use super::surface::{fit, width, Style, Surface};
 use super::theme::Theme;
@@ -259,8 +259,8 @@ impl Canvas<'_> {
             self.cursor(f, y);
         }
         let t = self.t;
-        let chosen = app.marks.contains(&item.key) || is_chosen(app, &item.key);
-        let now = app.run.as_ref().is_some_and(|r| r.now.as_ref() == Some(&item.key));
+        let chosen = app.marks.contains(&item.key) || app.is_chosen(&item.key);
+        let now = app.run.as_ref().and_then(|r| r.now.as_ref()).is_some_and(|k| is_about(k, &item.key));
         // With a question open, only what it is about is lit.
         let aside = app.sheet.is_some() && !chosen;
         let or_faint = |s: Style| if aside { t.faint } else { s };
@@ -279,7 +279,7 @@ impl Canvas<'_> {
         let (x, w) = cols.reason;
         // A program does not say again that it runs.
         let has_running = !item.running.is_empty() && !matches!(item.key, Key::Unit(_));
-        if let Some(why) = app.failures.get(&item.key) {
+        if let Some(why) = app.failure(&item.key) {
             // Long, and more important than what else is on the row.
             self.s.text(x, y, LEFT + f.w - x, why, t.amber);
             return;
@@ -369,7 +369,7 @@ impl Canvas<'_> {
         }
         let t = self.t;
         let key = Key::Unit(u.root);
-        if app.marks.contains(&key) || is_chosen(app, &key) {
+        if app.marks.contains(&key) || app.is_chosen(&key) {
             self.s.text(1, y, 1, "✦", t.rose);
         }
         if first {
@@ -480,15 +480,17 @@ impl Canvas<'_> {
         y += 1 + gap;
         let lines = sheet_lines(app, f.w);
         let room = sheet_room(app);
-        for (label, text, tone) in lines.iter().skip(sheet.top).take(room) {
+        let below = lines.len().saturating_sub(sheet.top + room);
+        let shown = room - usize::from(below > 0).min(room);
+        for (label, text, tone) in lines.iter().skip(sheet.top).take(shown) {
             self.s.text(x, y, LABEL, label, t.faint);
             let style = self.tone(*tone);
             self.s.text(x + LABEL, y, f.w - LABEL, text, style);
             y += 1;
         }
-        let below = lines.len().saturating_sub(sheet.top + room);
         if below > 0 {
-            self.s.text_right(x, y, f.w, &format!("{below} more below"), t.faint);
+            self.s.text(x + LABEL, y, f.w - LABEL, &format!("{} more below", below + 1), t.faint);
+            y += 1;
         }
         let comfort = words::comfort(plan);
         if !comfort.is_empty() {
@@ -497,7 +499,12 @@ impl Canvas<'_> {
             y += 1;
         }
         y += gap;
-        let go = if plan.steps.iter().all(|s| matches!(s.what, What::Stop)) { "stop" } else { "clear" };
+        let all = |is: fn(&What) -> bool| plan.steps.iter().all(|s| is(&s.what));
+        let go = match () {
+            _ if all(|w| matches!(w, What::Stop)) => "stop",
+            _ if all(|w| matches!(w, What::DeleteBuilds { .. } | What::DeleteBranches { .. })) => "delete",
+            _ => "clear",
+        };
         let mut hints = vec![Hint("enter", go, KeyCode::Enter)];
         if sheet.has_branches() {
             let many = plan.steps.len() > 1;
@@ -822,16 +829,6 @@ fn title_with_sign(u: &Unit) -> String {
 
 fn is_pinned(app: &App, key: &Key) -> bool {
     matches!(key, Key::Worktree(p) if app.world.worktree(p).is_some_and(|w| w.pinned.is_some()))
-}
-
-/// In the plan that is being asked about, or waiting in the one that runs.
-fn is_chosen(app: &App, key: &Key) -> bool {
-    let asked = app.sheet.as_ref().is_some_and(|s| {
-        s.plan.steps.iter().any(|step| {
-            &step.key == key || matches!(key, Key::Unit(id) if step.stops.iter().any(|s| s.root == *id))
-        })
-    });
-    asked || app.run.as_ref().is_some_and(|r| r.is_waiting(key))
 }
 
 fn agent_of<'a>(app: &'a App, item: &Item) -> Option<&'a Unit> {

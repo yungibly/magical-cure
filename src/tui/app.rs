@@ -3,13 +3,14 @@
 
 use super::magic::{Area, Magic};
 use super::surface::Surface;
+use super::theme::Theme;
 use super::view;
 use super::words::{self, Fact};
 use crate::act::plan::{self, Choices};
-use crate::triage;
 use crate::model::{
     Epoch, Group, Item, Key, Outcome, Plan, Policy, ProcId, Restored, Step, Unit, Update, What, World,
 };
+use crate::triage;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -147,6 +148,8 @@ pub struct App {
     /// Seconds since the start.
     pub time: f64,
     pub shown: Shown,
+    /// What of the list was on screen: which, from where, how many lines.
+    drawn: Option<(View, usize, usize, (usize, usize), bool)>,
     /// Something changed since the last frame.
     pub dirty: bool,
 }
@@ -191,6 +194,7 @@ impl App {
             magic: Magic::new(calm),
             time: 0.0,
             shown: Shown::default(),
+            drawn: None,
             dirty: true,
         };
         app.refresh();
@@ -227,6 +231,21 @@ impl App {
 
     pub fn is_leaving(&self, key: &Key) -> bool {
         self.leaving.contains(key)
+    }
+
+    /// Is it in the plan that is being asked about, or that is under way?
+    pub fn is_chosen(&self, key: &Key) -> bool {
+        let asked = self.sheet.as_ref().is_some_and(|s| {
+            s.plan.steps.iter().any(|step| {
+                is_about(&step.key, key) || matches!(key, Key::Unit(id) if step.stops.iter().any(|s| s.root == *id))
+            })
+        });
+        asked || self.run.as_ref().is_some_and(|r| r.waiting.iter().any(|k| is_about(k, key)))
+    }
+
+    /// Why it could not be cleared.
+    pub fn failure(&self, key: &Key) -> Option<&String> {
+        self.failures.iter().find(|(k, _)| is_about(k, key)).map(|(_, why)| why)
     }
 
     pub fn is_on(&self, key: &Key) -> bool {
@@ -325,6 +344,16 @@ impl App {
         }
     }
 
+    pub fn draw(&mut self, theme: &Theme) {
+        let list = (self.view, self.top, self.lines.len(), self.size, self.help);
+        // Rows that dissolve do so at a place on the screen, not in the list.
+        if self.drawn.replace(list).is_some_and(|before| before != list) {
+            self.magic.forget_rows();
+        }
+        self.dirty = false;
+        self.shown = view::draw(self, theme);
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.size = (cols, rows);
         self.refresh();
@@ -402,10 +431,11 @@ impl App {
         let spot = Press::On(Spot::Row(key.clone()));
         let Some(hit) = self.shown.hits.iter().find(|h| h.press == spot) else { return };
         let Some(s) = &self.shown.surface else { return };
-        let cells = (hit.x..hit.x + hit.w).filter_map(|x| s.get(x, hit.y).copied()).collect();
+        // Without the bar of the cursor, which goes on to another row.
+        let cells = (hit.x + 1..hit.x + hit.w).filter_map(|x| s.get(x, hit.y).copied()).collect();
         // What ends at the same moment goes one after the other.
         let start = self.time.max(self.last_start + WAVE);
-        let gone = self.magic.dissolve(cells, hit.x, hit.y, start);
+        let gone = self.magic.dissolve(cells, hit.x + 1, hit.y, start);
         if gone > start {
             self.last_start = start;
             // Wait a little for the next one if there is one.
@@ -456,6 +486,7 @@ impl App {
         let before: Vec<Spot> = self.stops().map(|(_, s)| s).collect();
         let line = |app: &App| app.spot.as_ref().and_then(|s| app.line_of(s));
         let height_on_screen = line(self).map(|n| n as isize - self.top as isize);
+        let old = self.spot.clone();
         let all = triage::items(&self.world, &self.policy);
         // Once the world agrees that it is gone, it may come back as something new.
         self.gone.retain(|k| all.iter().any(|i| &i.key == k));
@@ -466,7 +497,7 @@ impl App {
             let exists = |k: &Key| items.iter().any(|i| &i.key == k) || matches!(k, Key::Unit(id) if world.unit(*id).is_some());
             self.marks.retain(|k| exists(k));
             self.opened.retain(|k| exists(k));
-            self.failures.retain(|k, _| exists(k));
+            self.failures.retain(|k, _| exists(k) || matches!(k, Key::Builds(path) if world.worktree(path).is_some()));
         }
         if !self.world.looking {
             self.magic.set_level(triage::wellness(&self.still_here()), self.time);
@@ -483,7 +514,8 @@ impl App {
         self.lay_out();
         self.find_spot(&before);
         // Rows that come and go above the cursor do not move it.
-        if let (Some(line), Some(from_top), true) = (line(self), height_on_screen, self.settled) {
+        let same = self.settled && self.spot == old;
+        if let (Some(line), Some(from_top), true) = (line(self), height_on_screen, same) {
             self.top = line.saturating_add_signed(-from_top);
         }
         self.keep_in_sight();
@@ -591,10 +623,22 @@ impl App {
         self.spot = near.cloned().or(first);
     }
 
+    /// The line that has to be in sight: that of the cursor. While a question is
+    /// open, that of something it is about.
+    fn anchor(&self) -> usize {
+        let at = self.spot.as_ref().and_then(|s| self.line_of(s)).unwrap_or(0);
+        let on = |line: &Line| matches!(line, Line::Row(i) if self.is_chosen(&self.rows[*i].key));
+        if self.sheet.is_none() || self.lines.get(at).is_some_and(on) {
+            return at;
+        }
+        let above = self.lines.iter().take(at).rposition(on);
+        above.or_else(|| self.lines.iter().position(on)).unwrap_or(at)
+    }
+
     /// The lines `[top, top + height - 1)` are shown below the title line.
     fn scroll_to_spot(&mut self) {
         let height = view::list_height(self).saturating_sub(1).max(1);
-        let line = self.spot.as_ref().and_then(|s| self.line_of(s)).unwrap_or(0);
+        let line = self.anchor();
         // An opened row brings what belongs to it.
         let mut end = line;
         if let Some(Line::Row(i)) = self.lines.get(line) {
@@ -615,7 +659,7 @@ impl App {
     /// The same, but moves as little as possible.
     fn keep_in_sight(&mut self) {
         let height = view::list_height(self).saturating_sub(1).max(1);
-        let line = self.spot.as_ref().and_then(|s| self.line_of(s)).unwrap_or(0);
+        let line = self.anchor();
         self.top = self.top.clamp((line + 1).saturating_sub(height), line);
         self.clamp_top(height);
     }
@@ -1131,10 +1175,12 @@ impl Run {
         let is_kept = |s: &Step| &s.key == key && matches!(s.what, What::DeleteBuilds { .. } | What::Stop);
         !(matches!(key, Key::Worktree(_)) && self.plan.steps.iter().any(is_kept))
     }
+}
 
-    pub fn is_waiting(&self, key: &Key) -> bool {
-        self.waiting.contains(key)
-    }
+/// Does a step for `step` happen on the row of `row`? Build folders have a row of
+/// their own only if they are worth one, else it is that of their checkout.
+pub fn is_about(step: &Key, row: &Key) -> bool {
+    step == row || matches!((step, row), (Key::Builds(a), Key::Worktree(b)) if a == b)
 }
 
 /// The first sentence, which is what matters, and the rest.
