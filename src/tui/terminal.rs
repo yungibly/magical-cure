@@ -101,6 +101,9 @@ impl Drop for Terminal {
 
 /// Take the screen over, again if need be.
 pub fn enter() -> io::Result<()> {
+    // While we were stopped the shell has set its own mode. crossterm does not know
+    // that, and would leave it so.
+    disable_raw_mode()?;
     enable_raw_mode()?;
     OPEN.store(true, Ordering::Relaxed);
     let mut out = io::stdout().lock();

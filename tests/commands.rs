@@ -262,7 +262,7 @@ fn a_removal_is_not_cut_in_the_middle() {
 #[test]
 fn closing_the_terminal_ends_it() {
     use std::io::{Read, Write};
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let (mut ours, mut theirs) = (0, 0);
     let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
     let none = std::ptr::null_mut();
@@ -282,6 +282,24 @@ fn closing_the_terminal_ends_it() {
         let n = ours.read(&mut some).unwrap();
         seen += &String::from_utf8_lossy(&some[..n]);
     }
+    // Before that it is stopped from outside, and the shell makes the terminal its own.
+    let mut mode: libc::termios = unsafe { std::mem::zeroed() };
+    let (pid, fd) = (cure.id() as libc::pid_t, ours.as_raw_fd());
+    let mut is_raw = || unsafe { libc::tcgetattr(fd, &mut mode) == 0 && mode.c_lflag & libc::ICANON == 0 };
+    assert!(is_raw());
+    // SAFETY: a program and a terminal of ours.
+    unsafe {
+        libc::kill(pid, libc::SIGSTOP);
+        let mut usual: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(fd, &mut usual);
+        usual.c_lflag |= libc::ICANON | libc::ECHO;
+        libc::tcsetattr(fd, libc::TCSANOW, &usual);
+        libc::kill(pid, libc::SIGCONT);
+    }
+    let takes_keys = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        is_raw()
+    });
     ours.write_all(b"j").unwrap();
     drop(ours);
     let ended = (0..100).any(|_| {
@@ -289,7 +307,7 @@ fn closing_the_terminal_ends_it() {
         cure.try_wait().unwrap().is_some()
     });
     let _ = cure.kill();
-    assert!(ended);
+    assert!(takes_keys && ended, "{takes_keys} {ended}");
 }
 
 #[test]
