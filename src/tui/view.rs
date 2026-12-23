@@ -738,7 +738,7 @@ impl Cols {
         let mut reason = full_reason;
         let mut running = full_running;
         let mut cpu = if left { 0 } else { 4 };
-        let mut memory = longest(&|i| width(&bytes(i.memory))).max(6);
+        let mut memory = longest(&|i| if i.memory >= MB { width(&bytes(i.memory)).max(6) } else { 0 });
         let mut disk = if left { longest(&|i| width(&bytes(i.disk.unwrap_or(0)))).max(6) } else { 0 };
         let mut age = 4;
         let mut gap = 3;
