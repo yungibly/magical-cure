@@ -32,7 +32,7 @@ pub struct Machine {
     pub disk_free: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Repo {
     /// Canonical common git dir. Identifies the repo everywhere.
     pub id: PathBuf,
@@ -47,7 +47,7 @@ pub struct Repo {
     pub branches: Vec<Branch>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Branch {
     pub name: String,
     pub sha: String,
@@ -81,7 +81,7 @@ impl Landed {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Worktree {
     pub path: PathBuf,
     /// [`Repo::id`].
