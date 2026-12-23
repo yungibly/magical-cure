@@ -372,7 +372,7 @@ mod tests {
             assert_eq!(past(0, &[b"a", b"b"]), newest(&[5, 4, 3, 2, 1]));
             bench.read_ahead(&base, &HashSet::from([commits[0].as_str()]), &HashSet::from([&b"a"[..], b"b"])).unwrap();
         }
-        forget(&[base.commit.clone()]);
+        forget(std::slice::from_ref(&base.commit));
         assert!(ahead().get(&base.commit).is_none());
     }
 

@@ -14,15 +14,20 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub enum Scope {
     /// The whole machine: the repo we are in, those that running programs are in,
-    /// those seen before, those that agents have worked in, and a shallow walk of
-    /// the home folder.
+    /// those seen before, those that agents have worked in, their neighbours, and a
+    /// shallow walk of the home folder.
     Everywhere,
     /// Only these folders, and the repos below them.
     Only(Vec<PathBuf>),
 }
 
-/// How far below the home folder a repo is looked for.
-const DEPTH: usize = 4;
+/// How far below the home folder a repo is looked for. Enough for
+/// `~/go/src/github.com/somebody/project`.
+const DEPTH: usize = 5;
+/// The same for a folder outside of it that cure was started in.
+const NEAR: usize = 2;
+/// Look into no more folders than this. The nearest come first.
+const FOLDERS: usize = 20_000;
 /// Remember no more than this many repos.
 const MEMORY: usize = 500;
 
@@ -84,10 +89,18 @@ impl Places {
                 }
             }
             Scope::Everywhere => {
-                repo_at(&self.here).into_iter().for_each(&mut report);
-                hints.iter().filter_map(|h| repo_at(h)).for_each(&mut report);
-                self.remembered().into_iter().for_each(&mut report);
-                self.known_to_agents().iter().filter_map(|p| repo_at(p)).for_each(&mut report);
+                let here = repo_at(&self.here);
+                if here.is_none() && !self.here.starts_with(&self.home) {
+                    walk(&self.here, NEAR, &mut report);
+                }
+                let mut known: Vec<PathBuf> = here.into_iter().chain(hints.iter().filter_map(|h| repo_at(h))).collect();
+                known.extend(self.remembered());
+                known.extend(self.known_to_agents().iter().filter_map(|p| repo_at(p)));
+                known.iter().cloned().for_each(&mut report);
+                let mut around: Vec<&Path> = known.iter().filter_map(|id| self.around(id)).collect();
+                around.sort();
+                around.dedup();
+                around.into_iter().for_each(|folder| walk(folder, 1, &mut report));
                 if self.home.is_absolute() {
                     walk(&self.home, DEPTH, &mut report);
                     for folder in AGENT_FOLDERS {
@@ -96,6 +109,16 @@ impl Places {
                 }
             }
         }
+    }
+
+    /// The folder that a repo outside of the home folder is in: where one is,
+    /// there are others. Not if it is where everybody puts everything.
+    fn around<'a>(&self, id: &'a Path) -> Option<&'a Path> {
+        let checkout = if id.ends_with(".git") { id.parent()? } else { id };
+        let folder = checkout.parent()?;
+        let is_common = [&std::env::temp_dir(), Path::new("/tmp"), Path::new("/var/tmp")].contains(&folder);
+        let is_inside = folder.iter().any(|name| name == ".git") || folder.starts_with(&self.home);
+        (!is_common && !is_inside).then_some(folder)
     }
 
     fn remembered(&self) -> Vec<PathBuf> {
@@ -157,9 +180,14 @@ fn walk(top: &Path, depth: usize, report: &mut dyn FnMut(PathBuf)) {
     };
     // Level by level: what is close to home is likelier to matter.
     let mut level = vec![top.to_path_buf()];
+    let mut left_to_look = FOLDERS;
     for left in (0..=depth).rev() {
         let mut next = vec![];
         for folder in level {
+            let Some(rest) = left_to_look.checked_sub(1) else {
+                return;
+            };
+            left_to_look = rest;
             let Ok(entries) = fs::read_dir(&folder) else {
                 continue;
             };
@@ -244,8 +272,8 @@ mod tests {
     fn everywhere() {
         let kit = Kit::empty();
         let near = repo(&kit, "home/near");
-        let deep = repo(&kit, "home/a/b/c/deep");
-        repo(&kit, "home/a/b/c/d/too-deep");
+        let deep = repo(&kit, "home/a/b/c/d/deep");
+        repo(&kit, "home/a/b/c/d/e/too-deep");
         repo(&kit, "home/.hidden/x");
         repo(&kit, "home/a/node_modules/x");
         repo(&kit, "home/near/inside");
@@ -253,13 +281,14 @@ mod tests {
         let bare = kit.dir.join("home/bare.git");
         let running = repo(&kit, "elsewhere/running");
         let agent = repo(&kit, "elsewhere/agent");
+        let neighbour = repo(&kit, "elsewhere/neighbour");
         write(&kit.dir, "home/.claude.json", &format!("{{\"projects\":{{\"{}/elsewhere/agent\":{{}}}}}}", kit.dir.display()));
         fs::create_dir_all(kit.dir.join("elsewhere/running/src")).unwrap();
         std::os::unix::fs::symlink(kit.dir.join("elsewhere"), kit.dir.join("home/link")).unwrap();
 
         let places = places(&kit);
         let hints = [kit.dir.join("elsewhere/running/src"), kit.dir.join("elsewhere/running")];
-        assert_eq!(found(&places, Scope::Everywhere, &hints), [&running, &agent, &bare, &near, &deep].map(Clone::clone));
+        assert_eq!(found(&places, Scope::Everywhere, &hints), [&running, &agent, &neighbour, &bare, &near, &deep].map(Clone::clone));
 
         // Remembered without the hint, forgotten once it is gone.
         places.remember(&[running.clone(), near.clone()]).unwrap();
@@ -268,6 +297,10 @@ mod tests {
         fs::remove_dir_all(kit.dir.join("elsewhere/running")).unwrap();
         assert!(!found(&places, Scope::Everywhere, &[]).contains(&running));
         assert_eq!(places.remembered(), [deep, near]);
+
+        // A folder of projects somewhere else.
+        let there = Places { home: places.home.clone(), state: places.state.clone(), here: kit.dir.join("elsewhere") };
+        assert_eq!(found(&there, Scope::Everywhere, &[])[..2], [agent, neighbour]);
         write(&places.state, "repos.json", "not json");
         assert!(places.remembered().is_empty());
         assert_eq!(fs::read_dir(&places.state).unwrap().count(), 1);
