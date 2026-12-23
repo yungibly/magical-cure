@@ -996,6 +996,7 @@ impl App {
     fn ask(&mut self, mut keys: Vec<Key>) {
         keys.retain(|k| !self.is_under_way(k) && !self.is_leaving(k));
         if keys.is_empty() {
+            self.say("It is on its way out.", NOTICE);
             return;
         }
         let plan = self.plan(&keys, Choices::default());
@@ -1306,10 +1307,13 @@ pub fn is_about(step: &Key, row: &Key) -> bool {
     step == row || matches!((step, row), (Key::Builds(a), Key::Worktree(b)) if a == b)
 }
 
-/// The first sentence, which is what matters, and the rest.
+/// The first sentence, which is what matters, and the rest. Or what did not work,
+/// and why.
 fn in_two(text: &str) -> (String, String) {
-    match text.split_once(". ") {
-        Some((first, rest)) => (format!("{first}."), rest.into()),
-        None => (text.into(), String::new()),
+    for end in [".", ":"] {
+        if let Some((first, rest)) = text.split_once(&format!("{end} ")) {
+            return (format!("{first}{end}"), rest.into());
+        }
     }
+    (text.into(), String::new())
 }
