@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::{BuildDir, Disk, Parent, ProcId, Stays, Step, Stop};
-use crate::triage::tests::{main_checkout, repo, unit, world, worktree, NOW};
+use crate::triage::tests::{main_checkout, repo, unit, with, world, worktree, NOW};
 
 const WAIT: i64 = 9 * 3600;
 
@@ -69,12 +69,6 @@ fn the_help_fits_a_page_and_names_every_option() {
     }
 }
 
-fn with(name: &str, edit: impl FnOnce(&mut Worktree)) -> Worktree {
-    let mut w = worktree(name);
-    edit(&mut w);
-    w
-}
-
 /// Two repos, five worktrees, some programs.
 fn machine() -> World {
     let vite = |pid, cwd: &str, port| {
@@ -87,7 +81,7 @@ fn machine() -> World {
         w.path = "/code/billing/.claude/worktrees/fix-cart".into();
         w.repo = "/code/billing/.git".into();
         w.landed = Landed::Open { ahead: 2 };
-        w.disk = Some(Disk { total: 5 << 20, builds: vec![], repos: vec![] });
+        w.disk = Some(Disk { total: 5 << 20, ..Disk::default() });
     });
     other.branch = Some("fix-cart".into());
     let at = |name: &str| format!("/code/shop/.claude/worktrees/{name}");

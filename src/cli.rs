@@ -415,12 +415,11 @@ fn table(world: &World, items: &[Item], room: usize, paint: Paint) -> String {
         .collect();
     let heads = ["", "", "", "", "memory", "disk", "idle"];
     let mut wide: Vec<usize> = (0..7)
-        .map(|c| cells.iter().map(|row| width(&row[c])).max().unwrap_or(0))
-        .map(|w| if w == 0 { 0 } else { w.max(4) })
+        .map(|c| match cells.iter().map(|row| width(&row[c])).max().unwrap_or(0) {
+            0 => 0,
+            w => w.max(4).max(width(heads[c])),
+        })
         .collect();
-    for c in 4..7 {
-        wide[c] = if wide[c] == 0 { 0 } else { wide[c].max(width(heads[c])) };
-    }
     // The name gives way last.
     for (column, least) in [(RUNNING, 10), (REPO, 0), (RUNNING, 0), (REASON, 12), (NAME, 10)] {
         let total: usize = wide.iter().filter(|w| **w > 0).map(|w| w + GAP).sum();
@@ -697,27 +696,18 @@ fn stop(args: &Args) -> Result<i32, Fail> {
     let rows = triage::everything(&world, &args.policy);
     let mut units: Vec<&Unit> = Vec::new();
     for word in &args.words {
-        let found = find(&world, &rows, word);
+        let mut found = find(&world, &rows, word);
+        let is_program = found.iter().any(|i| matches!(i.key, Key::Unit(_)));
         // The name of a worktree stands for what was started in it.
-        let places: Vec<&Item> =
-            found.iter().copied().filter(|i| matches!(i.key, Key::Worktree(_))).collect();
-        let programs: Vec<&Item> =
-            found.into_iter().filter(|i| matches!(i.key, Key::Unit(_))).collect();
-        let ids = if programs.is_empty() && !places.is_empty() {
-            let place = only_one(word, places, &world, &rows)?;
-            let theirs = place.running.iter().filter_map(|id| world.unit(*id));
-            let ours: Vec<_> = theirs
-                .filter(|u| !u.is_somebody() && u.kind != Kind::Service)
-                .map(|u| u.root)
-                .collect();
-            if ours.is_empty() {
-                return Err((3, format!("Nothing runs in {} that could be stopped.", place.name)));
-            }
-            ours
-        } else {
-            only_one(word, programs, &world, &rows)?.running.clone()
-        };
-        for unit in ids.iter().filter_map(|id| world.unit(*id)) {
+        found.retain(|i| if is_program { matches!(i.key, Key::Unit(_)) } else { matches!(i.key, Key::Worktree(_)) });
+        let item = only_one(word, found, &world, &rows)?;
+        let running = item.running.iter().filter_map(|id| world.unit(*id));
+        let ours: Vec<&Unit> =
+            running.filter(|u| is_program || !u.is_somebody() && u.kind != Kind::Service).collect();
+        if ours.is_empty() {
+            return Err((3, format!("Nothing runs in {} that could be stopped.", item.name)));
+        }
+        for unit in ours {
             if !units.iter().any(|u| u.root == unit.root) {
                 units.push(unit);
             }
@@ -1079,7 +1069,7 @@ fn pin(args: &Args, on: bool) -> Result<i32, Fail> {
     found.retain(|i| matches!(i.key, Key::Worktree(_)));
     let item = only_one(word, found, &world, &rows)?;
     let Key::Worktree(path) = &item.key else { unreachable!() };
-    let w = world.worktree(path).ok_or((3, format!("{} is gone.", item.name)))?;
+    let (Some(w), Some(repo)) = (world.worktree(path), repo_of(&world, item)) else { unreachable!() };
     let name = clean(&item.name);
     if w.is_main {
         return Err((2, format!("{name} is a main checkout. cure never removes those.")));
@@ -1088,7 +1078,6 @@ fn pin(args: &Args, on: bool) -> Result<i32, Fail> {
         print(&format!("{name} is {}.\n", if on { "pinned already" } else { "not pinned" }));
         return Ok(0);
     }
-    let repo = world.repo(&w.repo).ok_or((1, format!("The repo of {name} is gone.")))?;
     crate::engine::pin(repo, w, on).map_err(|why| (1, format!("That did not work: {why}")))?;
     print(&if on {
         format!("{name} is pinned. cure leaves it alone until `cure unpin {name}`.\n")
