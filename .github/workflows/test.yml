@@ -1,0 +1,22 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # Pinned, so that a new linter cannot fail old code.
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - run: cargo +1.100.1 clippy --locked --all-targets -- -D warnings
+      # The oldest Rust that Cargo.toml promises.
+      - run: rustup toolchain install 1.90 --profile minimal
+      - run: cargo +1.90 test --locked
