@@ -5,9 +5,10 @@ use super::magic::Area;
 use super::surface::{fit, width, Style, Surface};
 use super::theme::Theme;
 use super::words::{self, Tone};
-use crate::triage::{ago, bytes};
 use crate::model::{Group, Item, Key, Kind, Unit, What};
+use crate::triage::{ago, bytes};
 use crossterm::event::KeyCode;
+use std::borrow::Cow;
 
 /// The smallest screen the list makes sense on.
 pub const LEAST: (usize, usize) = (60, 16);
@@ -290,7 +291,8 @@ impl Canvas<'_> {
             let style = if item.careful && item.group == Group::Quiet { t.amber } else { t.soft };
             // With nothing running, there is room for more words.
             let end = cols.running.filter(|_| !has_running).map(|(x, w)| x + w);
-            let text = if end.is_some() { &item.reason } else { cols.shorten(&item.reason) };
+            let reason = if has_running && cols.running.is_some() { without_name(&item.reason) } else { Cow::from(&item.reason) };
+            let text = if end.is_none() && cols.short { shorter(&reason) } else { &reason };
             self.s.text(x, y, end.map_or(w, |end| end - x), text, or_faint(style));
         }
         if let Some((x, w)) = cols.running.filter(|_| has_running) {
@@ -705,7 +707,8 @@ impl Cols {
         // A row where nothing runs can write on into the next column.
         let reasons = |beside: usize, f: &dyn Fn(&str) -> usize| {
             let rows = rows.iter().filter(|i| beside == 0 || running_width(app, i) > 0);
-            rows.map(|i| f(&i.reason)).max().unwrap_or(0).clamp(16, 34)
+            let reason = |i: &Item| f(&if beside > 0 { without_name(&i.reason) } else { Cow::from(&i.reason) });
+            rows.map(reason).max().unwrap_or(0).clamp(16, 34)
         };
         let full_running = if left { longest(&|i| running_width(app, i)).min(30) } else { 0 };
         let full_reason = reasons(full_running, &width);
@@ -800,10 +803,13 @@ impl Cols {
         let facts = repo.map_or(LEFT + 13, |(x, _)| x).clamp(LEFT + 13, LEFT + 30);
         Cols { name, repo, reason, running, cpu, memory, disk, age, age_name: if left { "idle" } else { "age" }, facts, short }
     }
+}
 
-    fn shorten<'a>(&self, reason: &'a str) -> &'a str {
-        if self.short { shorter(reason) } else { reason }
-    }
+/// `merged, but vite :5174 is in use`: with the program in the next column, its
+/// name is not said twice.
+fn without_name(reason: &str) -> Cow<'_, str> {
+    let named = reason.strip_suffix(" is in use").and_then(|r| r.split_once(", but "));
+    named.map_or(reason.into(), |(state, _)| format!("{state}, but in use").into())
 }
 
 /// `4 commits, 2 unsaved files` says the same without its last word, and `merged,

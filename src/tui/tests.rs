@@ -436,6 +436,19 @@ fn nothing_is_claimed_before_all_repos_are_known() {
 }
 
 #[test]
+fn a_program_is_not_named_twice_on_a_row() {
+    let mut world = Demo::settled(Scene::Usual);
+    let now = world.now;
+    for u in world.units.iter_mut().filter(|u| u.ports == [5174]) {
+        (u.active, u.started, u.parent) = (now, now - 60, Parent::Somebody);
+    }
+    let mut s = Stage::new(world, (140, 45));
+    let row = |s: &Stage| s.screen().lines().find(|l| l.contains("fix-cart-rounding")).unwrap().to_string();
+    assert!(row(&s).contains("merged, but in use"), "{}", s.screen());
+    assert_eq!(row(&s).matches("vite").count(), 1);
+}
+
+#[test]
 fn a_lock_an_agent_left_is_no_pin() {
     let mut world = Demo::settled(Scene::Usual);
     let w = world.worktrees.iter_mut().find(|w| w.name == "invoice-pdf").unwrap();

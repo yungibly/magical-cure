@@ -88,7 +88,7 @@ pub fn facts(world: &World, item: &Item, room: usize) -> Vec<Fact> {
             let Some(w) = world.worktree(path) else { return out };
             say("folder", tilde(path), Tone::Soft);
             for (i, b) in w.disk.iter().flat_map(|d| &d.builds).take(room.max(2) - 1).enumerate() {
-                let age = if b.touched > 0 { format!(", last built {} ago", ago(world.now - b.touched)) } else { String::new() };
+                let age = if b.touched > 0 { format!(", last built {}", since(world.now - b.touched)) } else { String::new() };
                 say(if i == 0 { "builds" } else { "" }, format!("{}, {}{age}", b.name, bytes(b.bytes)), Tone::Soft);
             }
         }
@@ -110,7 +110,7 @@ pub fn facts(world: &World, item: &Item, room: usize) -> Vec<Fact> {
                 Parent::Nobody => ", by something that has ended".into(),
                 Parent::Somebody => String::new(),
             };
-            say("started", format!("{} ago{by}", ago(world.now - u.started)), Tone::Soft);
+            say("started", format!("{}{by}", since(world.now - u.started)), Tone::Soft);
             if u.ports.len() > 1 {
                 let ports: Vec<_> = u.ports.iter().map(|p| format!(":{p}")).collect();
                 say("ports", ports.join(" "), Tone::Soft);
@@ -167,6 +167,14 @@ pub fn program(row: triage::Row) -> Item {
 }
 
 // ------------------------------------------------------------------- plans
+
+/// `3h ago`, or `just now`.
+fn since(seconds: i64) -> String {
+    match ago(seconds).as_str() {
+        "now" => "just now".into(),
+        some => format!("{some} ago"),
+    }
+}
 
 /// `Clear 7 things?` What they are is told below it.
 pub fn question(plan: &Plan) -> String {
@@ -378,7 +386,7 @@ pub fn about_program(world: &World, unit: &Unit) -> Vec<String> {
     if unit.members.len() > 1 {
         parts.push(count(unit.members.len(), "process"));
     }
-    parts.push(format!("started {} ago", ago(world.now - unit.started)));
+    parts.push(format!("started {}", since(world.now - unit.started)));
     parts
 }
 
