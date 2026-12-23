@@ -259,12 +259,10 @@ impl<'a> Look<'a> {
         let who = match unit.kind {
             Kind::Agent => format!("{} is in it", unit.label),
             Kind::Editor => format!("{} has it open", unit.label),
-            Kind::Lsp => "an editor has it open".into(),
+            Kind::Lsp if unit.parent == Parent::Somebody => "an editor has it open".into(),
             Kind::Shell => "a shell is open in it".into(),
             Kind::Service => format!("{} runs in it", unit.label),
-            Kind::Server | Kind::Build | Kind::Test | Kind::Other => {
-                format!("{} is in use", unit.title())
-            }
+            _ => format!("{} is in use", unit.title()),
         };
         let active = users().map(|u| u.active).max().unwrap_or(0);
         Some(Company { who, is_agent: unit.kind == Kind::Agent, active })
@@ -559,7 +557,7 @@ impl<'a> Look<'a> {
 
 /// The worktree a program is in. A deleted folder below a main checkout was most
 /// likely a worktree of its own, so its programs do not count as the checkout's.
-fn home<'a>(world: &'a World, unit: &Unit) -> Option<&'a Worktree> {
+pub fn home<'a>(world: &'a World, unit: &Unit) -> Option<&'a Worktree> {
     world.home_of(unit).filter(|w| !(unit.cwd_gone && w.is_main))
 }
 
@@ -610,7 +608,8 @@ fn work(w: &Worktree) -> Option<String> {
     })
 }
 
-fn is_long_lived(branch: &str) -> bool {
+/// `develop`, `release/2.1`: kept by the project, merged or not.
+pub fn is_long_lived(branch: &str) -> bool {
     LONG_LIVED.contains(&branch) || branch.starts_with("release/") || branch.starts_with("release-")
 }
 

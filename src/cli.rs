@@ -726,13 +726,13 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
         )));
     }
     let (disk, memory) = plan.steps.iter().fold((0, 0), |(d, m), s| (d + s.disk, m + s.memory));
-    let frees = amount(disk, memory).map_or(String::new(), |a| format!(" It frees {a}."));
+    let frees = |verb: &str| amount(disk, memory).map_or(String::new(), |a| format!(" It {verb} {a}."));
     let warnings: String =
         doubts.iter().map(|d| format!("{}\n", paint.amber(&clean(d)))).collect();
 
     if args.dry_run {
         let needs = if doubts.is_empty() { "" } else { " It needs --force." };
-        print(&format!("{}\n{warnings}Nothing was done.{frees}{needs}\n", describe(&plan, paint)));
+        print(&format!("{}\n{warnings}Nothing was done.{}{needs}\n", describe(&plan, paint), frees("would free")));
         return Ok(0);
     }
     if plan.steps.is_empty() {
@@ -750,7 +750,7 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
             };
             return Err((2, format!("Nothing was done. Add {option} to {effect}.")));
         }
-        print(&format!("{}\n{warnings}{}{frees} [y/N] ", describe(&plan, paint), question(&plan)));
+        print(&format!("{}\n{warnings}{}{} [y/N] ", describe(&plan, paint), question(&plan), frees("frees")));
         let mut answer = String::new();
         let _ = std::io::stdin().lock().read_line(&mut answer);
         if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
@@ -845,6 +845,12 @@ fn doubts(world: &World, item: &Item, keep_branch: bool) -> Vec<String> {
     match &item.key {
         Key::Worktree(path) => {
             let Some(w) = world.worktree(path) else { return out };
+            if w.is_main {
+                // It stays where it is. Only those who would be stopped matter.
+                let running = item.running.iter().filter_map(|id| world.unit(*id));
+                out.extend(running.filter_map(disturbs));
+                return out;
+            }
             // Commits are safe on a branch that stays.
             let stays = keep_branch
                 && w.branch.is_some()
@@ -853,28 +859,28 @@ fn doubts(world: &World, item: &Item, keep_branch: bool) -> Vec<String> {
                 && w.local_files.is_empty()
                 && w.midway.is_none()
                 && w.trouble.is_none();
-            if item.careful && !w.is_main && !stays {
+            if item.careful && !stays {
                 out.push(format!("{} has work that is only here: {}.", item.name, item.reason));
             }
             if let Some(who) = triage::company(world, w) {
                 out.push(format!("Somebody uses {}: {who}.", item.name));
             }
         }
-        Key::Unit(id) => match world.unit(*id).map(|u| u.kind) {
-            Some(Kind::Agent) => {
-                out.push(format!("{} is an agent. Stopping it ends its conversation.", item.name))
-            }
-            Some(Kind::Editor) => {
-                out.push(format!("{} is an editor. It may hold unsaved text.", item.name))
-            }
-            Some(Kind::Service) => {
-                out.push(format!("{} is a service. Others may be using it.", item.name))
-            }
-            _ => {}
-        },
+        Key::Unit(id) => out.extend(world.unit(*id).and_then(disturbs)),
         Key::Branches(_) | Key::Builds(_) => {}
     }
     out
+}
+
+/// Why stopping this one needs a second thought.
+fn disturbs(unit: &Unit) -> Option<String> {
+    let why = match unit.kind {
+        Kind::Agent => "an agent. Stopping it ends its conversation",
+        Kind::Editor => "an editor. It may hold unsaved text",
+        Kind::Service => "a service. Others may be using it",
+        _ => return None,
+    };
+    Some(format!("{} is {why}.", unit.title()))
 }
 
 fn measure(world: &mut World, items: &[Item]) {

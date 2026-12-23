@@ -306,6 +306,10 @@ fn a_worktree_with_somebody_in_it_never_can_go() {
             "in progress: merged, but an editor has it open",
         ),
         (
+            about(|_| {}, vec![owned(unit(7, "gopls", Kind::Lsp, X, 60), Parent::Agent(99))]),
+            "in progress: merged, but gopls is in use",
+        ),
+        (
             about(|_| {}, vec![unit(7, "zsh", Kind::Shell, X, 8 * HOUR)]),
             "in progress: merged, but a shell is open in it",
         ),
