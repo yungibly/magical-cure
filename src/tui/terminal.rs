@@ -149,7 +149,8 @@ fn listen_for_signals() {
 }
 
 /// Is there something to read? Waits at most this long. Once the terminal is closed
-/// this is the end: crossterm would look for the next key forever, and never return.
+/// this is the end. It can also close between the two questions; the way crossterm
+/// reads by default then looks for the next key forever, `use-dev-tty` does not.
 pub fn poll(patience: Duration) -> io::Result<bool> {
     let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
     // Rounded up, so that we do not go round and round in the last millisecond.
@@ -161,7 +162,11 @@ pub fn poll(patience: Duration) -> io::Result<bool> {
         return Ok(false);
     }
     // It also knows about a new size, which is a signal.
-    crossterm::event::poll(Duration::ZERO)
+    // With no time at all it would not even look.
+    crossterm::event::poll(Duration::from_millis(1)).or_else(|_| {
+        ENDING.store(true, Ordering::Relaxed);
+        Ok(false)
+    })
 }
 
 pub fn signal() -> Option<Signal> {
