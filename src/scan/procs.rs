@@ -366,10 +366,14 @@ impl Sampler {
         }
         let root = self.table[draft.root];
         let Some(above) = self.stat(root.ppid).filter(|_| root.ppid != 0) else { return Parent::Somebody };
-        if !is_adopted(&root, &above) {
+        let (hints, slice) = self.origin(root.pid);
+        let is_adopted = is_adopted(&root, &above);
+        // Agents also start things in a tmux of their own, which outlives them. But
+        // what was typed into a shell there is somebody's.
+        let in_a_shell = self.known.get(&above.pid).is_some_and(|k| k.class.role == Role::Shell);
+        if !is_adopted && (in_a_shell || !hints.by_agent) {
             return Parent::Somebody;
         }
-        let (hints, slice) = self.origin(root.pid);
         if hints.service == Some(root.pid)
             || slice == Slice::Service
             || self.known[&self.table[draft.lead].pid].class.role == Role::Daemon
@@ -379,7 +383,7 @@ impl Sampler {
         // The shell it was started from is still open, or it holds a terminal of
         // its own.
         let leader = if root.sid == root.pid { root.tty != 0 } else { root.sid != 0 && self.stat(root.sid).is_some() };
-        if leader {
+        if is_adopted && leader {
             return Parent::Somebody;
         }
         match self.starter(draft, all, hints) {
@@ -396,7 +400,8 @@ impl Sampler {
         all.iter()
             .filter(|d| d.kind == Kind::Agent && self.table[d.root].start <= root.start)
             .find(|d| match hints.agent {
-                Some(pid) => d.members.iter().any(|m| self.table[*m].pid == pid),
+                // One that is younger has only come by the same number.
+                Some(pid) => d.members.iter().any(|m| self.table[*m].pid == pid && self.table[*m].start <= root.start),
                 // It did not leave its number. One that runs in the same folder
                 // or above it may well be the one.
                 None => {
@@ -725,6 +730,31 @@ subprocess.run(['pyright', '@/wait.py'], executable='python3', cwd='@/main/node_
         let mut sampler = Sampler::new();
         assert_eq!(stage.unit(&mut sampler, known, |u| u.label == "vite").parent, Parent::Agent(agent.pid));
         assert_eq!(stage.unit(&mut sampler, gone, |u| u.label == "vite").parent, left_alone());
+        // The same for what it has put into a tmux.
+        let tmux = "exec -a tmux python3 -c \"import subprocess
+subprocess.run(['vite', '@/wait.py'], executable='python3', start_new_session=True)\"";
+        for (folder, pid, parent) in [("d", agent.pid, Parent::Agent(agent.pid)), ("e", 4_194_303, left_alone())] {
+            let folder = stage.folder(folder);
+            stage.detach(&folder, &format!("export CLAUDE_PID={pid}; {tmux}"));
+            let found = until(|| {
+                let (units, _) = Sampler::new().sample();
+                units.into_iter().find(|u| u.label == "vite" && u.cwd.as_deref() == Some(&folder))
+            });
+            assert_eq!(found.parent, parent);
+        }
+    }
+
+    #[test]
+    fn an_agent_whose_number_went_to_another_one() {
+        let stage = Stage::new();
+        let wait = "until [ -s pid ]; do sleep .02; done; CLAUDE_PID=$(<pid) exec -a vite python3 @/wait.py";
+        let server = stage.detach(&stage.dir, wait);
+        std::thread::sleep(Duration::from_millis(50));
+        let agent = stage.detach(&stage.dir, "exec -a claude python3 @/wait.py");
+        assert!(agent.start > server.start);
+        stage.unit(&mut Sampler::new(), agent, |u| u.kind == Kind::Agent);
+        std::fs::write(stage.dir.join("pid"), agent.pid.to_string()).unwrap();
+        assert_eq!(stage.unit(&mut Sampler::new(), server, |u| u.label == "vite").parent, left_alone());
     }
 
     /// `kitty` holds a terminal with a shell in it, in which `line` is typed.
