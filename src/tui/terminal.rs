@@ -148,6 +148,22 @@ fn listen_for_signals() {
     }
 }
 
+/// Is there something to read? Waits at most this long. Once the terminal is closed
+/// this is the end: crossterm would look for the next key forever, and never return.
+pub fn poll(patience: Duration) -> io::Result<bool> {
+    let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+    // Rounded up, so that we do not go round and round in the last millisecond.
+    let patience = patience.as_micros().div_ceil(1000) as libc::c_int;
+    // Safe: one descriptor.
+    unsafe { libc::poll(&mut fd, 1, patience) };
+    if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        ENDING.store(true, Ordering::Relaxed);
+        return Ok(false);
+    }
+    // It also knows about a new size, which is a signal.
+    crossterm::event::poll(Duration::ZERO)
+}
+
 pub fn signal() -> Option<Signal> {
     if ENDING.load(Ordering::Relaxed) {
         return Some(Signal::End);

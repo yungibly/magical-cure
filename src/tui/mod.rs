@@ -94,9 +94,9 @@ pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
 
         let look = if app.is_busy() { BUSY } else { QUIET };
         let wait = app.next_frame().map_or(look, |s| look.min(Duration::from_secs_f64(s.min(60.0))));
-        if event::poll(wait)? {
+        if terminal::poll(wait)? {
             app.tick(start.elapsed().as_secs_f64(), seconds_now() + ahead);
-            while event::poll(Duration::ZERO)? {
+            while terminal::poll(Duration::ZERO)? {
                 match event::read()? {
                     Event::Key(k) if !term.is_stray(&k) => effects.extend(app.key(k)),
                     Event::Mouse(m) if m.modifiers == KeyModifiers::NONE => effects.extend(app.mouse(m)),

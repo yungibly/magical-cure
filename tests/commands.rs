@@ -185,6 +185,39 @@ fn a_pinned_worktree_is_left_alone() {
 }
 
 #[test]
+fn closing_the_terminal_ends_it() {
+    use std::io::{Read, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut ours, mut theirs) = (0, 0);
+    let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+    let none = std::ptr::null_mut();
+    // SAFETY: two places for two descriptors, which then belong to us.
+    let (mut ours, theirs) = unsafe {
+        assert_eq!(libc::openpty(&mut ours, &mut theirs, none, none.cast(), &size), 0);
+        libc::fcntl(ours, libc::F_SETFD, libc::FD_CLOEXEC);
+        (std::fs::File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
+    };
+    let mut cure = Command::new(env!("CARGO_BIN_EXE_cure"));
+    cure.args(["--demo", "--calm"]).env("TERM", "xterm-256color");
+    cure.stdin(theirs.try_clone().unwrap()).stdout(theirs.try_clone().unwrap()).stderr(theirs);
+    let mut cure = cure.spawn().map(|child| (child, drop(cure))).unwrap().0;
+    let mut seen = String::new();
+    while !seen.contains("Can go") {
+        let mut some = [0; 4096];
+        let n = ours.read(&mut some).unwrap();
+        seen += &String::from_utf8_lossy(&some[..n]);
+    }
+    ours.write_all(b"j").unwrap();
+    drop(ours);
+    let ended = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cure.try_wait().unwrap().is_some()
+    });
+    let _ = cure.kill();
+    assert!(ended);
+}
+
+#[test]
 fn a_wrong_word_does_nothing() {
     let home = std::env::temp_dir();
     let cure = |args: &[&str]| {
