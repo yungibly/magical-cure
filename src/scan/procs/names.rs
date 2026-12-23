@@ -70,6 +70,7 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
     };
     let name = base(first);
     let exe_name = base(exe);
+    let either = |table| find(table, &name).or_else(|| find(table, &exe_name));
 
     if is_in(SHELLS, &name) {
         return match shell_script(rest) {
@@ -91,13 +92,13 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
     // Editors run their extensions' scripts with their own binary.
     let own_script = |a: &&&str| a.contains("/resources/app/") || a.contains("/extensions/");
     let script = rest.iter().filter(own_script).find(|a| a.starts_with('/') && has_script_ending(a));
-    if let (Some(path), Some(_)) = (script, find(EDITORS, &name).or_else(|| find(EDITORS, &exe_name))) {
+    if let (Some(path), Some(_)) = (script, either(EDITORS)) {
         let found = by_script(path, &[]);
         let role = if found.role == Role::Lsp { Role::Lsp } else { Role::Part };
         return Class { role, ..found };
     }
 
-    if is_in(BROWSERS, &name) || is_in(BROWSERS, &exe_name) {
+    if either(BROWSERS).is_some() {
         return match is_driven(exe, rest) {
             true => class(Role::Helper, Kind::Test, browser_label(&name, rest)),
             false => class(Role::Outside, Kind::Other, name),
@@ -116,14 +117,13 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
     }
 
     let in_claude = exe.contains("/claude/versions/").then_some("claude");
-    let agent = find(AGENTS, &name).or_else(|| find(AGENTS, &exe_name)).or(in_claude).or_else(|| find(AGENTS, comm));
-    if let Some(label) = agent {
+    if let Some(label) = either(AGENTS).or(in_claude).or_else(|| find(AGENTS, comm)) {
         return agent_class(label, rest);
     }
-    if let Some(label) = find(EDITORS, &name).or_else(|| find(EDITORS, &exe_name)) {
+    if let Some(label) = either(EDITORS) {
         return class(Role::Editor, Kind::Editor, label);
     }
-    if is_in(OUTSIDE, &name) || is_in(OUTSIDE, &exe_name) {
+    if either(OUTSIDE).is_some() {
         return class(Role::Outside, Kind::Other, name);
     }
     if let Some(found) = tool(&name, rest).or_else(|| tool(&exe_name, rest)) {
@@ -321,38 +321,19 @@ fn is_mcp(name: &str) -> bool {
 
 // ------------------------------------------------------------- interpreters
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Language {
-    Node,
-    Bun,
-    Deno,
-    Python,
-    Ruby,
-    Php,
-    Perl,
-    Java,
-    Dotnet,
-    Erlang,
+const LANGUAGES: &str = "
+    node: node nodejs node-mainthread
+    python: python pypy pythonw
+    ruby: ruby jruby truffleruby
+    erlang: beam.smp beam erl
+    bun deno php perl java dotnet";
+
+/// `python3.12` -> `python`
+fn language(name: &str) -> Option<&'static str> {
+    find(LANGUAGES, name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-'))
 }
 
-fn language(name: &str) -> Option<Language> {
-    let plain = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-');
-    Some(match plain {
-        "node" | "nodejs" | "node-mainthread" => Language::Node,
-        "bun" => Language::Bun,
-        "deno" => Language::Deno,
-        "python" | "pypy" | "pythonw" => Language::Python,
-        "ruby" | "jruby" | "truffleruby" => Language::Ruby,
-        "php" => Language::Php,
-        "perl" => Language::Perl,
-        "java" => Language::Java,
-        "dotnet" => Language::Dotnet,
-        "beam.smp" | "beam" | "erl" => Language::Erlang,
-        _ => return None,
-    })
-}
-
-fn by_language(language: Language, exe: &str, words: &[&str]) -> Option<Class> {
+fn by_language(language: &'static str, exe: &str, words: &[&str]) -> Option<Class> {
     let (name, rest) = (words[0], &words[1..]);
     // `node (vitest 2)`, and titles without the name of the interpreter in them.
     if let Some(title) = rest.first().filter(|w| w.starts_with('(')) {
@@ -363,29 +344,28 @@ fn by_language(language: Language, exe: &str, words: &[&str]) -> Option<Class> {
     if self::language(&base(name)) != Some(language) {
         return None;
     }
+    let script = |takes_value: &[&str]| match operand(rest, takes_value) {
+        Some((path, rest)) => by_script(path, rest),
+        None => nameless(language),
+    };
     let found = match language {
-        Language::Node => node(rest),
-        Language::Bun => bun(rest),
-        Language::Deno => deno(rest),
-        Language::Python => python(exe, rest),
-        Language::Ruby => match operand(rest, &["-I", "-r", "-C", "-E", "-e"]) {
-            Some((path, rest)) => Some(by_script(path, rest)),
-            None => Some(nameless("ruby")),
+        "node" if rest.contains(&"--test") => class(Role::Tool, Kind::Test, "node --test"),
+        "node" => script(&NODE_VALUES),
+        "bun" => bun(rest)?,
+        "deno" => deno(rest)?,
+        "python" => python(exe, rest)?,
+        "ruby" => script(&["-I", "-r", "-C", "-E", "-e"]),
+        "perl" => script(&["-I", "-e"]),
+        "php" if rest.contains(&"-S") => class(Role::Tool, Kind::Server, "php -S"),
+        "php" => match operand(rest, &["-d", "-c", "-r"]) {
+            Some((path, ["serve", ..])) if base(path) == "artisan" => class(Role::Tool, Kind::Server, "laravel"),
+            Some((path, rest)) => by_script(path, rest),
+            None => nameless(language),
         },
-        Language::Perl => match operand(rest, &["-I", "-e"]) {
-            Some((path, rest)) => Some(by_script(path, rest)),
-            None => Some(nameless("perl")),
-        },
-        Language::Php => match operand(rest, &["-d", "-c", "-r"]) {
-            _ if rest.contains(&"-S") => Some(class(Role::Tool, Kind::Server, "php -S")),
-            Some((path, ["serve", ..])) if base(path) == "artisan" => Some(class(Role::Tool, Kind::Server, "laravel")),
-            Some((path, rest)) => Some(by_script(path, rest)),
-            None => Some(nameless("php")),
-        },
-        Language::Java => Some(java(rest)),
-        Language::Dotnet => Some(dotnet(rest)),
-        Language::Erlang => Some(erlang(rest)),
-    }?;
+        "java" => java(rest),
+        "dotnet" => dotnet(rest),
+        _ => erlang(rest),
+    };
     // `node .`
     let says_nothing = found.label.chars().all(|c| c == '.');
     Some(if says_nothing { class(found.role, found.kind, base(name)) } else { found })
@@ -428,14 +408,6 @@ const NODE_VALUES: [&str; 14] = [
     "--print",
     "--preload",
 ];
-
-fn node(rest: &[&str]) -> Option<Class> {
-    match operand(rest, &NODE_VALUES) {
-        _ if rest.contains(&"--test") => Some(class(Role::Tool, Kind::Test, "node --test")),
-        Some((path, rest)) => Some(by_script(path, rest)),
-        None => Some(nameless("node")),
-    }
-}
 
 fn bun(rest: &[&str]) -> Option<Class> {
     let (first, after) = operand(rest, &NODE_VALUES)?;
@@ -621,8 +593,8 @@ fn by_script(path: &str, rest: &[&str]) -> Class {
         name => name.to_string(),
     });
     // Without a package, the folder says more than `index.js` does.
-    let folder = || parts.iter().rev().skip(1).find(|p| !is_generic_folder(p)).map(|p| p.to_ascii_lowercase());
-    let from = package.clone().or_else(folder).unwrap_or_default();
+    let folder = parts.iter().rev().skip(1).copied().find(|p| !is_generic_folder(p)).unwrap_or("");
+    let from = package.clone().unwrap_or_else(|| folder.to_ascii_lowercase());
 
     if is_generic(&lower) || package.is_some() {
         // Somebody's project may be called `gemini`; `gemini-cli` is no accident.
@@ -667,16 +639,14 @@ fn by_script(path: &str, rest: &[&str]) -> Class {
         }
     }
     if let Some(package) = package {
-        return package_tool(&package, rest).unwrap_or_else(|| own(path, package));
+        let short = package.rsplit('/').next().unwrap_or(&package);
+        return tool(&package, rest).or_else(|| tool(short, rest)).unwrap_or_else(|| own(path, package));
     }
 
     let relative = !path.starts_with('/') && !path.starts_with("file:");
-    let label = match parts.iter().rev().skip(1).find(|p| !is_generic_folder(p)) {
-        // `apps/api/src/index.ts` is "api". Of an absolute path we cannot tell
-        // where the project begins, and its folder is shown elsewhere.
-        Some(folder) if relative && is_generic(&lower) => folder.to_string(),
-        _ => file.to_string(),
-    };
+    // `apps/api/src/index.ts` is "api". Of an absolute path we cannot tell where
+    // the project begins, and its folder is shown elsewhere.
+    let label = if relative && is_generic(&lower) && !folder.is_empty() { folder } else { file }.to_string();
     if is_installed(Path::new(path)) {
         return class(Role::Unknown, Kind::Other, label);
     }
@@ -739,30 +709,6 @@ fn is_generic_folder(name: &str) -> bool {
     ) || name.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// Packages that are called something else than the tool in them.
-const PACKAGES: &str = "
-    ng: @angular/cli @angular/build
-    remix: @remix-run/dev
-    react-router: @react-router/dev
-    svelte-kit: @sveltejs/kit
-    playwright: @playwright/test playwright-core
-    vue-cli-service: @vue/cli-service
-    docusaurus: @docusaurus/core
-    nest: @nestjs/cli
-    tailwindcss: @tailwindcss/cli
-    storybook: @storybook/cli
-    eleventy: @11ty/eleventy
-    npm-run-all: npm-run-all2
-    inngest: inngest-cli
-    firebase: firebase-tools
-    react-scripts: react-dev-utils
-    tsc: typescript";
-
-fn package_tool(package: &str, rest: &[&str]) -> Option<Class> {
-    let short = package.rsplit('/').next().unwrap_or(package);
-    tool(find(PACKAGES, package).unwrap_or(package), rest).or_else(|| tool(short, rest))
-}
-
 /// `target/debug/deps/api-0123456789abcdef`, `/tmp/go-build1/b001/api.test`
 fn test_binary(exe: &str) -> Option<Class> {
     let name = file_name(exe);
@@ -776,7 +722,8 @@ fn test_binary(exe: &str) -> Option<Class> {
 
 // -------------------------------------------------------------------- tools
 
-/// Everything with a name of its own that is the same whatever it is told to do.
+/// Everything with a name of its own that is the same whatever it is told to do,
+/// with the packages that are called something else than the tool in them.
 const TOOLS: &[(Role, Kind, &str)] = &[
     (Role::Launcher, Kind::Other, "
         npm: npm npm-cli
@@ -790,7 +737,7 @@ const TOOLS: &[(Role, Kind, &str)] = &[
         corepack poetry pdm pipenv hatch rye pipx pixi composer"),
     (Role::Runner, Kind::Build, "
         concurrently: concurrently conc
-        npm-run-all: npm-run-all run-p run-s
+        npm-run-all: npm-run-all npm-run-all2 run-p run-s
         vercel: vercel vc
         netlify: netlify ntl
         make: make gmake
@@ -804,19 +751,24 @@ const TOOLS: &[(Role, Kind, &str)] = &[
     (Role::Tool, Kind::Server, "
         next: next next-server
         nuxt: nuxt nuxi
-        remix: remix remix-serve
-        react-router: react-router react-router-serve
+        remix: remix remix-serve @remix-run/dev
+        react-router: react-router react-router-serve @react-router/dev
+        svelte-kit: svelte-kit @sveltejs/kit
+        docusaurus: docusaurus @docusaurus/core
         webpack: webpack-dev-server
-        storybook: storybook start-storybook sb
-        angular: ng
-        vue: vue-cli-service
-        react-scripts: react-scripts craco
+        storybook: storybook start-storybook sb @storybook/cli
+        angular: ng @angular/cli @angular/build
+        vue: vue-cli-service @vue/cli-service
+        react-scripts: react-scripts craco react-dev-utils
+        nest: nest @nestjs/cli
+        firebase: firebase firebase-tools
+        inngest: inngest inngest-cli
         celery: celery celeryd
         jupyter: jupyter jupyter-lab jupyter-notebook jupyter-server
         sphinx: sphinx-autobuild
         dioxus: dx
-        vite astro svelte-kit rsbuild parcel gatsby docusaurus vitepress eleventy expo metro react-native ionic nest
-        wrangler miniflare firebase supabase convex partykit inngest stripe ngrok cloudflared prisma drizzle-kit
+        vite astro rsbuild parcel gatsby vitepress eleventy expo metro react-native ionic
+        wrangler miniflare supabase convex partykit stripe ngrok cloudflared prisma drizzle-kit
         http-server serve live-server browser-sync json-server uvicorn gunicorn hypercorn daphne granian fastapi flask
         streamlit gradio tensorboard mlflow mkdocs rails puma unicorn sidekiq jekyll rackup hugo zola mdbook caddy trunk
         tauri electron-vite electron-forge"),
@@ -826,8 +778,8 @@ const TOOLS: &[(Role, Kind, &str)] = &[
         jupyter kernel: ipykernel_launcher
         jest-worker tinypool piscina workerpool thread-loader"),
     (Role::Tool, Kind::Build, "
-        tsc: tsc tsgo vue-tsc
-        tailwind: tailwindcss tailwind
+        tsc: tsc tsgo vue-tsc typescript
+        tailwind: tailwindcss tailwind @tailwindcss/cli
         flutter: dart flutter
         buck2: buck2d
         webpack: webpack webpack-cli
@@ -839,7 +791,8 @@ const TOOLS: &[(Role, Kind, &str)] = &[
     (Role::Tool, Kind::Test, "
         web-test-runner: wtr web-test-runner
         pytest: pytest py.test pytest-watch ptw
-        jest vitest playwright cypress mocha ava karma tox nox rspec phpunit"),
+        playwright: playwright playwright-core @playwright/test
+        jest vitest cypress mocha ava karma tox nox rspec phpunit"),
     (Role::Lsp, Kind::Lsp, "
         tsserver: typescript-language-server tsserver vtsls typingsinstaller
         rust-analyzer: rust-analyzer rust-analyzer-proc-macro-srv
@@ -883,13 +836,11 @@ fn tool(name: &str, rest: &[&str]) -> Option<Class> {
         ("rspack", "serve" | "dev") => (Role::Tool, Kind::Server, "rspack"),
         ("esbuild", _) if has("--service") || has("--ping") => (Role::Helper, Kind::Build, "esbuild"),
         ("esbuild", _) if has("--serve") => (Role::Tool, Kind::Server, "esbuild"),
-        ("tsc" | "tsgo", _) if has("--lsp") => (Role::Lsp, Kind::Lsp, "tsgo"),
-        ("ruff", "server") => (Role::Lsp, Kind::Lsp, "ruff"),
-        ("ty", "server") => (Role::Lsp, Kind::Lsp, "ty"),
-        ("biome", "lsp-proxy" | "__run_server") => (Role::Lsp, Kind::Lsp, "biome"),
-        ("taplo", "lsp") => (Role::Lsp, Kind::Lsp, "taplo"),
-        ("gleam", "lsp") => (Role::Lsp, Kind::Lsp, "gleam"),
-        ("dart", "language-server") => (Role::Lsp, Kind::Lsp, "dart"),
+        ("tsc" | "tsgo" | "typescript", _) if has("--lsp") => (Role::Lsp, Kind::Lsp, "tsgo"),
+        ("ruff" | "ty", "server")
+        | ("biome", "lsp-proxy" | "__run_server")
+        | ("taplo" | "gleam", "lsp")
+        | ("dart", "language-server") => return Some(class(Role::Lsp, Kind::Lsp, name.to_string())),
         _ => match TOOLS.iter().find_map(|(role, kind, names)| Some((*role, *kind, find(names, name)?))) {
             Some((role, Kind::Server, label)) if verb == "build" => (role, Kind::Build, label),
             Some(found) => found,
