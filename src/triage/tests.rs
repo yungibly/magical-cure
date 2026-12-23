@@ -417,6 +417,10 @@ fn programs() {
         u.parent = Parent::Agent(1);
         u
     };
+    let new = |mut u: Unit| {
+        u.started = NOW - 30;
+        u
+    };
     let busy = || with("busy", |w| w.landed = Landed::Open { ahead: 1 });
     let old = || with("old", |w| (w.landed, w.touched) = (Landed::Open { ahead: 1 }, NOW - 9 * DAY));
     let done = || worktree("done");
@@ -430,6 +434,8 @@ fn programs() {
     let cases: Vec<(&str, Vec<Worktree>, Unit, Option<&str>)> = vec![
         ("no folder", vec![], gone(vite("/tmp/x", 5)), Some("can go: its folder is gone")),
         ("no folder, owned", vec![], gone(owned(vite("/tmp/x", 5))), Some("can go: its folder is gone")),
+        ("no folder, new", vec![], gone(new(owned(vite("/tmp/x", 5)))), None),
+        ("no folder, new, no owner", vec![], gone(new(vite("/tmp/x", 5))), Some("can go: its folder is gone")),
         ("was a worktree", vec![], gone(vite(&at("y"), 5)), Some("can go: its folder is gone")),
         ("subfolder gone", vec![busy()], gone(vite(&format!("{}/web", at("busy")), 5)), Some("can go: its folder is gone")),
         ("goes with it", vec![with("gone", |w| w.exists = false)], gone(vite(&at("gone"), 5)), None),

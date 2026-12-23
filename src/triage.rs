@@ -462,6 +462,8 @@ impl<'a> Look<'a> {
             }),
             // Some programs clean up their own folder and carry on.
             Kind::Other if u.cwd_gone && !orphan => None,
+            // A test that is about to end the server it tried out.
+            _ if u.cwd_gone && !orphan && self.world.now - u.started < 60 => None,
             _ if u.cwd_gone => verdict(Group::CanGo, gone()),
             Kind::Server | Kind::Lsp | Kind::Build | Kind::Test | Kind::Other => {
                 let patience = match u.kind {
