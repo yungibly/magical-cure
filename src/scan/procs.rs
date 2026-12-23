@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use table::{Hints, Proc, Slice, Stat};
 
-/// Percent of a core. A watcher that polls stays below this; work does not.
-const BUSY: f32 = 1.5;
+/// What only work adds up to, in seconds of cpu time. See [`work`].
+const WORK: f32 = 0.5;
 
 /// Keeps what is needed between samples: cpu times, last activity.
 #[derive(Default)]
@@ -53,6 +53,8 @@ struct Known {
     ticks: Option<u64>,
     started: Epoch,
     active: Option<Epoch>,
+    /// What its unit has done lately, in seconds of cpu time. Wears off.
+    work: f32,
     origin: Option<(Hints, Slice)>,
     /// For a fork: what it had to itself when it was this large.
     private: Option<(u64, u64)>,
@@ -172,6 +174,7 @@ impl Sampler {
                 ticks: before.as_ref().and_then(|k| k.ticks),
                 started: before.as_ref().map_or(started, |k| k.started),
                 active: before.as_ref().and_then(|k| k.active),
+                work: before.as_ref().map_or(0.0, |k| k.work),
                 origin: None,
                 private: None,
                 seen: 0,
@@ -284,7 +287,8 @@ impl Sampler {
         ports.sort_unstable();
         ports.dedup();
 
-        let cpu = elapsed.map_or(0.0, |e| ticks as f32 / table::tick_rate() as f32 / e * 100.0);
+        let spent = ticks as f32 / table::tick_rate() as f32;
+        let cpu = elapsed.map_or(0.0, |e| spent / e * 100.0);
         let lead_known = &self.known[&lead.pid];
         // Some tools go to a folder of their own (pyright does). What was called
         // is then still where the work is.
@@ -292,10 +296,13 @@ impl Sampler {
             [lead.pid, root.pid].map(|p| &self.known[&p]).into_iter().find(|k| k.in_project).unwrap_or(lead_known);
         let started = self.known[&root.pid].started;
         // Kept with every member: the root can end before the rest does.
-        let active = match draft.members.iter().filter_map(|m| self.known[&self.table[*m].pid].active).max() {
-            _ if cpu > BUSY => now,
-            Some(active) => active,
-            None => first_active(lead.pid, lead_known).min(now),
+        let before = || draft.members.iter().map(|m| &self.known[&self.table[*m].pid]);
+        let work = before().map(|k| k.work).fold(0.0, f32::max);
+        let work = elapsed.map_or(0.0, |e| self::work(work, spent, e));
+        let active = match before().filter_map(|k| k.active).max() {
+            _ if work > WORK => now,
+            Some(active) => active.max(last_output(lead.pid)),
+            None => first_active(lead.pid, lead_known),
         };
         let unit = Unit {
             root: ProcId { pid: root.pid, start: root.start },
@@ -306,7 +313,7 @@ impl Sampler {
             members,
             cpu,
             started,
-            active: active.max(started),
+            active: active.min(now).max(started),
             cwd: place.cwd.clone(),
             cwd_gone: place.cwd_gone,
             parent,
@@ -314,6 +321,7 @@ impl Sampler {
         for m in &draft.members {
             if let Some(known) = self.known.get_mut(&self.table[*m].pid) {
                 known.active = Some(unit.active);
+                known.work = work;
             }
         }
         unit
@@ -429,21 +437,33 @@ fn opened(pid: u32, args: &[String]) -> Option<PathBuf> {
     }
 }
 
+/// Tells work from waiting: seconds of cpu time beyond what a server takes for
+/// just being there, up to now. Watchers poll the whole time, and everything
+/// collects garbage now and then. Neither may look as if somebody were using it.
+fn work(before: f32, spent: f32, elapsed: f32) -> f32 {
+    const WAITING: f32 = 0.02;
+    (before + spent - elapsed * WAITING).clamp(0.0, 2.0 * WORK)
+}
+
 /// When did a process we see for the first time last do something? The kernel
-/// does not say, but its output does: the time its log or terminal was last
-/// written to. Agents are quiet there; Claude Code writes a transcript.
+/// does not say, but its output does. Agents are quiet there; Claude Code writes
+/// a transcript.
 fn first_active(pid: u32, known: &Known) -> Epoch {
+    let transcript = match (&known.cwd, known.class.role, known.class.label.as_ref()) {
+        (Some(cwd), Role::Agent, "claude") => newest_transcript(cwd),
+        _ => 0,
+    };
+    last_output(pid).max(transcript)
+}
+
+/// The time its log or terminal was last written to. 0 if it has none.
+fn last_output(pid: u32) -> Epoch {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let output = std::fs::metadata(format!("/proc/{pid}/fd/1")).ok().filter(|m| {
         let is_terminal = m.file_type().is_char_device() && libc::major(m.rdev()) != 1; // 1 = /dev/null
         m.is_file() || is_terminal
     });
-    let output = output.map_or(0, |m| m.mtime());
-    let transcript = match (&known.cwd, known.class.role, known.class.label.as_ref()) {
-        (Some(cwd), Role::Agent, "claude") => newest_transcript(cwd),
-        _ => 0,
-    };
-    known.started.max(output).max(transcript)
+    output.map_or(0, |m| m.mtime())
 }
 
 fn newest_transcript(cwd: &Path) -> Epoch {
@@ -717,6 +737,15 @@ while True: os.read(fd, 4096)";
 
     #[test]
     fn work_is_told_from_waiting() {
+        // Cpu time in each of the samples taken every two seconds, over and over.
+        let is_busy = |spent: &[f32]| {
+            let all = spent.iter().cycle().take(1000);
+            all.scan(0.0, |before, s| { *before = work(*before, *s, 2.0); Some(*before) }).any(|w| w > WORK)
+        };
+        assert!(!is_busy(&[0.03]), "wrangler, which nobody uses");
+        assert!(!is_busy(&[0.0, 0.1, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0]), "flask --debug, now and then");
+        assert!(is_busy(&[0.06]) && is_busy(&[0.0, 0.4, 0.3]), "one that is used");
+
         let stage = Stage::new();
         let id = stage.detach(&stage.dir, "exec -a vite python3 -c 'while True: pass'");
         let idle = stage.detach(&stage.dir, "exec -a vite python3 @/wait.py");
@@ -725,11 +754,25 @@ while True: os.read(fd, 4096)";
         stage.unit(&mut sampler, idle, |u| u.label == "vite");
         let first = stage.unit(&mut sampler, idle, |_| true).active;
         std::thread::sleep(Duration::from_millis(1100));
-        let (units, _) = sampler.sample();
-        let find = |id| units.iter().find(|u| u.root == id).unwrap();
-        assert!(find(id).cpu > 10.0, "{}", find(id).cpu);
-        assert!(find(id).active > find(id).started);
-        assert!(find(idle).cpu < BUSY && find(idle).active == first);
+        let busy = stage.unit(&mut sampler, id, |u| u.active > u.started);
+        assert!(busy.cpu > 10.0, "{}", busy.cpu);
+        assert_eq!(stage.unit(&mut sampler, idle, |_| true).active, first);
+    }
+
+    /// Also while cure is open.
+    #[test]
+    fn output_is_a_sign_of_life() {
+        let stage = Stage::new();
+        let id = stage.detach(&stage.dir, "exec -a vite python3 @/wait.py > log");
+        let mut sampler = Sampler::new();
+        let first = stage.unit(&mut sampler, id, |u| u.label == "vite").active;
+        let log = std::fs::File::options().append(true).open(stage.dir.join("log")).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(60);
+        log.set_modified(later).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        let active = stage.unit(&mut sampler, id, |_| true).active;
+        let later = later.duration_since(UNIX_EPOCH).unwrap().as_secs() as Epoch;
+        assert!(first < active && active < later, "{first} {active} {later}");
     }
 
     #[test]
