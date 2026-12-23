@@ -741,8 +741,11 @@ impl Cols {
                 3 => running -= over.min(running.saturating_sub(15)),
                 4 if few_longer(22) => name -= over.min(name.saturating_sub(22)),
                 5 => reason -= over.min(reason.saturating_sub(20)),
-                6 => repo = 0,
-                7 => age = 0,
+                // Which of two agents it is depends on where it runs.
+                6 if left => repo = 0,
+                6 => age = 0,
+                7 if left => age = 0,
+                7 => repo = 0,
                 8 => running = 0,
                 9 => cpu = 0,
                 10 if few_longer(20) => name -= over.min(name.saturating_sub(20)),
@@ -803,8 +806,10 @@ impl Cols {
     }
 }
 
-/// `4 commits, 2 unsaved files` says the same without its last word.
+/// `4 commits, 2 unsaved files` says the same without its last word, and `merged,
+/// but .env is only here` says what matters without its first two.
 fn shorter(reason: &str) -> &str {
+    let reason = reason.strip_prefix("merged, but ").unwrap_or(reason);
     match reason.rsplit_once(' ') {
         Some((head, "file" | "files")) if head.ends_with("unsaved") => head,
         _ => reason,
@@ -863,7 +868,7 @@ fn fit_path(path: &str, max: usize) -> String {
     if from == path.len() { fit(path, max) } else { format!("…{}", fit(&path[from..], max - 1)) }
 }
 
-/// Break at spaces.
+/// Break at spaces. A key stays with what it does: `u undoes it`.
 fn wrap(text: &str, w: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for word in text.split(' ').filter(|s| !s.is_empty()) {
@@ -871,6 +876,11 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
             Some(line) if width(line) + 1 + width(word) <= w => {
                 line.push(' ');
                 line.push_str(word);
+            }
+            Some(line) if line.ends_with(" u") || line.ends_with(" p") => {
+                let key = line.split_off(line.len() - 1);
+                line.pop();
+                out.push(format!("{key} {word}"));
             }
             _ => out.push(word.to_string()),
         }

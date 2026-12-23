@@ -319,7 +319,7 @@ pub fn comfort(plan: &Plan) -> &'static str {
     }
 }
 
-/// `5 worktrees cleared. 460 MB back.`, or what could not be done; why not is
+/// `5 worktrees cleared. 460 MB of disk back.`, or what could not be done; why not is
 /// on the rows.
 pub fn result(plan: &Plan, outcomes: &[Outcome]) -> String {
     let failed: Vec<_> = outcomes.iter().filter(|o| o.result.is_err()).collect();
@@ -327,11 +327,19 @@ pub fn result(plan: &Plan, outcomes: &[Outcome]) -> String {
     let back = |text: &str| Some(text.split_once(" back.")?.0.rsplit_once(", ")?.1.to_string());
     let good = outcomes.len() - failed.len();
     match failed.as_slice() {
-        [] => match back(&all) {
-            // What came of it is one thing, what it was good for another.
-            Some(amount) => all.replacen(&format!(", {amount}"), &format!(". {amount}"), 1),
-            None => all,
-        },
+        [] => {
+            // Of a mixture, `7 things` that could go, `7 things` are cleared.
+            let t = plan.totals();
+            let alone = plan.steps.iter().filter(|s| matches!(s.what, What::Stop)).count();
+            let kinds = [t.worktrees, t.builds, t.branches, alone].iter().filter(|n| **n > 0).count();
+            match back(&all) {
+                Some(amount) if kinds > 1 => format!("{good} things cleared. {amount} back."),
+                None if kinds > 1 => format!("{good} things cleared."),
+                // What came of it is one thing, what it was good for another.
+                Some(amount) => all.replacen(&format!(", {amount}"), &format!(". {amount}"), 1),
+                None => all,
+            }
+        }
         [..] if good == 0 && failed.len() > 1 => "None of them could be cleared. The rows say why.".into(),
         [one] if good == 0 => format!("{} could not be cleared. Its row says why.", one.name),
         few => {
