@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Why `folder` could not be deleted completely, if we can tell. Half a folder
 /// is worse than a whole one, so ask before starting.
@@ -55,9 +55,18 @@ pub fn nested_git(folder: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(found)
 }
 
+/// The time as the kernel writes it down for files, which is some milliseconds
+/// behind that of `SystemTime::now`.
+pub fn clock() -> Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: writes to the struct, which outlives the call. Cannot fail.
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
 /// Has anything in `folder` been written, made or renamed since? Leaves out the
 /// folders in `skip`.
-pub fn is_any_written(folder: &Path, since: SystemTime, skip: &[PathBuf]) -> Result<bool, String> {
+pub fn is_any_written(folder: &Path, since: Duration, skip: &[PathBuf]) -> Result<bool, String> {
     let mut any = false;
     each_folder(folder, &mut |dir| {
         if any || skip.iter().any(|s| s == dir) {
@@ -72,9 +81,9 @@ pub fn is_any_written(folder: &Path, since: SystemTime, skip: &[PathBuf]) -> Res
     Ok(any)
 }
 
-pub fn is_written(file: &Path, since: SystemTime) -> bool {
+pub fn is_written(file: &Path, since: Duration) -> bool {
     // Unlike the time of the last change, nobody can set this one back.
-    let when = |about: fs::Metadata| UNIX_EPOCH + Duration::new(about.ctime().max(0) as u64, about.ctime_nsec() as u32);
+    let when = |about: fs::Metadata| Duration::new(about.ctime().max(0) as u64, about.ctime_nsec() as u32);
     fs::symlink_metadata(file).is_ok_and(|about| when(about) >= since)
 }
 

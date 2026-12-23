@@ -1602,6 +1602,7 @@ fn a_leftover_from_a_crash_is_cleaned_up_and_nothing_else() {
 
     lab.clear(&[&v]);
     assert!(!trash.exists());
+    assert_eq!(git::linked(&repo.id).unwrap(), []);
     assert!(not_ours.iter().all(|dir| dir.join("x").exists()));
     assert_eq!(lab.restore().names, ["v"]);
     let restored = lab.restore();

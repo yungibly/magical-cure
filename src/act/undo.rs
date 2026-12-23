@@ -594,8 +594,8 @@ fn trash_of(dir: &Path, kept: &Kept) -> Option<PathBuf> {
     Some(w.path.0.parent()?.join(format!(".cure-trash-{}-{}", batch_name(dir), kept.n)))
 }
 
-/// Delete what a run that was cut short left in the way. Only a folder with the
-/// exact name that the record of a batch gives it. By the time it has that
+/// Finish what a run that was cut short was about to remove. Only a folder with
+/// the exact name that the record of a batch gives it. By the time it has that
 /// name, everything in it is kept.
 fn empty_trash(dir: &Path, record: &mut Record) -> io::Result<()> {
     for i in 0..record.kept.len() {
@@ -607,6 +607,12 @@ fn empty_trash(dir: &Path, record: &mut Record) -> io::Result<()> {
                 record.write(dir)?;
             }
             folder::delete(&trash)?;
+            // Nor may git's record of it stay, or it would be cleared once more.
+            if let Thing::Worktree(w) = &record.kept[i].what {
+                if fs::symlink_metadata(&w.path.0).is_err() {
+                    let _ = forget_worktree(&record.kept[i].repo.0, &w.path.0);
+                }
+            }
         }
     }
     Ok(())

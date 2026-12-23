@@ -235,8 +235,7 @@ impl Removal<'_> {
         // A server may write on its way out, and somebody may have been busy
         // while we made our copy. Go on when the copy is what is there.
         for _ in 0..3 {
-            // The clock that files are dated by is a little behind this one.
-            let since = SystemTime::now() - Duration::from_millis(20);
+            let since = folder::clock();
             let now = self.look(run.around)?;
             let keeping = run.keeping()?;
             if !keeping.is_current(self.repo, &now, self.branch)? {
@@ -324,7 +323,7 @@ impl Removal<'_> {
 
     /// Everything here can be taken back until the last thing is done. False if it
     /// was, because somebody has written to it since we looked.
-    fn take_away(&self, trash: Option<&Path>, since: SystemTime) -> Result<bool, String> {
+    fn take_away(&self, trash: Option<&Path>, since: Duration) -> Result<bool, String> {
         let (path, repo) = (&self.known.path, &self.repo.id);
         if let Some(trash) = trash {
             // Takes no time, and leaves no half-deleted worktree behind.
@@ -339,7 +338,9 @@ impl Removal<'_> {
             Err(e) => format!("{why}. And {e}"),
         };
         if let Some(trash) = trash {
-            // Nobody finds it here, so this is the last word.
+            // Nobody finds it here. So once those are done who have just opened
+            // a file in it, this is the last word.
+            std::thread::sleep(Duration::from_millis(30));
             if self.is_written_since(trash, since).map_err(back_because)? {
                 return back().map(|()| false);
             }
@@ -359,7 +360,7 @@ impl Removal<'_> {
     }
 
     /// The folder, which is in the trash by now, or what git has on record.
-    fn is_written_since(&self, trash: &Path, since: SystemTime) -> Result<bool, String> {
+    fn is_written_since(&self, trash: &Path, since: Duration) -> Result<bool, String> {
         let builds = self.known.disk.iter().flat_map(|d| &d.builds);
         let builds: Vec<PathBuf> =
             builds.filter_map(|b| Some(trash.join(b.path.strip_prefix(&self.known.path).ok()?))).collect();
