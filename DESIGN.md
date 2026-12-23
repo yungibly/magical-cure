@@ -149,8 +149,8 @@ it: the bar of the cursor, `✦`, `♡`, and `●` where there is no running col
   it. A step that takes long twinkles. What could not be cleared stays, with the
   reason on its row.
 - **A frame costs bytes.** The light of a finish is up to 70 KB a frame on a large
-  screen, so after a big frame the next one waits, longer over ssh. It is a
-  function of the time, so fewer frames are as fast.
+  screen, so over ssh the next one waits after a big frame. It is a function of
+  the time, so fewer frames are as fast.
 - **The list stands still.** The cursor stays on its row, and the row where it is
   on the screen, whatever comes and goes. Order is by weight in coarse steps;
   while the first sizes come in, by name. Memory moves only if it changed by

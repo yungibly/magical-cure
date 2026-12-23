@@ -5,7 +5,7 @@
 
 use super::surface::{to_256, Depth, Ink, Style};
 
-type Rgb = (u8, u8, u8);
+pub type Rgb = (u8, u8, u8);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {

@@ -30,10 +30,10 @@ pub struct Options {
 const QUIET: Duration = Duration::from_millis(200);
 const BUSY: Duration = Duration::from_millis(40);
 
-/// Bytes a second that may be drawn. The light of a finish on a large screen is a
-/// lot of them, and over a slow line keys would have to wait behind it. So big
-/// frames come less often; there is no saying how fast the line really is.
-const HERE: f64 = 4e6;
+/// Bytes a second that may be drawn over ssh. The light of a finish on a large
+/// screen is a lot of them, and on a slow line keys would have to wait behind it.
+/// So big frames come less often; there is no saying how fast the line really is.
+/// A terminal that is here makes us wait by itself.
 const FAR_AWAY: f64 = 1e6;
 
 /// Run until the user quits.
@@ -44,7 +44,7 @@ pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
     let mut painter = Painter::new(theme.depth);
     let mut out = io::stdout().lock();
     let is_far = ["SSH_CONNECTION", "SSH_TTY"].iter().any(|name| std::env::var_os(name).is_some());
-    let speed = if is_far { FAR_AWAY } else { HERE };
+    let speed = if is_far { FAR_AWAY } else { f64::INFINITY };
     // Not before this may the next frame be drawn.
     let mut free = 0.0;
     let start = Instant::now();
@@ -54,6 +54,8 @@ pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
     let mut app = App::new(world, options.policy, calm, terminal::size());
     app.undoable = backend.undoable();
     let mut effects: Vec<Effect> = Vec::new();
+    // Something else had the screen.
+    let mut is_back = false;
     for key in term.typed() {
         effects.extend(app.key(key));
     }
@@ -76,23 +78,23 @@ pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
                     out.flush()?;
                 }
                 Effect::Suspend => {
-                    term.leave();
+                    terminal::leave();
                     terminal::suspend();
-                    term.enter()?;
-                    painter.forget();
-                    app.dirty = true;
+                    is_back = true;
                 }
                 Effect::Diff { worktree, base } => {
-                    term.leave();
-                    let result = pager::show_diff(&worktree, &base);
-                    term.enter()?;
-                    painter.forget();
-                    app.dirty = true;
-                    if let Err(why) = result {
+                    terminal::leave();
+                    if let Err(why) = pager::show_diff(&worktree, &base) {
                         app.say(why, f64::INFINITY);
                     }
+                    is_back = true;
                 }
             }
+        }
+        if std::mem::take(&mut is_back) {
+            terminal::enter()?;
+            painter.forget();
+            app.dirty = true;
         }
 
         app.tick(start.elapsed().as_secs_f64(), seconds_now() + ahead);
@@ -129,12 +131,7 @@ pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
         effects.extend(app.next_plan());
         match terminal::signal() {
             Some(Signal::End) => return Ok(()),
-            // Something else may have drawn here while we were stopped.
-            Some(Signal::Continued) => {
-                term.enter()?;
-                painter.forget();
-                app.dirty = true;
-            }
+            Some(Signal::Continued) => is_back = true,
             None => {}
         }
     }
