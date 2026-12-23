@@ -43,6 +43,7 @@ struct Known {
     cwd: Option<PathBuf>,
     cwd_gone: bool,
     in_project: bool,
+    homemade: bool,
     /// For an editor: the folder of what it was told to open. Says more than the
     /// folder it was started in.
     opened: Option<PathBuf>,
@@ -76,8 +77,12 @@ impl Sampler {
         self.last = Some(Instant::now());
         let mut units = Vec::with_capacity(drafts.len());
         for draft in &drafts {
-            if !self.is_contained(draft.root) {
-                units.push(self.unit(draft, &drafts, now, elapsed));
+            if self.is_contained(draft.root) {
+                continue;
+            }
+            let parent = self.parent(draft, &drafts);
+            if !draft.unknown || parent == Parent::Nobody {
+                units.push(self.unit(draft, &drafts, parent, now, elapsed));
             }
         }
         for stat in &self.table {
@@ -121,6 +126,7 @@ impl Sampler {
                     port: known.port,
                     cwd: known.cwd.as_deref(),
                     in_project: known.in_project,
+                    homemade: known.homemade,
                     tie: match stat.pid {
                         pid if pid == me => Tie::Cure,
                         pid if above.contains(&pid) => Tie::Above,
@@ -168,6 +174,7 @@ impl Sampler {
                 cwd: None,
                 cwd_gone: false,
                 in_project: false,
+                homemade: false,
                 opened,
                 sockets: None,
                 port: None,
@@ -192,6 +199,10 @@ impl Sampler {
             };
             if cwd != known.cwd || gone != known.cwd_gone {
                 known.in_project = cwd.as_deref().is_some_and(|c| table::is_project(c, gone, home));
+                let file = known.class.file.as_deref().map(Path::new);
+                known.homemade = known.in_project
+                    && matches!(known.class.role, Role::Program | Role::Script)
+                    && file.is_none_or(|f| cwd.as_deref().is_some_and(|c| table::is_homemade(f, c, gone, home)));
                 (known.cwd, known.cwd_gone) = (cwd, gone);
             }
         }
@@ -258,8 +269,7 @@ impl Sampler {
         }
     }
 
-    fn unit(&mut self, draft: &Draft, all: &[Draft], now: Epoch, elapsed: Option<f32>) -> Unit {
-        let parent = self.parent(draft, all);
+    fn unit(&mut self, draft: &Draft, all: &[Draft], parent: Parent, now: Epoch, elapsed: Option<f32>) -> Unit {
         let (root, lead) = (self.table[draft.root], self.table[draft.lead]);
 
         let mut members = Vec::with_capacity(draft.members.len());
@@ -299,9 +309,14 @@ impl Sampler {
         // Kept with every member: the root can end before the rest does.
         let before = || draft.members.iter().map(|m| &self.known[&self.table[*m].pid]);
         let work = before().map(|k| k.work).fold(0.0, f32::max);
+        // "No jobs, waiting" every few seconds does not mean that anybody needs
+        // an unknown program. But it may be computing something, so at first sight
+        // look at all it has done so far.
+        let elapsed = elapsed.or(draft.unknown.then(|| (now - started).max(1) as f32));
         let work = elapsed.map_or(0.0, |e| self::work(work, spent, e));
         let active = match before().filter_map(|k| k.active).max() {
             _ if work > WORK => now,
+            active if draft.unknown => active.unwrap_or(started),
             Some(active) => active.max(last_output(lead.pid)),
             None => first_active(lead.pid, lead_known),
         };
@@ -823,6 +838,68 @@ while True: os.read(fd, 4096)";
         let active = stage.unit(&mut sampler, id, |_| true).active;
         let later = later.duration_since(UNIX_EPOCH).unwrap().as_secs() as Epoch;
         assert!(first < active && active < later, "{first} {active} {later}");
+    }
+
+    #[test]
+    fn an_unknown_program_shows_once_it_is_left_alone() {
+        let stage = Stage::new();
+        std::fs::copy(stage.dir.join("wait.py"), stage.dir.join("worker.py")).unwrap();
+        std::fs::write(stage.dir.join("watch.sh"), "while true; do sleep 1; done").unwrap();
+        std::fs::copy("/bin/bash", stage.dir.join("crawler")).unwrap();
+        let agent = stage.detach(&stage.folder("agent"), "exec -a claude python3 @/wait.py");
+        let env = format!("CLAUDE_PID={}", agent.pid);
+        let mut sampler = Sampler::new();
+        stage.unit(&mut sampler, agent, |u| u.kind == Kind::Agent);
+
+        let tree = stage.folder("tree");
+        let mut start = |line: &str, label: &str| {
+            let owned = stage.detach(&tree, &format!("{env} {line}"));
+            let left = stage.detach(&tree, line);
+            let unit = stage.unit(&mut sampler, left, |u| u.label == label);
+            assert_eq!((unit.kind, unit.parent, unit.cwd.as_ref()), (Kind::Other, left_alone(), Some(&tree)));
+            (owned, left)
+        };
+        let all = [
+            start("python3 @/worker.py", "worker.py"),
+            start("bash ../watch.sh", "watch.sh"),
+            start("../crawler -c 'sleep 100; true'", "crawler"),
+            start("bash -c 'until false; do sleep 1; done'", "bash -c"),
+        ];
+        let installed = stage.detach(&tree, "exec sleep 100");
+        let is_in = |units: &[Unit], id: ProcId| units.iter().any(|u| u.members.iter().any(|m| m.id == id));
+        let (units, _) = sampler.sample();
+        assert!(all.iter().all(|(owned, left)| is_in(&units, *left) && !is_in(&units, *owned)));
+        // SAFETY: a process this test started.
+        unsafe { libc::kill(agent.pid as i32, libc::SIGKILL) };
+        for (owned, _) in all {
+            assert_eq!(stage.unit(&mut sampler, owned, |_| true).parent, left_alone());
+        }
+        assert!(!is_in(&sampler.sample().0, installed));
+
+        std::fs::remove_dir_all(&tree).unwrap();
+        let unit = stage.unit(&mut sampler, all[0].1, |u| u.cwd_gone);
+        assert_eq!(unit.label, "worker.py");
+    }
+
+    /// Nobody needs a worker for its log. But it may have been computing for days.
+    #[test]
+    fn an_unknown_program_is_in_use_while_it_works() {
+        let stage = Stage::new();
+        std::fs::write(stage.dir.join("chatty.py"), "import time\nwhile True: print('no jobs', flush=True); time.sleep(.1)")
+            .unwrap();
+        std::fs::write(stage.dir.join("busy.py"), "while True: pass").unwrap();
+        let chatty = stage.detach(&stage.dir, "exec python3 chatty.py > log");
+        let busy = stage.detach(&stage.dir, "exec python3 busy.py");
+        // cure ls takes a single look.
+        until(|| {
+            let unit = stage.unit(&mut Sampler::new(), busy, |_| true);
+            (unit.active > unit.started + 1).then_some(())
+        });
+        let mut sampler = Sampler::new();
+        for _ in 0..2 {
+            let unit = stage.unit(&mut sampler, chatty, |_| true);
+            assert_eq!(unit.active, unit.started);
+        }
     }
 
     #[test]
