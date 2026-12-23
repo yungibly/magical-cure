@@ -1,1 +1,1073 @@
-//! State and keys.
+//! State and keys. No I/O: what has to happen outside comes back as [`Effect`]s,
+//! and the time is told, so everything can be tested by feeding events.
+
+use super::magic::{Area, Magic};
+use super::standin::{self as triage, Choices};
+use super::surface::Surface;
+use super::view;
+use super::words::{self, Fact};
+use crate::model::{
+    Epoch, Group, Item, Key, Outcome, Plan, Policy, ProcId, Restored, Unit, Update, World,
+};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
+
+/// Something only the outside can do.
+#[derive(Debug)]
+pub enum Effect {
+    Start(Plan),
+    Pin(PathBuf, bool),
+    Undo,
+    Rescan,
+    /// Show what is in this worktree and not in `base`, in the user's pager.
+    Diff { worktree: PathBuf, base: String },
+    Copy(String),
+    Suspend,
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Left,
+    Running,
+}
+
+/// What the cursor can be on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Spot {
+    Row(Key),
+    /// A program inside an opened row.
+    Program(Key, ProcId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Line {
+    Gap,
+    Title(Group),
+    /// Index into [`App::rows`].
+    Row(usize),
+    Fact(usize, Fact),
+    Program(usize, ProcId),
+}
+
+pub struct Sheet {
+    pub plan: Plan,
+    /// What it was made from, to make it again with other choices.
+    keys: Vec<Key>,
+    pub choices: Choices,
+    pub top: usize,
+}
+
+pub struct Search {
+    pub text: String,
+    pub typing: bool,
+}
+
+/// Takes the place of the sentence for a while.
+pub struct Notice {
+    pub text: String,
+    since: f64,
+    until: f64,
+}
+
+/// A plan being carried out.
+pub struct Run {
+    plan: Plan,
+    /// Not reached yet.
+    pub waiting: BTreeSet<Key>,
+    pub now: Option<Key>,
+    outcomes: Vec<Outcome>,
+}
+
+/// What a click on some place of the screen does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Press {
+    On(Spot),
+    Key(KeyCode),
+}
+
+#[derive(Clone, Debug)]
+pub struct Hit {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub press: Press,
+}
+
+/// What the last frame looked like, for the mouse and for the row that leaves.
+#[derive(Default)]
+pub struct Shown {
+    pub hits: Vec<Hit>,
+    pub list: Option<Area>,
+    pub sheet_y: Option<usize>,
+    pub surface: Option<Surface>,
+}
+
+pub struct App {
+    pub world: World,
+    pub policy: Policy,
+    pub size: (usize, usize),
+    pub view: View,
+    /// Everything left behind, whatever is searched for.
+    pub items: Vec<Item>,
+    /// What the list shows now.
+    pub rows: Vec<Item>,
+    pub lines: Vec<Line>,
+    /// First line of the list below its title.
+    pub top: usize,
+    pub spot: Option<Spot>,
+    /// False until the user moves: the cursor stays at the top while rows come in.
+    settled: bool,
+    pub marks: BTreeSet<Key>,
+    opened: BTreeSet<Key>,
+    pub sheet: Option<Sheet>,
+    pub search: Option<Search>,
+    pub help: bool,
+    notice: Option<Notice>,
+    pub run: Option<Run>,
+    pub failures: BTreeMap<Key, String>,
+    /// Cleared rows, empty until the gap closes at this time.
+    leaving: Vec<(Key, f64)>,
+    /// Cleared, but the world has not been read again yet.
+    gone: BTreeSet<Key>,
+    held: VecDeque<Update>,
+    pub undoable: Option<Vec<String>>,
+    looking_again: bool,
+    pub magic: Magic,
+    /// Seconds since the start.
+    pub time: f64,
+    pub shown: Shown,
+    /// Something changed since the last frame.
+    pub dirty: bool,
+}
+
+/// How long the outcome stays next to the heart.
+const NOTICE: f64 = 9.0;
+/// Keys pressed right after it came up do not take it away.
+const NOTICE_LEAST: f64 = 1.2;
+
+impl App {
+    pub fn new(world: World, policy: Policy, calm: bool, size: (usize, usize)) -> Self {
+        let mut app = App {
+            world,
+            policy,
+            size,
+            view: View::Left,
+            items: Vec::new(),
+            rows: Vec::new(),
+            lines: Vec::new(),
+            top: 0,
+            spot: None,
+            settled: false,
+            marks: BTreeSet::new(),
+            opened: BTreeSet::new(),
+            sheet: None,
+            search: None,
+            help: false,
+            notice: None,
+            run: None,
+            failures: BTreeMap::new(),
+            leaving: Vec::new(),
+            gone: BTreeSet::new(),
+            held: VecDeque::new(),
+            undoable: None,
+            looking_again: false,
+            magic: Magic::new(calm),
+            time: 0.0,
+            shown: Shown::default(),
+            dirty: true,
+        };
+        app.refresh();
+        app
+    }
+
+    // ------------------------------------------------------------ for the view
+
+    /// The line next to the heart.
+    pub fn sentence(&self) -> String {
+        if let Some(n) = &self.notice {
+            return n.text.clone();
+        }
+        if self.looking_again {
+            return "Looking again.".into();
+        }
+        if self.view == View::Running && self.sheet.is_none() {
+            return words::running_sentence(&self.rows, &self.world);
+        }
+        triage::sentence(&self.world, &self.items)
+    }
+
+    pub fn is_open(&self, key: &Key) -> bool {
+        self.opened.contains(key)
+    }
+
+    pub fn is_leaving(&self, key: &Key) -> bool {
+        self.leaving.iter().any(|(k, _)| k == key)
+    }
+
+    pub fn is_on(&self, key: &Key) -> bool {
+        matches!(&self.spot, Some(Spot::Row(k)) if k == key)
+    }
+
+    /// The thing under the cursor.
+    pub fn current(&self) -> Option<Item> {
+        match self.spot.as_ref()? {
+            Spot::Row(key) => self.item(key),
+            Spot::Program(_, id) => self.item(&Key::Unit(*id)),
+        }
+    }
+
+    /// How many things `s` would clear.
+    pub fn sweepable(&self) -> usize {
+        self.swept().len()
+    }
+
+    fn swept(&self) -> Vec<Key> {
+        self.rows.iter().filter(|i| i.group == Group::CanGo && !self.is_leaving(&i.key)).map(|i| i.key.clone()).collect()
+    }
+
+    /// The checkout the cursor is in or on.
+    fn checkout(&self) -> Option<PathBuf> {
+        match self.spot.as_ref()? {
+            Spot::Row(Key::Worktree(p) | Key::Builds(p)) | Spot::Program(Key::Worktree(p), _) => Some(p.clone()),
+            Spot::Row(Key::Unit(id)) => {
+                let unit = self.world.unit(*id)?;
+                self.world.home_of(unit).map(|w| w.path.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Does the worktree under the cursor hold anything that is not in the base branch?
+    pub fn has_diff(&self) -> bool {
+        let tree = self.checkout().and_then(|p| self.world.worktree(&p).cloned());
+        tree.is_some_and(|w| w.exists && !(w.commits.is_empty() && w.changes.is_empty()))
+    }
+
+    /// None: cannot be pinned. Some(true): is pinned.
+    pub fn pinned(&self) -> Option<bool> {
+        let Some(Spot::Row(Key::Worktree(p))) = &self.spot else { return None };
+        self.world.worktree(p).filter(|w| !w.is_main && w.exists).map(|w| w.pinned.is_some())
+    }
+
+    pub fn has_builds(&self) -> bool {
+        matches!(&self.spot, Some(Spot::Row(Key::Worktree(_))))
+            && self
+                .checkout()
+                .and_then(|p| self.world.worktree(&p).and_then(|w| w.disk.as_ref()).map(|d| !d.builds.is_empty()))
+                .unwrap_or(false)
+    }
+
+    /// When the screen needs to be drawn again although nothing happens, in
+    /// seconds from now.
+    pub fn next_frame(&self) -> Option<f64> {
+        if self.magic.is_moving(self.time) || !self.leaving.is_empty() {
+            return Some(0.03);
+        }
+        self.notice.as_ref().map(|n| (n.until - self.time).max(0.0))
+    }
+
+    /// Something is going on, so updates will come soon.
+    pub fn is_busy(&self) -> bool {
+        self.run.is_some() || self.world.looking || self.looking_again
+    }
+
+    // -------------------------------------------------------------- time, size
+
+    /// Tell the time: seconds since the start, and the date.
+    pub fn tick(&mut self, time: f64, date: Epoch) {
+        let moving = self.magic.is_moving(self.time);
+        self.time = time;
+        if moving {
+            self.dirty = true;
+        }
+        if self.notice.as_ref().is_some_and(|n| time >= n.until) {
+            self.notice = None;
+            self.dirty = true;
+        }
+        // The list tells time in minutes.
+        if date - self.world.now >= 60 || date < self.world.now {
+            self.world.now = date;
+            self.refresh();
+        }
+        if self.leaving.iter().any(|(_, t)| time >= *t) {
+            let (stay, left) = std::mem::take(&mut self.leaving).into_iter().partition(|(_, t)| time < *t);
+            self.leaving = stay;
+            self.gone.extend(Vec::into_iter(left).map(|(k, _)| k));
+            if self.leaving.is_empty() {
+                for u in std::mem::take(&mut self.held) {
+                    self.update(u);
+                }
+            }
+            self.refresh();
+        }
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.size = (cols, rows);
+        self.refresh();
+    }
+
+    // ----------------------------------------------------------------- updates
+
+    pub fn update(&mut self, update: Update) {
+        self.dirty = true;
+        match update {
+            Update::Clearing(key) => {
+                if let Some(run) = &mut self.run {
+                    run.waiting.remove(&key);
+                    run.now = Some(key);
+                }
+            }
+            Update::Cleared(outcome) => self.cleared(outcome),
+            Update::Done => self.done(),
+            Update::Undone(result) => self.undone(result),
+            // A row that is turning into light must not be pulled away early.
+            u if !self.leaving.is_empty() => self.held.push_back(u),
+            Update::Running(units, machine) => {
+                let units = units.into_iter().map(|u| self.steady(u)).collect();
+                self.world.apply(&Update::Running(units, machine));
+                self.refresh();
+            }
+            u => {
+                if matches!(u, Update::Looked) {
+                    self.looking_again = false;
+                    self.gone.clear();
+                }
+                self.world.apply(&u);
+                self.refresh();
+            }
+        }
+    }
+
+    /// Memory always moves a little. A number that flickers says nothing, so it
+    /// only changes when it matters.
+    fn steady(&self, mut unit: Unit) -> Unit {
+        if let Some(old) = self.world.unit(unit.root) {
+            if old.memory.abs_diff(unit.memory) < old.memory / 25 && old.members.len() == unit.members.len() {
+                unit.memory = old.memory;
+            }
+        }
+        unit
+    }
+
+    fn cleared(&mut self, outcome: Outcome) {
+        let key = outcome.key.clone();
+        self.marks.remove(&key);
+        match &outcome.result {
+            Ok(_) => {
+                self.opened.remove(&key);
+                self.failures.remove(&key);
+                let closes = self.dissolve(&key).unwrap_or(self.time);
+                self.leaving.push((key, closes));
+            }
+            Err(why) => {
+                self.failures.insert(key, why.clone());
+            }
+        }
+        if let Some(run) = &mut self.run {
+            run.now = None;
+            run.outcomes.push(outcome);
+        }
+        self.refresh();
+    }
+
+    /// Hand the row, as it is on screen, to the magic.
+    fn dissolve(&mut self, key: &Key) -> Option<f64> {
+        let spot = Press::On(Spot::Row(key.clone()));
+        let hit = self.shown.hits.iter().find(|h| h.press == spot)?;
+        let s = self.shown.surface.as_ref()?;
+        let cells = (hit.x..hit.x + hit.w).filter_map(|x| s.get(x, hit.y).copied()).collect();
+        Some(self.magic.dissolve(cells, hit.x, hit.y, self.time))
+    }
+
+    fn done(&mut self) {
+        let Some(run) = self.run.take() else { return };
+        let good = run.outcomes.iter().filter(|o| o.result.is_ok()).count();
+        let failed = run.outcomes.len() - good;
+        if failed == 0 && good > 1 {
+            if let Some(area) = self.shown.list {
+                self.magic.finish(area, self.time);
+            }
+        }
+        self.say(words::result(&run.outcomes, &run.plan), if failed > 0 { f64::INFINITY } else { NOTICE });
+        self.refresh();
+    }
+
+    fn undone(&mut self, result: Result<Restored, String>) {
+        // What came back may be what was just cleared.
+        self.gone.clear();
+        match result {
+            Ok(r) => {
+                let long = if r.problems.is_empty() { NOTICE } else { f64::INFINITY };
+                self.say(words::back_again(&r), long);
+            }
+            Err(why) => self.say(format!("Nothing came back: {}.", why.trim_end_matches('.')), f64::INFINITY),
+        }
+        self.refresh();
+    }
+
+    pub fn say(&mut self, text: impl Into<String>, seconds: f64) {
+        self.notice = Some(Notice { text: text.into(), since: self.time, until: self.time + seconds });
+        self.dirty = true;
+    }
+
+    // -------------------------------------------------------------------- list
+
+    /// Work out everything that follows from the world and the state.
+    fn refresh(&mut self) {
+        self.dirty = true;
+        let before: Vec<Spot> = self.stops().map(|(_, s)| s).collect();
+        let all = triage::items(&self.world, &self.policy);
+        // Once the world agrees that it is gone, it may come back as something new.
+        self.gone.retain(|k| all.iter().any(|i| &i.key == k));
+        self.items = all.into_iter().filter(|i| !self.gone.contains(&i.key)).collect();
+        if !self.world.looking {
+            let world = &self.world;
+            let items = &self.items;
+            let exists = |k: &Key| items.iter().any(|i| &i.key == k) || matches!(k, Key::Unit(id) if world.unit(*id).is_some());
+            self.marks.retain(|k| exists(k));
+            self.opened.retain(|k| exists(k));
+            self.failures.retain(|k, _| exists(k));
+        }
+        let still: Vec<Item> = self.items.iter().filter(|i| !self.is_leaving(&i.key)).cloned().collect();
+        self.magic.set_level(if self.world.looking && still.is_empty() { 0.0 } else { triage::wellness(&still) }, self.time);
+        self.rows = match self.view {
+            View::Left => self.items.clone(),
+            View::Running => self.programs(),
+        };
+        if let Some(search) = &self.search {
+            let words: Vec<String> = search.text.to_lowercase().split_whitespace().map(str::to_string).collect();
+            let rows = std::mem::take(&mut self.rows);
+            self.rows = rows.into_iter().filter(|i| self.matches(i, &words)).collect();
+        }
+        self.lay_out();
+        self.find_spot(&before);
+        self.scroll_to_spot();
+    }
+
+    fn programs(&self) -> Vec<Item> {
+        use crate::model::Kind;
+        let mut units: Vec<&Unit> = self
+            .world
+            .units
+            .iter()
+            .filter(|u| u.kind != Kind::Shell && !self.gone.contains(&Key::Unit(u.root)))
+            .collect();
+        units.sort_by_key(|u| (std::cmp::Reverse(u.memory), u.root));
+        units.iter().map(|u| words::program(&self.world, u, &self.items)).collect()
+    }
+
+    fn matches(&self, item: &Item, words: &[String]) -> bool {
+        let mut text = format!("{} {}", item.name, item.repo.as_deref().unwrap_or(""));
+        match &item.key {
+            Key::Worktree(p) => {
+                if let Some(b) = self.world.worktree(p).and_then(|w| w.branch.as_ref()) {
+                    text += &format!(" {b}");
+                }
+            }
+            Key::Branches(id) => {
+                for b in self.world.repo(id).iter().flat_map(|r| &r.branches) {
+                    text += &format!(" {}", b.name);
+                }
+            }
+            _ => {}
+        }
+        for u in item.running.iter().filter_map(|id| self.world.unit(*id)) {
+            text += &format!(" {}", u.label);
+            for p in &u.ports {
+                text += &format!(" :{p}");
+            }
+        }
+        let text = text.to_lowercase();
+        words.iter().all(|w| text.contains(w))
+    }
+
+    fn lay_out(&mut self) {
+        let height = view::list_height(self);
+        let mut lines = Vec::new();
+        let mut group = None;
+        for (i, row) in self.rows.iter().enumerate() {
+            let title = if self.view == View::Running { Group::InProgress } else { row.group };
+            if group != Some(title) {
+                if group.is_some() {
+                    lines.push(Line::Gap);
+                }
+                lines.push(Line::Title(title));
+                group = Some(title);
+            }
+            lines.push(Line::Row(i));
+            if self.opened.contains(&row.key) && !self.is_leaving(&row.key) {
+                let programs: Vec<ProcId> = match row.key {
+                    Key::Worktree(_) => row.running.clone(),
+                    _ => Vec::new(),
+                };
+                // Everything about one row fits on the screen together with it.
+                let room = height.saturating_sub(3 + programs.len()).max(2);
+                lines.extend(words::facts(&self.world, row, room).into_iter().map(|f| Line::Fact(i, f)));
+                lines.extend(programs.into_iter().map(|p| Line::Program(i, p)));
+                let last = self.rows.get(i + 1).is_none_or(|n| self.view == View::Left && n.group != row.group);
+                if !last {
+                    lines.push(Line::Gap);
+                }
+            }
+        }
+        self.lines = lines;
+    }
+
+    fn spot_at(&self, line: usize) -> Option<Spot> {
+        match self.lines.get(line)? {
+            Line::Row(i) => Some(Spot::Row(self.rows.get(*i)?.key.clone())),
+            Line::Program(i, id) => Some(Spot::Program(self.rows.get(*i)?.key.clone(), *id)),
+            _ => None,
+        }
+    }
+
+    /// Lines the cursor can be on.
+    fn stops(&self) -> impl DoubleEndedIterator<Item = (usize, Spot)> + '_ {
+        (0..self.lines.len()).filter_map(|n| self.spot_at(n).map(|s| (n, s)))
+    }
+
+    fn line_of(&self, spot: &Spot) -> Option<usize> {
+        self.stops().find(|(_, s)| s == spot).map(|(n, _)| n)
+    }
+
+    /// Keep the cursor on what it was on, or go to what is nearest.
+    fn find_spot(&mut self, before: &[Spot]) {
+        let first = self.stops().next().map(|(_, s)| s);
+        let Some(old) = self.spot.clone().filter(|_| self.settled) else {
+            self.spot = first;
+            return;
+        };
+        let here = |s: &Spot| self.line_of(s).is_some() && !matches!(s, Spot::Row(k) if self.is_leaving(k));
+        if here(&old) {
+            return;
+        }
+        if let Spot::Program(key, _) = &old {
+            let row = Spot::Row(key.clone());
+            if here(&row) {
+                self.spot = Some(row);
+                return;
+            }
+        }
+        let at = before.iter().position(|s| s == &old).unwrap_or(0);
+        let (above, below) = before.split_at(at.min(before.len()));
+        let near = below.iter().find(|s| here(s)).or_else(|| above.iter().rev().find(|s| here(s)));
+        self.spot = near.cloned().or(first);
+    }
+
+    /// The lines `[top, top + height - 1)` are shown below the title line.
+    fn scroll_to_spot(&mut self) {
+        let height = view::list_height(self).saturating_sub(1).max(1);
+        let line = self.spot.as_ref().and_then(|s| self.line_of(s)).unwrap_or(0);
+        // An opened row brings what belongs to it.
+        let mut end = line;
+        if let Some(Line::Row(i)) = self.lines.get(line) {
+            while matches!(self.lines.get(end + 1), Some(Line::Fact(j, _) | Line::Program(j, _)) if j == i) {
+                end += 1;
+            }
+        }
+        let room = usize::from(height > 6);
+        if end + room >= self.top + height {
+            self.top = (end + room + 1).saturating_sub(height);
+        }
+        if line < self.top + room {
+            self.top = line.saturating_sub(room);
+        }
+        self.clamp_top(height);
+    }
+
+    fn clamp_top(&mut self, height: usize) {
+        self.top = self.top.min(self.lines.len().saturating_sub(height));
+        // The title of the topmost group is in the line above.
+        match self.lines.get(self.top) {
+            Some(Line::Title(_)) => self.top += 1,
+            Some(Line::Gap) if matches!(self.lines.get(self.top + 1), Some(Line::Title(_))) => self.top += 2,
+            _ => {}
+        }
+    }
+
+    fn step(&mut self, by: isize) {
+        self.settled = true;
+        let stops: Vec<(usize, Spot)> = self.stops().filter(|(_, s)| !matches!(s, Spot::Row(k) if self.is_leaving(k))).collect();
+        let at = stops.iter().position(|(_, s)| Some(s) == self.spot.as_ref()).unwrap_or(0);
+        let to = at.saturating_add_signed(by).min(stops.len().saturating_sub(1));
+        self.spot = stops.get(to).map(|(_, s)| s.clone());
+        self.scroll_to_spot();
+    }
+
+    // -------------------------------------------------------------------- keys
+
+    pub fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if key.kind == KeyEventKind::Release {
+            return Vec::new();
+        }
+        self.dirty = true;
+        if self.notice.as_ref().is_some_and(|n| self.time - n.since > NOTICE_LEAST) {
+            self.notice = None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c') => return vec![Effect::Quit],
+                KeyCode::Char('z') => return vec![Effect::Suspend],
+                KeyCode::Char('u') if self.is_typing() => self.search_for(String::new()),
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if self.help {
+            self.help = matches!(key.code, KeyCode::Up | KeyCode::Down);
+            return Vec::new();
+        }
+        if self.sheet.is_some() {
+            return self.sheet_key(key.code);
+        }
+        if self.is_typing() {
+            self.search_key(key.code);
+            return Vec::new();
+        }
+        self.list_key(key.code)
+    }
+
+    fn is_typing(&self) -> bool {
+        self.search.as_ref().is_some_and(|s| s.typing) && self.sheet.is_none()
+    }
+
+    fn list_key(&mut self, code: KeyCode) -> Vec<Effect> {
+        let page = view::list_height(self).saturating_sub(2).max(1) as isize;
+        match code {
+            KeyCode::Char('q') => return vec![Effect::Quit],
+            KeyCode::Up | KeyCode::Char('k') => self.step(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.step(1),
+            KeyCode::PageUp => self.step(-page),
+            KeyCode::PageDown => self.step(page),
+            KeyCode::Home | KeyCode::Char('g') => self.step(isize::MIN / 2),
+            KeyCode::End | KeyCode::Char('G') => self.step(isize::MAX / 2),
+            KeyCode::Enter => self.toggle(),
+            KeyCode::Right | KeyCode::Char('l') => self.open(),
+            KeyCode::Left | KeyCode::Char('h') => self.close(),
+            KeyCode::Char(' ') => self.mark(),
+            KeyCode::Char('x') | KeyCode::Delete => self.ask_clear(),
+            KeyCode::Char('s') => self.ask_sweep(),
+            KeyCode::Char('t') => self.ask_trim(),
+            KeyCode::Char('p') => return self.pin(),
+            KeyCode::Char('d') => return self.diff(),
+            KeyCode::Char('y') => return self.copy(),
+            KeyCode::Char('u') => return self.undo(),
+            KeyCode::Char('r') => {
+                self.looking_again = true;
+                return vec![Effect::Rescan];
+            }
+            KeyCode::Char('/') => {
+                let text = self.search.take().map(|s| s.text).unwrap_or_default();
+                self.search = Some(Search { text, typing: true });
+                self.refresh();
+            }
+            KeyCode::Tab | KeyCode::BackTab => self.switch(),
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Esc => self.step_back(),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn step_back(&mut self) {
+        if self.search.take().is_none() && !self.close_open() {
+            self.marks.clear();
+        }
+        self.refresh();
+    }
+
+    /// Close the row the cursor is in, or else all of them.
+    fn close_open(&mut self) -> bool {
+        if self.opened.is_empty() {
+            return false;
+        }
+        match self.spot.clone() {
+            Some(Spot::Row(k) | Spot::Program(k, _)) if self.opened.remove(&k) => self.spot = Some(Spot::Row(k)),
+            _ => self.opened.clear(),
+        }
+        true
+    }
+
+    fn switch(&mut self) {
+        self.view = if self.view == View::Left { View::Running } else { View::Left };
+        // To the same thing if it is there too, else to the top.
+        let there = match (&self.spot, self.view) {
+            (Some(Spot::Program(_, id)), View::Running) => Some(Key::Unit(*id)),
+            (Some(Spot::Row(k)), View::Running) => {
+                self.item(k).and_then(|i| i.running.first().copied()).map(Key::Unit)
+            }
+            (Some(Spot::Row(Key::Unit(id))), View::Left) => {
+                let home = self.world.unit(*id).and_then(|u| self.world.home_of(u));
+                Some(home.map_or(Key::Unit(*id), |w| Key::Worktree(w.path.clone())))
+            }
+            _ => None,
+        };
+        self.spot = there.map(Spot::Row);
+        self.top = 0;
+        self.settled = self.spot.is_some();
+        self.refresh();
+    }
+
+    fn toggle(&mut self) {
+        match &self.spot {
+            Some(Spot::Row(k)) if self.opened.contains(k) => self.close(),
+            _ => self.open(),
+        }
+    }
+
+    fn open(&mut self) {
+        if let Some(Spot::Row(k)) = self.spot.clone() {
+            self.settled = true;
+            self.opened.insert(k);
+            self.refresh();
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(Spot::Row(k) | Spot::Program(k, _)) = self.spot.clone() {
+            self.opened.remove(&k);
+            self.spot = Some(Spot::Row(k));
+            self.refresh();
+        }
+    }
+
+    fn item(&self, key: &Key) -> Option<Item> {
+        if let Some(i) = self.rows.iter().chain(&self.items).find(|i| &i.key == key) {
+            return Some(i.clone());
+        }
+        match key {
+            Key::Unit(id) => self.world.unit(*id).map(|u| words::program(&self.world, u, &self.items)),
+            _ => None,
+        }
+    }
+
+    fn mark(&mut self) {
+        let Some(item) = self.current() else { return };
+        if self.is_kept(&item) {
+            return;
+        }
+        if !self.marks.remove(&item.key) {
+            self.marks.insert(item.key);
+        }
+        self.step(1);
+    }
+
+    /// Pinned: says so and returns true.
+    fn is_kept(&mut self, item: &Item) -> bool {
+        let Key::Worktree(p) = &item.key else { return false };
+        let kept = self.world.worktree(p).is_some_and(|w| w.pinned.is_some());
+        if kept {
+            self.say(format!("{} is kept. p lets it go again.", item.name), NOTICE);
+        }
+        kept
+    }
+
+    // ----------------------------------------------------------------- actions
+
+    fn ask_clear(&mut self) {
+        let keys: Vec<Key> = if self.marks.is_empty() {
+            let Some(item) = self.current() else { return };
+            if self.is_kept(&item) {
+                return;
+            }
+            vec![item.key]
+        } else {
+            self.marks.iter().cloned().collect()
+        };
+        self.ask(keys);
+    }
+
+    fn ask_sweep(&mut self) {
+        // The question belongs next to what it is about.
+        if self.view == View::Running {
+            self.switch();
+        }
+        let keys = self.swept();
+        if keys.is_empty() {
+            self.say("Nothing can go right now.", NOTICE);
+        } else {
+            self.ask(keys);
+        }
+    }
+
+    fn ask(&mut self, keys: Vec<Key>) {
+        if self.is_running() {
+            return;
+        }
+        let choices = Choices { branches: true };
+        let plan = self.plan(&keys, choices);
+        if plan.steps.is_empty() {
+            self.say("There is nothing in it to clear.", NOTICE);
+            return;
+        }
+        self.sheet = Some(Sheet { plan, keys, choices, top: 0 });
+        self.refresh();
+    }
+
+    fn plan(&self, keys: &[Key], choices: Choices) -> Plan {
+        // In the order of the list, whatever they were marked in.
+        let mut items: Vec<Item> = keys.iter().filter_map(|k| self.item(k)).collect();
+        items.sort_by_key(|i| self.rows.iter().position(|r| r.key == i.key).unwrap_or(usize::MAX));
+        // A program goes together with the worktree it runs in.
+        let stopped: BTreeSet<ProcId> =
+            items.iter().filter(|i| matches!(i.key, Key::Worktree(_))).flat_map(|i| i.running.clone()).collect();
+        items.retain(|i| !matches!(i.key, Key::Unit(id) if stopped.contains(&id)));
+        triage::clear(&self.world, &items.iter().collect::<Vec<_>>(), choices)
+    }
+
+    fn ask_trim(&mut self) {
+        let Some(path) = self.checkout() else { return };
+        if self.is_running() {
+            return;
+        }
+        let plan = triage::trim(&self.world, &path);
+        if plan.steps.is_empty() {
+            let measured = self.world.worktree(&path).is_some_and(|w| w.disk.is_some());
+            self.say(if measured { "No build files in there." } else { "Still measuring that one." }, NOTICE);
+            return;
+        }
+        self.sheet = Some(Sheet { plan, keys: Vec::new(), choices: Choices { branches: true }, top: 0 });
+        self.refresh();
+    }
+
+    fn is_running(&mut self) -> bool {
+        if self.run.is_some() {
+            self.say("Still clearing. One moment.", NOTICE);
+        }
+        self.run.is_some()
+    }
+
+    fn sheet_key(&mut self, code: KeyCode) -> Vec<Effect> {
+        let Some(sheet) = &mut self.sheet else { return Vec::new() };
+        match code {
+            KeyCode::Enter => {
+                let plan = self.sheet.take().map(|s| s.plan).unwrap_or_default();
+                let waiting: BTreeSet<Key> = plan.steps.iter().map(|s| s.key.clone()).collect();
+                self.failures.retain(|k, _| !waiting.contains(k));
+                self.marks.retain(|k| !waiting.contains(k));
+                self.run = Some(Run { plan: plan.clone(), waiting, now: None, outcomes: Vec::new() });
+                self.settled = true;
+                self.refresh();
+                return vec![Effect::Start(plan)];
+            }
+            KeyCode::Char('b') if sheet.has_branches() => {
+                let choices = Choices { branches: !sheet.choices.branches };
+                let keys = sheet.keys.clone();
+                let plan = self.plan(&keys, choices);
+                if let Some(sheet) = &mut self.sheet {
+                    sheet.plan = plan;
+                    sheet.choices = choices;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => sheet.top += 1,
+            KeyCode::Up | KeyCode::Char('k') => sheet.top = sheet.top.saturating_sub(1),
+            KeyCode::PageDown => sheet.top += 5,
+            KeyCode::PageUp => sheet.top = sheet.top.saturating_sub(5),
+            KeyCode::Esc | KeyCode::Char('q' | 'n') | KeyCode::Left => {
+                self.sheet = None;
+                self.refresh();
+            }
+            _ => {}
+        }
+        let last = view::sheet_slack(self);
+        if let Some(sheet) = &mut self.sheet {
+            sheet.top = sheet.top.min(last);
+        }
+        Vec::new()
+    }
+
+    fn pin(&mut self) -> Vec<Effect> {
+        let (Some(pinned), Some(path)) = (self.pinned(), self.checkout()) else {
+            self.say("Only worktrees can be kept.", NOTICE);
+            return Vec::new();
+        };
+        if let Some(item) = self.current() {
+            self.marks.remove(&item.key);
+        }
+        vec![Effect::Pin(path, !pinned)]
+    }
+
+    fn diff(&mut self) -> Vec<Effect> {
+        let tree = self.checkout().and_then(|p| self.world.worktree(&p).cloned());
+        let Some(w) = tree.filter(|w| w.exists) else {
+            self.say("There is no worktree here to look into.", NOTICE);
+            return Vec::new();
+        };
+        let base = self.world.repo(&w.repo).map(|r| r.base.clone()).unwrap_or_default();
+        if !self.has_diff() {
+            let than = if base.is_empty() { "the last commit".into() } else { base };
+            self.say(format!("Nothing in {} that is not in {than}.", w.name), NOTICE);
+            return Vec::new();
+        }
+        vec![Effect::Diff { worktree: w.path, base }]
+    }
+
+    fn copy(&mut self) -> Vec<Effect> {
+        let path = self.checkout().or_else(|| match self.spot.as_ref()? {
+            Spot::Row(Key::Branches(id)) => self.world.repo(id).map(|r| r.main.clone()),
+            Spot::Row(Key::Unit(id)) | Spot::Program(_, id) => self.world.unit(*id)?.cwd.clone(),
+            _ => None,
+        });
+        let Some(path) = path else { return Vec::new() };
+        self.say("Path copied.", 3.0);
+        vec![Effect::Copy(path.display().to_string())]
+    }
+
+    fn undo(&mut self) -> Vec<Effect> {
+        if self.is_running() {
+            return Vec::new();
+        }
+        match self.undoable.as_deref() {
+            None | Some([]) => {
+                self.say("Nothing to undo.", NOTICE);
+                Vec::new()
+            }
+            Some(names) => {
+                let text = match names {
+                    [one] => format!("Bringing back {one}."),
+                    many => format!("Bringing back {} things.", many.len()),
+                };
+                self.say(text, 60.0);
+                vec![Effect::Undo]
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ search
+
+    fn search_key(&mut self, code: KeyCode) {
+        let text = self.search.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        match code {
+            KeyCode::Esc => {
+                self.search = None;
+                self.refresh();
+            }
+            KeyCode::Enter => {
+                if let Some(s) = &mut self.search {
+                    s.typing = false;
+                }
+                if text.is_empty() {
+                    self.search = None;
+                }
+                self.refresh();
+            }
+            KeyCode::Backspace if text.is_empty() => {
+                self.search = None;
+                self.refresh();
+            }
+            KeyCode::Backspace => {
+                let mut text = text;
+                text.pop();
+                self.search_for(text);
+            }
+            KeyCode::Up => self.step(-1),
+            KeyCode::Down => self.step(1),
+            KeyCode::Tab => self.switch(),
+            KeyCode::Char(c) => self.search_for(format!("{text}{c}")),
+            _ => {}
+        }
+    }
+
+    /// Pasted text is only text: in the list it must not press keys.
+    pub fn paste(&mut self, text: &str) {
+        if self.is_typing() {
+            let old = self.search.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+            let line = text.lines().next().unwrap_or("");
+            self.search_for(old + line);
+        }
+    }
+
+    fn search_for(&mut self, text: String) {
+        if let Some(s) = &mut self.search {
+            s.text = text;
+        }
+        self.top = 0;
+        self.refresh();
+    }
+
+    // ------------------------------------------------------------------- mouse
+
+    pub fn mouse(&mut self, m: MouseEvent) -> Vec<Effect> {
+        let (x, y) = (m.column as usize, m.row as usize);
+        match m.kind {
+            MouseEventKind::ScrollDown => self.wheel(3),
+            MouseEventKind::ScrollUp => self.wheel(-3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = self.shown.hits.iter().find(|h| h.y == y && (h.x..h.x + h.w).contains(&x));
+                match hit.map(|h| h.press.clone()) {
+                    Some(Press::Key(code)) => return self.key(KeyEvent::new(code, KeyModifiers::NONE)),
+                    _ if self.help => return self.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                    _ if self.sheet.is_some() => {
+                        if self.shown.sheet_y.is_some_and(|top| y < top) {
+                            return self.sheet_key(KeyCode::Esc);
+                        }
+                    }
+                    Some(Press::On(spot)) => {
+                        self.dirty = true;
+                        self.settled = true;
+                        if self.spot.as_ref() == Some(&spot) {
+                            self.toggle();
+                        } else {
+                            self.spot = Some(spot);
+                            self.scroll_to_spot();
+                        }
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Moves what is seen; the cursor comes along only if it has to.
+    fn wheel(&mut self, by: isize) {
+        self.dirty = true;
+        if self.help {
+            return;
+        }
+        if self.sheet.is_some() {
+            for _ in 0..by.unsigned_abs().min(2) {
+                self.sheet_key(if by > 0 { KeyCode::Down } else { KeyCode::Up });
+            }
+            return;
+        }
+        let height = view::list_height(self).saturating_sub(1).max(1);
+        let old = self.top;
+        self.top = self.top.saturating_add_signed(by);
+        self.clamp_top(height);
+        if self.top == old || self.top <= 1 && by < 0 && old <= 1 {
+            return;
+        }
+        self.settled = true;
+        let line = self.spot.as_ref().and_then(|s| self.line_of(s)).unwrap_or(0);
+        let window = self.top..self.top + height;
+        if !window.contains(&line) {
+            let visible = self.stops().filter(|(n, _)| window.contains(n));
+            let near = visible.min_by_key(|(n, _)| n.abs_diff(line)).map(|(_, s)| s);
+            self.spot = near.or(self.spot.take());
+        }
+    }
+}
+
+impl Sheet {
+    /// Is there a branch that could stay?
+    pub fn has_branches(&self) -> bool {
+        use crate::model::What;
+        self.plan
+            .steps
+            .iter()
+            .any(|s| matches!(&s.what, What::RemoveWorktree { worktree, .. } if worktree.branch.is_some()))
+    }
+}
+
+impl Run {
+    pub fn is_waiting(&self, key: &Key) -> bool {
+        self.waiting.contains(key)
+    }
+}
