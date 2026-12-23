@@ -66,51 +66,38 @@ struct Above {
 }
 
 pub fn fold(nodes: &[Node]) -> Vec<Draft> {
-    let mut fold = Fold { nodes, first: vec![NONE; nodes.len()], next: vec![NONE; nodes.len()], drafts: Vec::new() };
-    let mut roots = Vec::new();
-    // Backwards, so that the lists of children end up in order.
-    for i in (0..nodes.len()).rev() {
-        match nodes.binary_search_by_key(&nodes[i].ppid, |n| n.pid) {
-            Ok(parent) if parent != i => {
-                fold.next[i] = fold.first[parent];
-                fold.first[parent] = i;
-            }
-            _ => roots.push(i),
+    let parent = |i: usize| nodes.binary_search_by_key(&nodes[i].ppid, |n| n.pid).ok().filter(|p| *p != i);
+    let parents: Vec<Option<usize>> = (0..nodes.len()).map(parent).collect();
+    let mut children = vec![Vec::new(); nodes.len()];
+    for (i, parent) in parents.iter().enumerate() {
+        if let Some(parent) = parent {
+            children[*parent].push(i);
         }
     }
-    for root in roots.into_iter().rev() {
-        fold.place(root, Above::default());
+    let mut fold = Fold { nodes, parents, children, drafts: Vec::new() };
+    for i in 0..nodes.len() {
+        if fold.parents[i].is_none() {
+            fold.place(i, Above::default());
+        }
     }
     fold.drafts
 }
 
-const NONE: usize = usize::MAX;
-
 struct Fold<'a> {
     /// Sorted by pid.
     nodes: &'a [Node<'a>],
-    first: Vec<usize>,
-    next: Vec<usize>,
+    parents: Vec<Option<usize>>,
+    children: Vec<Vec<usize>>,
     drafts: Vec<Draft>,
 }
 
 impl Fold<'_> {
-    fn children(&self, i: usize) -> Vec<usize> {
-        let mut list = Vec::new();
-        let mut child = self.first[i];
-        while child != NONE {
-            list.push(child);
-            child = self.next[child];
-        }
-        list
-    }
-
     fn role(&self, i: usize) -> Role {
         self.nodes[i].class.role
     }
 
     fn place_children(&mut self, i: usize, above: Above) {
-        for child in self.children(i) {
+        for child in self.children[i].clone() {
             self.place(child, above);
         }
     }
@@ -127,12 +114,11 @@ impl Fold<'_> {
         let mut chain = vec![from];
         let mut at = from;
         while matches!(self.role(at), Role::Script | Role::Wrapper | Role::Launcher) {
-            let child = self.first[at];
-            if child == NONE || self.next[child] != NONE || self.nodes[child].tie != Tie::None {
-                break;
+            match self.children[at][..] {
+                [child] if self.nodes[child].tie == Tie::None => at = child,
+                _ => break,
             }
-            chain.push(child);
-            at = child;
+            chain.push(at);
         }
         chain
     }
@@ -199,7 +185,7 @@ impl Fold<'_> {
                 && self.is_stranger(end)
                 && !chain.iter().any(|c| self.role(*c) == Role::Launcher)
                 // `watch.sh` with its `inotifywait`.
-                && !(self.first[end] == NONE && chain.iter().any(|c| self.nodes[*c].homemade)) =>
+                && !(self.children[end].is_empty() && chain.iter().any(|c| self.nodes[*c].homemade)) =>
             {
                 self.place_children(end, Above::default());
             }
@@ -239,8 +225,7 @@ impl Fold<'_> {
                 continue;
             }
             members.push(i);
-            let children = self.children(i);
-            open.extend(children.into_iter().rev());
+            open.extend(self.children[i].iter().rev());
         }
 
         match self.lead(root, &members, above, !elsewhere.is_empty()) {
@@ -302,18 +287,18 @@ impl Fold<'_> {
     /// name is that of the server on the lowest port, because that is the port
     /// shown next to the name.
     fn lead(&self, root: usize, members: &[usize], above: Above, has_more: bool) -> Option<usize> {
-        let find =
-            |roles: &[Role]| members.iter().copied().filter(|m| roles.contains(&self.role(*m))).collect::<Vec<_>>();
+        let of = |role: Role| members.iter().copied().filter(move |m| self.role(*m) == role);
+        let by_hand = above.host.is_none() || above.shell;
         // A runner turns whatever it runs into a dev thing. A package manager
         // does too, except that agents run all sorts of small things with them.
-        let runs = !find(&[Role::Runner]).is_empty() || (above.host.is_none() && !find(&[Role::Launcher]).is_empty());
-        let runs = runs && (above.host.is_none() || above.shell);
+        let has = |role: Role| of(role).next().is_some();
+        let runs = by_hand && (has(Role::Runner) || (above.host.is_none() && has(Role::Launcher)));
 
         let telling = |i: usize| match self.role(i) {
             Role::Tool | Role::Lsp | Role::Mcp => true,
             Role::Program | Role::Unknown => {
                 let node = &self.nodes[i];
-                node.port.is_some() && (node.in_project || runs) && (above.host.is_none() || above.shell)
+                node.port.is_some() && (node.in_project || runs) && by_hand
             }
             _ => false,
         };
@@ -333,27 +318,14 @@ impl Fold<'_> {
 
         if runs && !has_more {
             // `npm run worker` is "worker.js"; `make` running gcc is "make".
-            let below = find(&[Role::Program]).first().copied();
-            return below.or_else(|| find(&[Role::Runner]).pop()).or_else(|| find(&[Role::Launcher]).first().copied());
+            return of(Role::Program).next().or(of(Role::Runner).next_back()).or(of(Role::Launcher).next());
         }
         // Whoever it worked for is gone.
         self.chain(root).last().copied().filter(|end| self.role(*end) == Role::Helper && above.host.is_none())
     }
 
     fn is_below(&self, i: usize, others: &[usize]) -> bool {
-        let mut at = i;
-        for _ in 0..self.nodes.len() {
-            match self.nodes.binary_search_by_key(&self.nodes[at].ppid, |n| n.pid) {
-                Ok(parent) if parent != at => {
-                    if others.contains(&parent) {
-                        return true;
-                    }
-                    at = parent;
-                }
-                _ => return false,
-            }
-        }
-        false
+        std::iter::successors(self.parents[i], |p| self.parents[*p]).any(|p| others.contains(&p))
     }
 }
 
