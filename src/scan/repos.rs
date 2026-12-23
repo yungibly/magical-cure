@@ -58,6 +58,8 @@ struct Places {
     /// Where cure keeps its own files.
     state: PathBuf,
     here: PathBuf,
+    /// For what is not meant to stay. Tests leave repos there by the hundred.
+    temp: Vec<PathBuf>,
 }
 
 impl Places {
@@ -65,7 +67,8 @@ impl Places {
         let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
         let home = folder("HOME").unwrap_or_default();
         let state = folder("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
-        Places { home, state: state.join("cure"), here: std::env::current_dir().unwrap_or_default() }
+        let temp = vec![canonical(&std::env::temp_dir()), "/tmp".into(), "/var/tmp".into()];
+        Places { home, state: state.join("cure"), here: std::env::current_dir().unwrap_or_default(), temp }
     }
 
     fn discover(&self, scope: &Scope, hints: &[PathBuf], found: &mut dyn FnMut(PathBuf)) {
@@ -90,7 +93,7 @@ impl Places {
             }
             Scope::Everywhere => {
                 let here = repo_at(&self.here);
-                if here.is_none() && !self.here.starts_with(&self.home) {
+                if here.is_none() && self.is_outside(&self.here) {
                     walk(&self.here, NEAR, &mut report);
                 }
                 let mut known: Vec<PathBuf> = here.into_iter().chain(hints.iter().filter_map(|h| repo_at(h))).collect();
@@ -112,13 +115,17 @@ impl Places {
     }
 
     /// The folder that a repo outside of the home folder is in: where one is,
-    /// there are others. Not if it is where everybody puts everything.
+    /// there are others.
     fn around<'a>(&self, id: &'a Path) -> Option<&'a Path> {
         let checkout = if id.ends_with(".git") { id.parent()? } else { id };
         let folder = checkout.parent()?;
-        let is_common = [&std::env::temp_dir(), Path::new("/tmp"), Path::new("/var/tmp")].contains(&folder);
-        let is_inside = folder.iter().any(|name| name == ".git") || folder.starts_with(&self.home);
-        (!is_common && !is_inside).then_some(folder)
+        let is_inside = folder.iter().any(|name| name == ".git");
+        (!is_inside && self.is_outside(folder)).then_some(folder)
+    }
+
+    /// Outside of the home folder, and not among what is not meant to stay.
+    fn is_outside(&self, folder: &Path) -> bool {
+        !folder.starts_with(&self.home) && !self.temp.iter().any(|t| folder.starts_with(t))
     }
 
     fn remembered(&self) -> Vec<PathBuf> {
@@ -273,7 +280,7 @@ mod tests {
     use super::*;
 
     fn places(kit: &Kit) -> Places {
-        Places { home: kit.dir.join("home"), state: kit.dir.join("state/cure"), here: kit.dir.join("home") }
+        Places { home: kit.dir.join("home"), state: kit.dir.join("state/cure"), here: kit.dir.join("home"), temp: vec![kit.dir.join("temp")] }
     }
 
     fn repo(kit: &Kit, path: &str) -> PathBuf {
@@ -305,14 +312,15 @@ mod tests {
         let neighbour = repo(&kit, "elsewhere/neighbour");
         write(&kit.dir, "home/.claude.json", &format!("{{\"projects\":{{\"{}/elsewhere/agent\":{{}}}}}}", kit.dir.display()));
         fs::create_dir_all(kit.dir.join("elsewhere/running/src")).unwrap();
+        let (test, _) = (repo(&kit, "temp/test"), repo(&kit, "temp/other-test"));
         let far = repo(&kit, "large/disk/far");
         for (to, name) in [("large", "home/link"), ("large", "home/a/link"), ("home/a", "home/loop"), ("", "home/up")] {
             std::os::unix::fs::symlink(kit.dir.join(to), kit.dir.join(name)).unwrap();
         }
 
         let places = places(&kit);
-        let hints = [kit.dir.join("elsewhere/running/src"), kit.dir.join("elsewhere/running")];
-        assert_eq!(found(&places, Scope::Everywhere, &hints), [&running, &agent, &neighbour, &bare, &near, &far, &deep].map(Clone::clone));
+        let hints = ["elsewhere/running/src", "elsewhere/running", "temp/test"].map(|p| kit.dir.join(p));
+        assert_eq!(found(&places, Scope::Everywhere, &hints), [&running, &test, &agent, &neighbour, &bare, &near, &far, &deep].map(Clone::clone));
 
         // Remembered without the hint, forgotten once it is gone.
         places.remember(&[running.clone(), near.clone()]).unwrap();
@@ -323,7 +331,7 @@ mod tests {
         assert_eq!(places.remembered(), [deep, near]);
 
         // A folder of projects somewhere else.
-        let there = Places { home: places.home.clone(), state: places.state.clone(), here: kit.dir.join("elsewhere") };
+        let there = Places { here: kit.dir.join("elsewhere"), ..self::places(&kit) };
         assert_eq!(found(&there, Scope::Everywhere, &[])[..2], [agent, neighbour]);
         write(&places.state, "repos.json", "not json");
         assert!(places.remembered().is_empty());
