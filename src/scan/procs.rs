@@ -374,10 +374,7 @@ impl Sampler {
         if !is_adopted && (in_a_shell || !hints.by_agent) {
             return Parent::Somebody;
         }
-        if hints.service == Some(root.pid)
-            || slice == Slice::Service
-            || self.known[&self.table[draft.lead].pid].class.role == Role::Daemon
-        {
+        if hints.service == Some(root.pid) || slice == Slice::Service || draft.kind == Kind::Service {
             return Parent::Service;
         }
         // The shell it was started from is still open, or it holds a terminal of

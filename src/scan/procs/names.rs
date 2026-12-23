@@ -18,8 +18,6 @@ pub enum Role {
     Mcp,
     /// A tool people know by name: vite, pytest.
     Tool,
-    /// The same, but it goes on in the background by design: postgres, sccache.
-    Daemon,
     /// Starts another program again and again, or several at once: nodemon,
     /// turbo, make. Gives its name only if nothing below it has a better one.
     Runner,
@@ -524,8 +522,8 @@ fn java(rest: &[&str]) -> Class {
     let what = jar.copied().or(main.map(|(class, _)| class)).unwrap_or("java");
     let all = |s: &str| rest.iter().any(|a| a.contains(s));
     match what {
-        w if w.ends_with("GradleDaemon") => class(Role::Daemon, Kind::Service, "gradle daemon"),
-        w if w.ends_with("KotlinCompileDaemon") => class(Role::Daemon, Kind::Service, "kotlin daemon"),
+        w if w.ends_with("GradleDaemon") => class(Role::Tool, Kind::Service, "gradle daemon"),
+        w if w.ends_with("KotlinCompileDaemon") => class(Role::Tool, Kind::Service, "kotlin daemon"),
         w if w.ends_with("GradleWrapperMain") || w.ends_with("gradle-wrapper.jar") || w.ends_with("GradleMain") => {
             class(Role::Runner, Kind::Build, "gradle")
         }
@@ -534,9 +532,9 @@ fn java(rest: &[&str]) -> Class {
         w if w.starts_with("com.intellij") || w.starts_with("com.jetbrains") => {
             class(Role::Editor, Kind::Editor, "idea")
         }
-        w if w.contains("kafka.Kafka") => class(Role::Daemon, Kind::Service, "kafka"),
-        w if w.contains("elasticsearch") => class(Role::Daemon, Kind::Service, "elasticsearch"),
-        w if w.contains("DynamoDBLocal") => class(Role::Daemon, Kind::Service, "dynamodb"),
+        w if w.contains("kafka.Kafka") => class(Role::Tool, Kind::Service, "kafka"),
+        w if w.contains("elasticsearch") => class(Role::Tool, Kind::Service, "elasticsearch"),
+        w if w.contains("DynamoDBLocal") => class(Role::Tool, Kind::Service, "dynamodb"),
         w if w.contains("sbt-launch") || all("sbt.launcher") => class(Role::Runner, Kind::Build, "sbt"),
         w if w.contains("kotlin-language-server") => class(Role::Lsp, Kind::Lsp, "kotlin-language-server"),
         w if w.starts_with("scala.meta.metals") => class(Role::Lsp, Kind::Lsp, "metals"),
@@ -556,8 +554,8 @@ fn dotnet(rest: &[&str]) -> Class {
         Some(("exec", after)) => dotnet(after),
         Some((path, _)) if path.ends_with(".dll") => match file_name(path).trim_end_matches(".dll") {
             // Both stay around after a build to make the next one faster.
-            "MSBuild" => class(Role::Daemon, Kind::Build, "msbuild"),
-            "VBCSCompiler" => class(Role::Daemon, Kind::Build, "roslyn compiler"),
+            "MSBuild" => class(Role::Tool, Kind::Build, "msbuild"),
+            "VBCSCompiler" => class(Role::Tool, Kind::Build, "roslyn compiler"),
             "OmniSharp" => class(Role::Lsp, Kind::Lsp, "omnisharp"),
             "Microsoft.CodeAnalysis.LanguageServer" => class(Role::Lsp, Kind::Lsp, "roslyn"),
             name => class(Role::Program, Kind::Other, name.to_string()),
@@ -576,7 +574,7 @@ fn erlang(rest: &[&str]) -> Class {
             class(Role::Lsp, Kind::Lsp, "elixir-ls")
         }
         _ if mentions("erlang_ls") => class(Role::Lsp, Kind::Lsp, "erlang-ls"),
-        _ if mentions("rabbit") => class(Role::Daemon, Kind::Service, "rabbitmq"),
+        _ if mentions("rabbit") => class(Role::Tool, Kind::Service, "rabbitmq"),
         _ if has("mix") && has("test") => class(Role::Tool, Kind::Test, "mix test"),
         _ if has("mix") => class(Role::Program, Kind::Other, "mix"),
         _ => nameless("erlang"),
@@ -620,8 +618,8 @@ fn by_script(path: &str, rest: &[&str]) -> Class {
     if let Some(label) = find(AGENTS, &lower).filter(|_| !has_script_ending(file)) {
         return agent_class(label, rest);
     }
-    if parts.windows(3).any(|w| w == ["nx", "src", "daemon"]) {
-        return class(Role::Daemon, Kind::Build, "nx daemon");
+    if parts.contains(&"nx") && parts.windows(2).any(|w| w == ["src", "daemon"]) {
+        return class(Role::Tool, Kind::Build, "nx daemon");
     }
     if parts.iter().any(|p| matches!(*p, ".vscode-server" | ".cursor-server" | ".windsurf-server" | ".vscode-remote"))
         && !parts.contains(&"extensions")
@@ -808,8 +806,10 @@ const TOOLS: &[(Role, Kind, &str)] = &[
         tsc: tsc tsgo vue-tsc
         tailwind: tailwindcss tailwind
         flutter: dart flutter
+        buck2: buck2d
         webpack: webpack webpack-cli
-        rspack esbuild rollup tsup tsdown swc sass postcss gulp grunt graphql-codegen eslint prettier mypy zig ruff biome"),
+        rspack esbuild rollup tsup tsdown swc sass postcss gulp grunt graphql-codegen eslint prettier mypy zig ruff biome
+        eslint_d prettierd"),
     (Role::Helper, Kind::Build, "
         compiler: rustc rustdoc cc cc1 cc1plus collect2 ld lld ld.lld rust-lld mold as gcc g++ c++ clang clang++ \
         clang-driver clippy-driver"),
@@ -826,7 +826,7 @@ const TOOLS: &[(Role, Kind, &str)] = &[
         eslint: eslintserver
         gopls pylsp clangd ccls zls nil nixd jdtls solargraph ruby-lsp omnisharp tinymist texlab marksman terraform-ls
         elixir-ls ocamllsp sourcekit-lsp docker-langserver"),
-    (Role::Daemon, Kind::Service, "
+    (Role::Tool, Kind::Service, "
         postgres: postgres postmaster
         mysql: mysqld mariadbd
         redis: redis-server
@@ -840,9 +840,8 @@ const TOOLS: &[(Role, Kind, &str)] = &[
         docker: docker podman dockerd containerd buildkitd com.docker.backend
         docker compose: docker-compose podman-compose
         colima: colima limactl
-        buck2: buck2d
         php-fpm memcached minio etcd meilisearch qdrant temporal nginx traefik ollama llama-server sccache watchman
-        eslint_d prettierd adb"),
+        adb"),
 ];
 
 /// A tool people know by name. `rest` are the arguments after it.
@@ -855,8 +854,8 @@ fn tool(name: &str, rest: &[&str]) -> Option<Class> {
         ("go", "run") => (Role::Runner, Kind::Build, "go run"),
         ("go", "test") => (Role::Tool, Kind::Test, "go test"),
         ("go", "build" | "install" | "vet" | "generate") => (Role::Tool, Kind::Build, "go build"),
-        ("turbo", _) if rest.contains(&"daemon") => (Role::Daemon, Kind::Build, "turbo daemon"),
-        ("docker" | "podman", "compose") => (Role::Daemon, Kind::Service, "docker compose"),
+        ("turbo", _) if rest.contains(&"daemon") => (Role::Tool, Kind::Build, "turbo daemon"),
+        ("docker" | "podman", "compose") => (Role::Tool, Kind::Service, "docker compose"),
         ("webpack" | "webpack-cli", "serve" | "server") => (Role::Tool, Kind::Server, "webpack"),
         ("rspack", "serve" | "dev") => (Role::Tool, Kind::Server, "rspack"),
         ("esbuild", _) if has("--service") || has("--ping") => (Role::Helper, Kind::Build, "esbuild"),
@@ -973,7 +972,7 @@ mod tests {
         ] {
             let c = of(line);
             assert_eq!((c.label.as_ref(), c.kind), (label, kind), "{line}");
-            assert!(matches!(c.role, Role::Tool | Role::Lsp | Role::Daemon | Role::Program), "{line}: {:?}", c.role);
+            assert!(matches!(c.role, Role::Tool | Role::Lsp | Role::Program), "{line}: {:?}", c.role);
         }
     }
 
@@ -1128,8 +1127,9 @@ mod tests {
             ("/h/.cargo/bin/cargo-watch watch -x run", Role::Runner, "cargo watch"),
             ("cargo run --bin api", Role::Runner, "cargo run"),
             ("make dev", Role::Runner, "make"),
-            ("/w/node_modules/turbo-linux-64/bin/turbo --skip-infer daemon", Role::Daemon, "turbo daemon"),
-            ("node /w/node_modules/nx/src/daemon/server/start.js", Role::Daemon, "nx daemon"),
+            ("/w/node_modules/turbo-linux-64/bin/turbo --skip-infer daemon", Role::Tool, "turbo daemon"),
+            ("node /w/node_modules/nx/src/daemon/server/start.js", Role::Tool, "nx daemon"),
+            ("node /w/node_modules/nx/dist/src/daemon/server/start.js", Role::Tool, "nx daemon"),
         ] {
             let c = of(line);
             assert_eq!((c.role, c.label.as_ref()), (role, label), "{line}");

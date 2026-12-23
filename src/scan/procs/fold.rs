@@ -286,7 +286,7 @@ impl Fold<'_> {
         let runs = runs && (above.host.is_none() || above.shell);
 
         let telling = |i: usize| match self.role(i) {
-            Role::Tool | Role::Daemon | Role::Lsp | Role::Mcp => true,
+            Role::Tool | Role::Lsp | Role::Mcp => true,
             Role::Program | Role::Unknown => {
                 let node = &self.nodes[i];
                 node.port.is_some() && (node.in_project || runs) && (above.host.is_none() || above.shell)
