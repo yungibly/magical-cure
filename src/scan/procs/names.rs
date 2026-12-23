@@ -800,8 +800,8 @@ const TOOLS: &[(Role, Kind, &str)] = &[
         basedpyright: basedpyright basedpyright-langserver
         svelte: svelteserver
         eslint: eslintserver
-        gopls pylsp clangd ccls zls nil nixd jdtls solargraph ruby-lsp omnisharp tinymist texlab marksman terraform-ls
-        elixir-ls ocamllsp sourcekit-lsp docker-langserver"),
+        gopls pylsp clangd ccls zls nil nixd jdtls solargraph omnisharp tinymist texlab marksman terraform-ls elixir-ls
+        ocamllsp"),
     (Role::Tool, Kind::Service, "
         postgres: postgres postmaster
         mysql: mysqld mariadbd
