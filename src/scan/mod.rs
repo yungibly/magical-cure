@@ -17,7 +17,7 @@ pub mod repos;
 #[cfg(test)]
 mod tests;
 
-pub use command::version as git_version;
+pub use command::{forget_caller, version as git_version};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;

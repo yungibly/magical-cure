@@ -6,7 +6,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
@@ -19,6 +19,19 @@ use std::time::{Duration, Instant};
 /// No single question to git should take longer than this, even in a huge
 /// checkout that is not in the cache yet.
 const LONGEST: Duration = Duration::from_secs(20);
+
+/// cure may itself have been started by git (a hook, an alias), which tells its
+/// children which repo and index they are about. Not ours: only variables that say
+/// where git finds its settings and its programs stay.
+pub fn forget_caller(command: &mut Command) {
+    const STAY: [&str; 5] =
+        ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_EXEC_PATH", "GIT_PAGER"];
+    for (name, _) in std::env::vars_os() {
+        if name.as_bytes().starts_with(b"GIT_") && !STAY.iter().any(|stays| name == *stays) {
+            command.env_remove(name);
+        }
+    }
+}
 
 /// A place to run git in.
 #[derive(Clone, Debug)]
@@ -101,44 +114,23 @@ impl Git {
 
     /// What git printed, if it succeeded.
     pub fn read<S: AsRef<OsStr>>(&self, args: impl IntoIterator<Item = S>) -> Answer<Vec<u8>> {
-        self.run(args, b"").and_then(|(code, out, err)| match code {
-            0 => Ok(out),
-            _ => Err(complaint(&err)),
-        })
+        self.ask(args, b"")
     }
 
     /// Like `read`, with something to read on its standard input.
     pub fn ask<S: AsRef<OsStr>>(&self, args: impl IntoIterator<Item = S>, input: &[u8]) -> Answer<Vec<u8>> {
-        self.run(args, input).and_then(|(code, out, err)| match code {
-            0 => Ok(out),
-            _ => Err(complaint(&err)),
-        })
+        self.run(args, input, &[0])
     }
 
-    /// Exit code, output and errors.
-    pub fn run<S: AsRef<OsStr>>(
-        &self,
-        args: impl IntoIterator<Item = S>,
-        input: &[u8],
-    ) -> Answer<(i32, Vec<u8>, Vec<u8>)> {
+    /// Like `ask`, for a command that also ends with another of the codes in `fine`.
+    pub fn run<S: AsRef<OsStr>>(&self, args: impl IntoIterator<Item = S>, input: &[u8], fine: &[i32]) -> Answer<Vec<u8>> {
         let until = self.until.min(Instant::now() + LONGEST);
         if Instant::now() >= until {
             return Err(Trouble::too_slow());
         }
         let mut command = Command::new("git");
         command.current_dir(&self.dir).args(&self.options).args(args);
-        // cure may itself have been started by git (a hook, an alias), which then
-        // tells its children which repo and index they are about.
-        for (name, _) in std::env::vars_os() {
-            let bytes = name.as_bytes();
-            let about_settings = bytes.starts_with(b"GIT_CONFIG_GLOBAL")
-                || bytes.starts_with(b"GIT_CONFIG_SYSTEM")
-                || bytes.starts_with(b"GIT_CONFIG_NOSYSTEM")
-                || bytes == b"GIT_EXEC_PATH";
-            if bytes.starts_with(b"GIT_") && !about_settings {
-                command.env_remove(name);
-            }
-        }
+        forget_caller(&mut command);
         command.envs(self.env.iter().map(|(k, v)| (k, v)));
         command.stdin(match input {
             b"" => Stdio::null(),
@@ -153,7 +145,8 @@ impl Git {
             _ => Trouble(format!("git could not be started: {e}")),
         })?;
         match listen(&mut child, until) {
-            Some(answer) => Ok(answer),
+            Some((code, out, _)) if fine.contains(&code) => Ok(out),
+            Some((.., err)) => Err(complaint(&err)),
             None => {
                 // SAFETY: a plain signal to the group we made for this child, which
                 // has not been waited for, so the number cannot belong to anyone else.
@@ -168,9 +161,8 @@ impl Git {
 
 /// Read both outputs to their end and wait for the exit. None if time ran out.
 fn listen(child: &mut Child, until: Instant) -> Option<(i32, Vec<u8>, Vec<u8>)> {
-    let stdout: Option<Box<dyn Pipe>> = child.stdout.take().map(|p| Box::new(p) as _);
-    let stderr: Option<Box<dyn Pipe>> = child.stderr.take().map(|p| Box::new(p) as _);
-    let mut pipes = [(stdout, vec![]), (stderr, vec![])];
+    let pipes = [child.stdout.take().map(OwnedFd::from), child.stderr.take().map(OwnedFd::from)];
+    let mut pipes = pipes.map(|pipe| (pipe.map(File::from), vec![]));
     let mut buffer = vec![0u8; 64 * 1024];
     while pipes.iter().any(|(pipe, _)| pipe.is_some()) {
         let left = until.saturating_duration_since(Instant::now());
@@ -209,9 +201,6 @@ fn listen(child: &mut Child, until: Instant) -> Option<(i32, Vec<u8>, Vec<u8>)> 
         nap = (nap * 2).min(Duration::from_millis(5));
     }
 }
-
-trait Pipe: Read + AsRawFd {}
-impl<T: Read + AsRawFd> Pipe for T {}
 
 /// A file that exists only in memory. Unlike a pipe it takes any amount before
 /// git starts to read.
@@ -282,7 +271,7 @@ impl Drop for Scratch {
     }
 }
 
-pub fn complaint(err: &[u8]) -> Trouble {
+fn complaint(err: &[u8]) -> Trouble {
     let text = String::from_utf8_lossy(err);
     let line = text
         .lines()

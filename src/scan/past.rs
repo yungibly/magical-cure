@@ -16,13 +16,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 const LINE: usize = 10_000;
 /// Commits read by one git. Several run at a time.
 const STRETCH: usize = 250;
-/// Commits that are read for a branch that is looked at alone.
-const ALONE: usize = 500;
+/// Which commits to read: those on the direct line. What a merge brought, it did itself.
+pub const DIRECT: &[&str] = &["--first-parent", "-m"];
+/// The same for a branch that is looked at alone, so not for ever.
+const ALONE: &[&str] = &["--first-parent", "-m", "--max-count=500"];
+/// Those that are no merges, whichever way they came in.
+pub const SINGLE: &[&str] = &["--full-history", "--no-merges", "--max-count=500"];
 /// One line next to a change is all that git cares about. But among lines that look
 /// alike it is not certain which is the new one, so count a few more in.
 const CONTEXT: &str = "-U3";
 
-/// A commit on the direct line of the base.
+/// A commit of the base.
 pub struct Moment {
     /// What it led to.
     pub state: State,
@@ -39,6 +43,21 @@ struct Deed {
     seams: Vec<u64>,
     /// The file came or went, or there are no lines to compare.
     whole: bool,
+    /// What the changed places looked like before and after, a number each. It is the same
+    /// for the same change elsewhere in the file, and swapped if that is taken back.
+    looks: (u64, u64),
+}
+
+impl Deed {
+    /// Something in a changed place: it is gone with `-`, new with `+`, or stands around it.
+    fn see(&mut self, sign: u8, what: u64) {
+        if sign != b'+' {
+            self.looks.0 = hash(&(self.looks.0, what));
+        }
+        if sign != b'-' {
+            self.looks.1 = hash(&(self.looks.1, what));
+        }
+    }
 }
 
 /// What was read ahead for one base.
@@ -83,6 +102,14 @@ impl Moment {
         self.in_files(files).for_each(|d| all.add(&d.lines));
         all
     }
+
+    /// True if one of `theirs` (newest first) does the same and no later one undid it.
+    pub fn was_done_in(&self, theirs: &[Moment]) -> bool {
+        let same: Vec<_> = self.deeds.iter().map(|d| (&d.path, d.looks)).collect();
+        let undone: Vec<_> = self.deeds.iter().map(|d| (&d.path, (d.looks.1, d.looks.0))).collect();
+        let mut theirs = theirs.iter().map(|m| m.deeds.iter().map(|d| (&d.path, d.looks)).collect::<Vec<_>>());
+        theirs.find(|t| *t == same || *t == undone) == Some(same)
+    }
 }
 
 /// The seams a branch touches.
@@ -116,7 +143,7 @@ impl Bench {
         let end = forks.iter().filter_map(|f| places.get(*f)).max().copied().unwrap_or(0);
         let paths: Vec<&[u8]> = files.iter().copied().collect();
         let starts: Vec<usize> = (0..end).step_by(STRETCH).collect();
-        let stretches = each(&starts, |start| self.moments(line[(start + STRETCH).min(end)], line[*start], &paths, STRETCH, &Names::new()));
+        let stretches = each(&starts, |start| self.moments(DIRECT, line[(start + STRETCH).min(end)], line[*start], &paths, &Names::new()));
         let mut moments = vec![];
         for stretch in stretches {
             for mut moment in stretch? {
@@ -137,13 +164,13 @@ impl Bench {
             let since = ahead.moments.iter().take_while(|m| m.place < place);
             return Ok(since.filter(|m| m.in_files(files).next().is_some()).cloned().collect());
         }
-        Ok(self.moments(fork, &base.commit, files, ALONE, &Names::new())?.into_iter().map(Arc::new).collect())
+        Ok(self.moments(ALONE, fork, &base.commit, files, &Names::new())?.into_iter().map(Arc::new).collect())
     }
 
-    pub fn moments(&self, fork: &str, base: &str, files: &[&[u8]], most: usize, first_names: &Names) -> Answer<Vec<Moment>> {
-        let count = format!("--max-count={}", most.min(i32::MAX as usize));
-        let args = ["log", "--first-parent", "-m", "-p", CONTEXT, "--full-index", "--no-renames", "--format=tformat:commit %H %T"];
-        let out = self.git.ask(args.into_iter().chain([count.as_str(), "--stdin"]), &range(fork, base, files))?;
+    /// What these commits between `fork` and `base` did to any of `files`, newest first.
+    pub fn moments(&self, which: &[&str], fork: &str, base: &str, files: &[&[u8]], first_names: &Names) -> Answer<Vec<Moment>> {
+        let args = ["log", "-p", CONTEXT, "--full-index", "--no-renames", "--format=tformat:commit %H %T", "--stdin"];
+        let out = self.git.ask(args.iter().chain(which), &range(fork, base, files))?;
         Ok(read(&out, first_names))
     }
 
@@ -164,21 +191,26 @@ fn seam(before: u64, after: u64) -> u64 {
 const EDGE: u64 = 1;
 
 /// A changed place with a few lines around it.
-#[derive(Default)]
 struct Hunk {
     /// The lines before this one, as it was and as it is.
     before: Option<(u64, u64)>,
-    in_change: bool,
+    /// How the last line began.
+    sign: u8,
 }
 
 impl Hunk {
     fn line(&mut self, deed: &mut Deed, name: &[u8], sign: u8, line: &[u8]) {
         let this = hash(line);
-        self.in_change = sign != b' ';
+        if sign == b'\\' {
+            // No newline at the end of the file. This is about the line before.
+            return deed.see(self.sign, this);
+        }
+        deed.see(sign, this);
+        self.sign = sign;
         // One that starts with a change is at the start of the file.
         let (old, new) = match self.before {
             Some(before) => before,
-            None if self.in_change => (EDGE, EDGE),
+            None if sign != b' ' => (EDGE, EDGE),
             None => {
                 self.before = Some((this, this));
                 return;
@@ -203,7 +235,7 @@ impl Hunk {
     }
 
     fn end(self, deed: &mut Deed) {
-        if let (Some((old, new)), true) = (self.before, self.in_change) {
+        if let (Some((old, new)), true) = (self.before, self.sign != b' ') {
             deed.seams.extend([seam(old, EDGE), seam(new, EDGE)]);
         }
     }
@@ -211,10 +243,11 @@ impl Hunk {
 
 /// Reads `log -p --full-index --format='tformat:commit %H %T'` or a bare diff.
 /// `first_names`: count these files under the names they had at first.
-pub fn read(out: &[u8], first_names: &Names) -> Vec<Moment> {
+fn read(out: &[u8], first_names: &Names) -> Vec<Moment> {
     let mut found: Vec<Moment> = vec![];
     let new = |commit: String, tree: String| Moment { state: State { commit, tree }, place: 0, deeds: vec![] };
     let mut open: Option<Hunk> = None;
+    let mut name = vec![];
     let mut index: &[u8] = b"";
     for line in out.split(|b| *b == b'\n') {
         if !matches!(line.first(), Some(b' ' | b'-' | b'+' | b'\\')) {
@@ -231,30 +264,36 @@ pub fn read(out: &[u8], first_names: &Names) -> Vec<Moment> {
             if found.is_empty() {
                 found.push(new(String::new(), String::new()));
             }
-            let deed = Deed { path: file_name(names), lines: Lines::default(), seams: vec![], whole: false };
+            let path = file_name(names);
+            name = first_names.get(&path).unwrap_or(&path).clone();
+            let deed = Deed { path, lines: Lines::default(), seams: vec![], whole: false, looks: (0, 0) };
             found.last_mut().expect("not empty").deeds.push(deed);
         }
         let Some(deed) = found.last_mut().and_then(|m| m.deeds.last_mut()) else {
             continue;
         };
-        let name = first_names.get(&deed.path).unwrap_or(&deed.path).clone();
         if let Some(hunk) = &mut open {
-            // The backslash: no newline at the end of the file.
-            if line[0] != b'\\' {
-                hunk.line(deed, &name, line[0], &line[1..]);
-            }
+            hunk.line(deed, &name, line[0], &line[1..]);
         } else if line.starts_with(b"@@") {
-            open = Some(Hunk::default());
+            open = Some(Hunk { before: None, sign: b' ' });
+            deed.see(b' ', 0);
         } else if let Some(hashes) = line.strip_prefix(b"index ") {
             index = hashes.split(|b| *b == b' ').next().unwrap_or_default();
-        } else if [&b"new file"[..], b"deleted file", b"old mode"].iter().any(|what| line.starts_with(what)) {
+        } else if let Some(mode) = line.strip_prefix(b"old mode ").or(line.strip_prefix(b"deleted file mode ")) {
             deed.whole = true;
+            deed.see(b'-', hash(mode));
+        } else if let Some(mode) = line.strip_prefix(b"new mode ").or(line.strip_prefix(b"new file mode ")) {
+            deed.whole = true;
+            deed.see(b'+', hash(mode));
         } else if line.starts_with(b"Binary files ") {
             // No text to compare, but the hashes of the whole content.
             deed.whole = true;
             if let Some(middle) = index.windows(2).position(|w| w == b"..") {
-                deed.lines.take_out(hash(&(name.as_slice(), &index[..middle])));
-                deed.lines.put_in(hash(&(name.as_slice(), &index[middle + 2..])));
+                let (old, new) = (&index[..middle], &index[middle + 2..]);
+                deed.lines.take_out(hash(&(name.as_slice(), old)));
+                deed.lines.put_in(hash(&(name.as_slice(), new)));
+                deed.see(b'-', hash(old));
+                deed.see(b'+', hash(new));
             }
         }
     }

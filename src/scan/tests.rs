@@ -284,19 +284,6 @@ fn reverted_with_the_line_next_to_it_changed() {
     }
     assert_eq!(kit.landed("in-steps"), open(1));
 
-    // Under another name, and then the file went as well.
-    let kit = Kit::new();
-    kit.worktree_with_change("renamed");
-    kit.squash("renamed");
-    kit.git(&kit.shop, &["mv", "cart.txt", "basket.txt"]);
-    kit.commit(&kit.shop, "rename");
-    assert_eq!(kit.landed("renamed"), Landed::Squashed);
-    change(&kit.shop, "basket.txt", 10, "cart 10");
-    kit.commit(&kit.shop, "take it back");
-    kit.git(&kit.shop, &["rm", "-q", "basket.txt"]);
-    kit.commit(&kit.shop, "no more baskets");
-    assert_eq!(kit.landed("renamed"), open(1));
-
     // Working on what has landed is no revert, and neither is removing the file.
     let kit = Kit::new();
     kit.worktree_with_change("feature");
@@ -389,6 +376,10 @@ fn a_change_to_a_file_that_was_renamed_and_then_reverted() {
     change(&kit.shop, "basket.txt", 10, "cart 10");
     kit.commit(&kit.shop, "take it back");
     assert_eq!(kit.landed("feature"), open(1));
+    kit.git(&kit.shop, &["rm", "-q", "basket.txt"]);
+    kit.commit(&kit.shop, "no more baskets");
+    assert_eq!(kit.landed("feature"), open(1));
+    kit.git(&kit.shop, &["reset", "-q", "--hard", "HEAD~1"]);
     change(&kit.shop, "basket.txt", 10, "something else");
     kit.commit(&kit.shop, "and change it");
     assert_eq!(kit.landed("feature"), open(1));
@@ -1161,54 +1152,4 @@ fn what_we_inherit_does_not_matter() {
         .unwrap();
     let out = String::from_utf8_lossy(&again.stdout);
     assert!(again.status.success() && out.contains("2 passed"), "{out}");
-}
-
-/// For people: CURE_LOOK_AT=~/code/shop cargo test look_at -- --ignored --nocapture
-#[test]
-#[ignore]
-fn look_at() {
-    let scope = match std::env::var_os("CURE_LOOK_AT") {
-        Some(path) => super::repos::Scope::Only(vec![path.into()]),
-        None => super::repos::Scope::Everywhere,
-    };
-    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as Epoch;
-    let mut ids = vec![];
-    let start = std::time::Instant::now();
-    super::repos::discover(&scope, &[], &mut |id| ids.push(id));
-    println!("{} repos  ({:.2?})", ids.len(), start.elapsed());
-    for id in ids {
-        let start = std::time::Instant::now();
-        let Some((repo, worktrees)) = inspect(&id, now) else {
-            continue;
-        };
-        println!("\n{}  base {:?}  {}  ({:.2?})", repo.name, repo.base, id.display(), start.elapsed());
-        let all: Vec<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
-        for w in &worktrees {
-            println!(
-                "  {}  [{}]  {:?}  behind {}  touched {:.1}h ago{}{}{}{}",
-                w.name,
-                w.branch.as_deref().unwrap_or("-"),
-                w.landed,
-                w.behind,
-                (now - w.touched) as f64 / 3600.0,
-                if w.exists { "" } else { "  GONE" },
-                w.pinned.as_ref().map(|p| format!("  pinned: {p}")).unwrap_or_default(),
-                w.midway.as_ref().map(|m| format!("  midway: {m}")).unwrap_or_default(),
-                w.trouble.as_ref().map(|t| format!("  TROUBLE: {t}")).unwrap_or_default(),
-            );
-            w.commits.iter().for_each(|c| println!("      {} {}", &c.sha[..7], c.subject));
-            w.changes.iter().take(10).for_each(|c| println!("      {} {}", c.code, c.path));
-            if !w.local_files.is_empty() {
-                println!("      ignored, hand-made: {:?}", w.local_files);
-            }
-            let start = std::time::Instant::now();
-            let nested: Vec<PathBuf> = all.iter().filter(|p| **p != w.path && p.starts_with(&w.path)).cloned().collect();
-            let disk = super::disk::measure(&w.path, &nested);
-            let builds: Vec<String> = disk.builds.iter().map(|b| format!("{} {} MB", b.name, b.bytes >> 20)).collect();
-            println!("      {} MB  {builds:?}  ({:.0?})", disk.total >> 20, start.elapsed());
-        }
-        for b in &repo.branches {
-            println!("  branch {}  {:?}", b.name, b.landed);
-        }
-    }
 }

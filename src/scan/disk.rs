@@ -1,6 +1,6 @@
 //! How much room a checkout takes, and how much of it can be built again.
 
-use super::command::{complaint, Answer, Git, Scratch};
+use super::command::{Answer, Git, Scratch};
 use super::{each, holds_home, local::is_marked, nested::is_download};
 use crate::model::{BuildDir, Disk, Epoch, Machine};
 use std::collections::{HashMap, HashSet};
@@ -46,7 +46,7 @@ pub fn measure(checkout: &Path, nested: &[PathBuf]) -> Disk {
         root: checkout,
         device: root.dev(),
         nested: nested.iter().map(PathBuf::as_path).collect(),
-        todo: Mutex::new((vec![Folder { path: checkout.to_path_buf(), beside: vec![], build: None, foreign: false }], 0)),
+        todo: Mutex::new((vec![Folder { path: checkout.to_path_buf(), build: None, foreign: false }], 0)),
         more: Condvar::new(),
         builds: Mutex::new(vec![]),
         repos: Mutex::new(vec![]),
@@ -120,11 +120,8 @@ fn keep_certain(checkout: &Path, builds: &mut Vec<(Build, u64, Epoch)>, repos: &
         let list = ["ls-files", "-z", "--full-name", "--recurse-submodules", "--"].map(OsStr::new);
         let tracked = git.clone().env("GIT_LITERAL_PATHSPECS", "1").read(list.into_iter().chain(paths))?;
         let input: Vec<u8> = ours().flat_map(|p| [p.as_bytes(), b"\0"].concat()).collect();
-        let ignored = match git.run(["check-ignore", "-z", "--stdin"], &input)? {
-            // 1 if none of them is ignored.
-            (0 | 1, ignored, _) => ignored,
-            (_, _, err) => return Err(complaint(&err)),
-        };
+        // 1 if none of them is ignored.
+        let ignored = git.run(["check-ignore", "-z", "--stdin"], &input, &[0, 1])?;
         let ignored = ignored.split(|b| *b == 0).map(|p| PathBuf::from(OsStr::from_bytes(p))).collect();
         Ok((tracked, ignored))
     };
@@ -154,8 +151,6 @@ struct Walk<'a> {
 
 struct Folder {
     path: PathBuf,
-    /// Files next to it that tell what it is.
-    beside: Vec<OsString>,
     /// The build folder it is part of, and how deep in it.
     build: Option<(usize, usize)>,
     /// Part of another repo, about which this one knows nothing.
@@ -222,7 +217,7 @@ impl Walk<'_> {
 
         let mut build = folder.build;
         if build.is_none() && !is_root && !folder.foreign && !is_repo {
-            if let Some(certain) = is_build(&folder, &has) {
+            if let Some(certain) = is_build(&folder.path, &has) {
                 let mut builds = self.builds.lock().unwrap();
                 builds.push(Build { path: folder.path.clone(), certain, spoiled: false });
                 build = Some((builds.len() - 1, 0));
@@ -239,8 +234,6 @@ impl Walk<'_> {
             self.repos.lock().unwrap().push(folder.path.clone());
         }
 
-        let known: Vec<&str> = BUILDS_BESIDE.iter().flat_map(|(_, files)| files.iter().copied()).collect();
-        let beside: Vec<OsString> = entries.iter().filter(|(n, _)| known.iter().any(|k| n == k)).map(|(n, _)| n.clone()).collect();
         let mut inner = vec![];
         for (name, meta) in &entries {
             let bytes = meta.blocks() * 512;
@@ -257,7 +250,6 @@ impl Walk<'_> {
                 }
                 inner.push(Folder {
                     path,
-                    beside: beside.clone(),
                     build: build.map(|(b, depth)| (b, depth + 1)),
                     // What git keeps for itself is not up for judgement either.
                     foreign: folder.foreign || is_repo || name == ".git",
@@ -280,10 +272,12 @@ impl Walk<'_> {
 }
 
 /// Some(true) if this folder can be built again, Some(false) if so when git ignores it.
-fn is_build(folder: &Folder, has: &dyn Fn(&str) -> bool) -> Option<bool> {
-    let name = folder.path.file_name()?.to_str()?;
-    let beside = BUILDS_BESIDE.iter().any(|(n, files)| *n == name && folder.beside.iter().any(|b| files.iter().any(|f| b == f)));
-    if BUILDS.contains(&name) || beside || BUILDS_INSIDE.iter().any(|f| has(f)) && is_marked(&folder.path) {
+/// `has` knows what is in it, so that it need not be read again.
+fn is_build(folder: &Path, has: &dyn Fn(&str) -> bool) -> Option<bool> {
+    let name = folder.file_name()?.to_str()?;
+    let is_beside = |file: &&str| folder.with_file_name(file).symlink_metadata().is_ok();
+    let beside = BUILDS_BESIDE.iter().any(|(n, files)| *n == name && files.iter().any(is_beside));
+    if BUILDS.contains(&name) || beside || BUILDS_INSIDE.iter().any(|f| has(f)) && is_marked(folder) {
         return Some(true);
     }
     BUILDS_IF_IGNORED.contains(&name).then_some(false)

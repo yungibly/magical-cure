@@ -33,7 +33,7 @@ pub fn inspect(repo_id: &Path, now: Epoch) -> Option<(Repo, Vec<Worktree>)> {
         Err(trouble) => return Some(unreadable(repo_id, trouble)),
     };
     let all: Vec<&Record> = survey.records.iter().collect();
-    let (worktrees, branches) = survey.look(&all, true, now);
+    let (worktrees, branches) = survey.look(&Scratch::new(), &all, true, now);
     let mut repo = survey.repo;
     repo.branches = branches;
     Some((repo, worktrees))
@@ -58,7 +58,7 @@ pub fn inspect_worktree(repo: &Repo, path: &Path, now: Epoch) -> Option<Worktree
     };
     let path = canonical(path);
     let record = survey.records.iter().find(|r| r.path == path)?;
-    survey.look(&[record], false, now).0.pop()
+    survey.look(&Scratch::new(), &[record], false, now).0.pop()
 }
 
 fn is_git_dir(path: &Path) -> bool {
@@ -124,13 +124,9 @@ impl Survey {
         });
         let refs = refs.map_err(|_| Trouble("its branches could not be read".into()))??;
         let filters = filters.map_err(|_| Trouble("its settings could not be read".into()))??;
-        let mut list = list?;
-        if list.is_empty() {
-            return Err(Trouble("git lists no checkout for it".into()));
-        }
-
-        let first = list.remove(0);
-        let bare = first.bare;
+        let (bare, list) = list?;
+        let mut list = list.into_iter();
+        let first = list.next().ok_or_else(|| Trouble("git lists no checkout for it".into()))?;
         let main = match bare {
             true => id.to_path_buf(),
             // The main checkout of a submodule is somewhere else entirely, and git
@@ -140,12 +136,12 @@ impl Survey {
         };
         let mut records = vec![];
         if !bare && main != id {
-            records.push(Record { path: main.clone(), git_dir: Some(id.to_path_buf()), is_main: true, ..first.record });
+            records.push(Record { path: main.clone(), git_dir: Some(id.to_path_buf()), is_main: true, ..first });
         }
         let git_dirs = linked_git_dirs(id);
-        records.extend(list.into_iter().map(|entry| {
-            let path = canonical(&entry.path);
-            Record { git_dir: git_dirs.get(&path).cloned(), path, ..entry.record }
+        records.extend(list.map(|record| {
+            let path = canonical(&record.path);
+            Record { git_dir: git_dirs.get(&path).cloned(), path, ..record }
         }));
         for record in &mut records {
             if let Some((what, branch)) = record.git_dir.as_deref().and_then(midway) {
@@ -168,24 +164,20 @@ impl Survey {
     }
 
     /// Read `records`, and the branches that are not checked out if `branches`.
-    fn look(&self, records: &[&Record], branches: bool, now: Epoch) -> (Vec<Worktree>, Vec<Branch>) {
-        let scratch = Scratch::new();
+    fn look(&self, scratch: &Answer<Scratch>, records: &[&Record], branches: bool, now: Epoch) -> (Vec<Worktree>, Vec<Branch>) {
         let checked_out: HashSet<&str> = self.records.iter().filter_map(|r| r.branch.as_deref()).collect();
         let mut loose: Vec<_> = self.heads.iter().filter(|(name, ..)| branches && !checked_out.contains(name.as_str())).collect();
         loose.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
 
         let (verdicts, files) = std::thread::scope(|scope| {
-            let verdicts = scope.spawn(|| match &scratch {
-                Ok(scratch) => self.judge(scratch, records, &loose),
-                Err(trouble) => Verdicts { trouble: Some(trouble.clone()), ..Verdicts::default() },
+            let verdicts = scope.spawn(|| self.judge(scratch, records, &loose));
+            let files = each(records, |record| {
+                let broken = |trouble| Files { exists: true, trouble: Some(trouble), ..Files::default() };
+                self.read_files(record, scratch).unwrap_or_else(broken)
             });
-            let files = each(records, |record| match &scratch {
-                Ok(scratch) => self.read_files(record, scratch),
-                Err(trouble) => Files { trouble: Some(trouble.clone()), ..Files::default() },
-            });
-            let broken = || Verdicts { trouble: Some(Trouble("cure stumbled over its history".into())), ..Verdicts::default() };
-            (verdicts.join().unwrap_or_else(|_| broken()), files)
+            (verdicts.join().unwrap_or_else(|_| Err(Trouble("cure stumbled over its history".into()))), files)
         });
+        let verdicts = verdicts.unwrap_or_else(|trouble| Verdicts { trouble: Some(trouble), ..Verdicts::default() });
 
         let worktrees = records.iter().zip(files).map(|(record, files)| self.worktree(record, files, &verdicts, now)).collect();
         let branches = loose
@@ -198,15 +190,12 @@ impl Survey {
         (worktrees, branches)
     }
 
-    fn judge(&self, scratch: &Scratch, records: &[&Record], loose: &[&(String, String, Epoch)]) -> Verdicts {
+    fn judge(&self, scratch: &Answer<Scratch>, records: &[&Record], loose: &[&(String, String, Epoch)]) -> Answer<Verdicts> {
         let mut verdicts = Verdicts::default();
         let Some(sample) = self.bases.first() else {
-            return verdicts;
+            return Ok(verdicts);
         };
-        let bench = match Bench::new(&self.repo.id, scratch, sample, self.until) {
-            Ok(bench) => bench,
-            Err(trouble) => return Verdicts { trouble: Some(trouble), ..verdicts },
-        };
+        let bench = Bench::new(&self.repo.id, scratch.as_ref().map_err(Clone::clone)?, sample, self.until)?;
         // In the middle of a rebase the branch still has what is being rebased.
         let started = records.iter().filter(|r| r.midway.is_some()).filter_map(|r| self.tip(r.branch.as_deref()?));
         let mut heads: Vec<String> = records.iter().map(|r| r.head.clone()).chain(started.map(String::from)).collect();
@@ -227,7 +216,7 @@ impl Survey {
         if !merged.is_empty() {
             verdicts.base_line = bench.on_direct_line(&self.bases, &merged);
         }
-        verdicts
+        Ok(verdicts)
     }
 
     /// The commits that are only here come with it.
@@ -319,31 +308,27 @@ impl Survey {
 
     // ------------------------------------------------------------ one checkout
 
-    fn read_files(&self, record: &Record, scratch: &Scratch) -> Files {
-        let path = &record.path;
-        match path.symlink_metadata() {
+    fn read_files(&self, record: &Record, scratch: &Answer<Scratch>) -> Answer<Files> {
+        let root = &record.path;
+        match root.symlink_metadata() {
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-                return Files { unplugged: is_unplugged(path, Path::new("/")), ..Files::default() };
+                return Ok(Files { unplugged: is_unplugged(root, Path::new("/")), ..Files::default() });
             }
-            Err(e) => return Files::broken(Trouble(format!("its folder cannot be read: {e}"))),
+            Err(e) => return Err(Trouble(format!("its folder cannot be read: {e}"))),
         }
-        if !record.is_main && !is_link_to(&path.join(".git"), record.git_dir.as_deref()) {
-            return Files::broken(Trouble("its folder no longer belongs to this repo".into()));
+        if !record.is_main && !is_link_to(&root.join(".git"), record.git_dir.as_deref()) {
+            return Err(Trouble("its folder no longer belongs to this repo".into()));
         }
-        let git = Git::checkout(path, scratch, self.until);
-        self.read_status(record, &git, scratch).unwrap_or_else(Files::broken)
-    }
-
-    fn read_status(&self, record: &Record, git: &Git, scratch: &Scratch) -> Answer<Files> {
-        let root = &record.path;
+        let scratch = scratch.as_ref().map_err(Clone::clone)?;
+        let git = Git::checkout(root, scratch, self.until);
         let worktrees: Vec<PathBuf> = self.records.iter().map(|r| r.path.clone()).collect();
         if !record.is_main {
             let main = (!self.repo.bare).then_some(self.repo.main.as_path());
-            return unsaved(root, git, main, &worktrees, &self.filters, scratch);
+            return unsaved(root, &git, main, &worktrees, &self.filters, scratch);
         }
         // In a home folder everything is new.
-        let (mut changes, _) = status(git, !holds_home(root))?;
+        let (mut changes, _) = status(&git, !holds_home(root))?;
         changes.retain(|change| !worktrees.contains(&root.join(path_from(change.path.as_bytes()))));
         Ok(Files { exists: true, changes, ..Files::default() })
     }
@@ -391,12 +376,6 @@ pub(super) struct Files {
     pub trouble: Option<Trouble>,
 }
 
-impl Files {
-    fn broken(trouble: Trouble) -> Self {
-        Files { exists: true, trouble: Some(trouble), ..Files::default() }
-    }
-}
-
 /// Was this on a disk that is not connected? Then the folder where that belongs is empty
 /// or gone too: `/mnt/usb`, `/media/usb`, `/media/me/usb`, `/run/media/me/usb`.
 pub(super) fn is_unplugged(path: &Path, root: &Path) -> bool {
@@ -424,28 +403,28 @@ pub(super) fn unsaved(
         // Git looks into every folder, except into other checkouts.
         !(change.path.ends_with('/') && (worktrees.contains(&path) || is_download(&path, root)))
     });
-    let listed = git.read(["ls-files", "-s", "-v", "-z"])?;
-    let index = Index::parse(&listed);
-    let mut found = local::hand_made(root, &ignored, main, worktrees, &index.folders);
+    let index = git.read(["ls-files", "-s", "-v", "-z"])?;
+    let index = indexed(&index);
+    let mut found = local::hand_made(root, &ignored, main, worktrees, &folders_of(&index));
     let mut trouble = None;
     // A worktree has the settings of its repo, and rarely some of its own. Any
     // other repo in it has all of its own.
     let has_own = |dir: PathBuf| dir.join("config.worktree").exists() || dir.join("config").exists();
     let own = read_link_file(&root.join(".git")).is_none_or(has_own).then(|| filters::names(git)).transpose()?;
-    let mut altered = filters::altered(root, git, &listed, own.as_ref().unwrap_or(filters))?;
+    let mut altered = filters::altered(root, git, &index, own.as_ref().unwrap_or(filters))?;
     altered.retain(|path| !changes.iter().any(|c| Path::new(&c.path) == path) && !local::is_same_in(main, root, path));
     found.extend(altered);
     // Files git was told to stop looking at: it would never mention a change in them.
-    let hidden = index.hidden.into_iter().filter(|(path, _)| root.join(path).is_file()).collect::<Vec<_>>();
-    for (path, sha) in hidden {
+    let (repos, files): (Vec<_>, Vec<_>) = index.iter().partition(|f| f.mode == b"160000");
+    for Indexed { path, sha, .. } in files.into_iter().filter(|f| f.hidden && root.join(f.path).is_file()) {
         let now = git.read([OsStr::new("hash-object"), OsStr::new("--"), path.as_os_str()])?;
-        if now.trim_ascii() != sha.as_bytes() && !local::is_same_in(main, root, &path) && !found.contains(&path) {
-            found.push(path);
+        if now.trim_ascii() != *sha && !local::is_same_in(main, root, path) && !found.iter().any(|f| f == path) {
+            found.push(path.to_path_buf());
         }
     }
     // Submodules keep their own commits, and git only compares where they are with
     // where they should be. Nor does it say what they ignore.
-    for path in index.repos.iter().filter(|p| root.join(p).join(".git").exists()) {
+    for path in repos.into_iter().map(|f| f.path).filter(|p| root.join(p).join(".git").exists()) {
         let there = root.join(path);
         let link = there.join(".git");
         if has_own_commits(&read_link_file(&link).unwrap_or(link)) {
@@ -528,17 +507,14 @@ fn read_refs(git: &Git) -> Answer<Refs> {
 }
 
 impl Refs {
-    fn has(&self, branch: &str) -> bool {
-        self.heads.iter().any(|(name, ..)| name == branch)
-    }
-
     /// The branch that finished work ends up in.
     fn base(&self, id: &Path) -> String {
         if let Some(name) = self.defaults.get("origin").or_else(|| self.defaults.values().min()) {
             return name.clone();
         }
+        let here = |name: &str| self.heads.iter().any(|(head, ..)| head == name);
         let at_remote = |name: &str| self.remotes.keys().any(|r| r.ends_with(&format!("/{name}")));
-        if let Some(name) = USUAL_BASES.iter().find(|b| self.has(b)).or(USUAL_BASES.iter().find(|b| at_remote(b))) {
+        if let Some(name) = USUAL_BASES.iter().find(|b| here(b)).or(USUAL_BASES.iter().find(|b| at_remote(b))) {
             return name.to_string();
         }
         // An unusual name. Then it is what the main checkout is on.
@@ -569,40 +545,35 @@ impl Refs {
 
 // ------------------------------------------------------------------ worktrees
 
-struct Entry {
-    path: PathBuf,
-    bare: bool,
-    record: Record,
-}
-
-fn read_worktree_list(git: &Git) -> Answer<Vec<Entry>> {
+/// Is it a bare repo? And its checkouts, the main one (or the bare repo) first.
+fn read_worktree_list(git: &Git) -> Answer<(bool, Vec<Record>)> {
     let (separator, args) = match version() >= (2, 36) {
         true => (0, &["worktree", "list", "--porcelain", "-z"][..]),
         false => (b'\n', &["worktree", "list", "--porcelain"][..]),
     };
     let out = git.read(args)?;
-    let mut entries: Vec<Entry> = vec![];
+    let (mut bare, mut records) = (false, Vec::<Record>::new());
     for line in out.split(|b| *b == separator) {
         let mut parts = line.splitn(2, |b| *b == b' ');
         let (key, value) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
         if key == b"worktree" {
-            entries.push(Entry { path: path_from(value), bare: false, record: Record::default() });
+            records.push(Record { path: path_from(value), ..Record::default() });
             continue;
         }
-        let Some(entry) = entries.last_mut() else {
+        let Some(record) = records.last_mut() else {
             continue;
         };
         let value = String::from_utf8_lossy(value).into_owned();
         match key {
             // All zeros: there is no commit yet.
-            b"HEAD" if value.bytes().any(|b| b != b'0') => entry.record.head = value,
-            b"branch" => entry.record.branch = Some(value.strip_prefix("refs/heads/").unwrap_or(&value).to_string()),
-            b"bare" => entry.bare = true,
-            b"locked" => entry.record.pinned = Some(value),
+            b"HEAD" if value.bytes().any(|b| b != b'0') => record.head = value,
+            b"branch" => record.branch = Some(value.strip_prefix("refs/heads/").unwrap_or(&value).to_string()),
+            b"bare" => bare = true,
+            b"locked" => record.pinned = Some(value),
             _ => {}
         }
     }
-    Ok(entries)
+    Ok((bare, records))
 }
 
 /// Path of each linked worktree -> its git dir.
@@ -648,76 +619,57 @@ fn worktree_setting(git: &Git, id: &Path) -> Option<PathBuf> {
 
 /// What git is in the middle of, and on which branch it started.
 pub(super) fn midway(git_dir: &Path) -> Option<(String, Option<String>)> {
-    let has = |name: &str| git_dir.join(name).exists();
-    let branch = |file: &str| {
-        let name = fs::read_to_string(git_dir.join(file)).ok()?;
-        let name = name.trim();
-        Some(name.strip_prefix("refs/heads/").unwrap_or(name).to_string()).filter(|n| n != "detached HEAD")
-    };
-    let (what, branch) = if has("rebase-merge") {
-        ("rebase", branch("rebase-merge/head-name"))
-    } else if has("rebase-apply/applying") {
-        ("am", None)
-    } else if has("rebase-apply") {
-        ("rebase", branch("rebase-apply/head-name"))
-    } else if has("MERGE_HEAD") {
-        ("merge", None)
-    } else if has("CHERRY_PICK_HEAD") {
-        ("cherry-pick", None)
-    } else if has("REVERT_HEAD") {
-        ("revert", None)
-    } else if has("sequencer") {
+    // What is there then, what it is, and the file with the branch.
+    const SIGNS: &[(&str, &str, &str)] = &[
+        ("rebase-merge", "rebase", "rebase-merge/head-name"),
+        ("rebase-apply/applying", "am", ""),
+        ("rebase-apply", "rebase", "rebase-apply/head-name"),
+        ("MERGE_HEAD", "merge", ""),
+        ("CHERRY_PICK_HEAD", "cherry-pick", ""),
+        ("REVERT_HEAD", "revert", ""),
         // Between two of several.
-        ("cherry-pick", None)
-    } else if has("BISECT_LOG") {
-        ("bisect", branch("BISECT_START"))
-    } else {
-        return None;
-    };
-    Some((what.into(), branch))
+        ("sequencer", "cherry-pick", ""),
+        ("BISECT_LOG", "bisect", "BISECT_START"),
+    ];
+    let (_, what, file) = SIGNS.iter().find(|(sign, ..)| git_dir.join(sign).exists())?;
+    let name = fs::read_to_string(git_dir.join(file)).unwrap_or_default();
+    let name = name.trim();
+    let branch = name.strip_prefix("refs/heads/").unwrap_or(name);
+    Some((what.to_string(), Some(branch.to_string()).filter(|b| !b.is_empty() && b != "detached HEAD")))
 }
 
-/// What the index has to say that `git status` does not.
-struct Index<'a> {
-    /// Files git was told not to look at (`skip-worktree`, `assume-unchanged`), with their hash.
-    hidden: Vec<(PathBuf, String)>,
-    /// Submodules, and clones that were added by accident.
-    repos: Vec<PathBuf>,
-    /// All folders that something is in, `.gitkeep` and the like aside.
-    folders: HashSet<&'a Path>,
+/// A file as the index has it.
+pub(super) struct Indexed<'a> {
+    pub path: &'a Path,
+    pub mode: &'a [u8],
+    pub sha: &'a [u8],
+    /// Git was told not to look at it: `skip-worktree`, `assume-unchanged`.
+    hidden: bool,
 }
 
-impl<'a> Index<'a> {
-    /// Reads `ls-files -s -v -z`: `H 100644 HASH 0<tab>PATH`.
-    fn parse(out: &'a [u8]) -> Self {
-        let mut index = Index { hidden: vec![], repos: vec![], folders: HashSet::new() };
-        for entry in out.split(|b| *b == 0).filter(|e| e.len() > 9) {
-            let is_hidden = entry[0] == b'S' || entry[0].is_ascii_lowercase();
-            let is_repo = entry[2..].starts_with(b"160000 ");
-            let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
-                continue;
-            };
-            let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
-            if path.file_name().is_some_and(|name| !name.as_bytes().starts_with(b".")) {
-                for folder in path.ancestors().skip(1) {
-                    if !index.folders.insert(folder) {
-                        break;
-                    }
-                }
-            }
-            if !is_hidden && !is_repo {
-                continue;
-            }
-            let path = path.to_path_buf();
-            if is_repo {
-                index.repos.push(path);
-            } else {
-                let sha = entry[9..tab].split(|b| *b == b' ').next().unwrap_or_default();
-                index.hidden.push((path, String::from_utf8_lossy(sha).into_owned()));
+/// Reads `ls-files -s -v -z`: `H 100644 HASH 0<tab>PATH`.
+fn indexed(out: &[u8]) -> Vec<Indexed<'_>> {
+    let files = out.split(|b| *b == 0).filter_map(|line| {
+        let tab = line.iter().position(|b| *b == b'\t')?;
+        let mut parts = line[..tab].split(|b| *b == b' ');
+        let (tag, mode, sha) = (parts.next()?, parts.next()?, parts.next()?);
+        let path = Path::new(OsStr::from_bytes(&line[tab + 1..]));
+        Some(Indexed { path, mode, sha, hidden: matches!(tag, b"S" | [b'a'..=b'z']) })
+    });
+    files.collect()
+}
+
+/// All folders that something is in, `.gitkeep` and the like aside.
+fn folders_of<'a>(index: &[Indexed<'a>]) -> HashSet<&'a Path> {
+    let mut folders = HashSet::new();
+    for file in index.iter().filter(|f| f.path.file_name().is_some_and(|name| !name.as_bytes().starts_with(b"."))) {
+        for folder in file.path.ancestors().skip(1) {
+            if !folders.insert(folder) {
+                break;
             }
         }
-        index
     }
+    folders
 }
 
 // ----------------------------------------------------------------- when, what
@@ -799,5 +751,25 @@ fn repo_name(main: &Path) -> String {
     match (name.starts_with('.'), main.parent()) {
         (true, Some(parent)) if parent.file_name().is_some() => file_name(parent),
         _ => name.strip_suffix(".git").unwrap_or(&name).to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{write, Kit};
+    use super::*;
+
+    #[test]
+    fn without_room_to_work_nothing_is_certain() {
+        let kit = Kit::new();
+        write(&kit.worktree("work"), "new.txt", "work");
+        fs::remove_dir_all(kit.worktree("gone")).unwrap();
+        let survey = Survey::read(&kit.shop.join(".git"), Instant::now() + PATIENCE).unwrap();
+        let all: Vec<&Record> = survey.records.iter().collect();
+        let no_room = Trouble("no room to work in /tmp".into());
+        for worktree in &survey.look(&Err(no_room.clone()), &all, true, kit.now()).0[1..] {
+            assert_eq!((&worktree.landed, worktree.trouble.as_ref()), (&Landed::Unknown, Some(&no_room.0)));
+            assert_eq!(worktree.exists, worktree.name == "work");
+        }
     }
 }

@@ -5,6 +5,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::scan::forget_caller;
+
 /// Everything in `worktree` that is not in `base`: commits, edits and new files.
 /// Err says why there was nothing to see.
 pub fn show_diff(worktree: &Path, base: &str) -> Result<(), String> {
@@ -45,9 +47,8 @@ fn everything_since(worktree: &Path, from: &str, scratch: &Path) -> io::Result<C
         let _ = std::fs::copy(real, &index);
     }
     let command = || {
-        let mut c = Command::new("git");
-        c.current_dir(worktree)
-            .env("GIT_INDEX_FILE", &index)
+        let mut c = git_in(worktree);
+        c.env("GIT_INDEX_FILE", &index)
             .env("GIT_OBJECT_DIRECTORY", scratch.join("objects"))
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects);
         c
@@ -58,8 +59,15 @@ fn everything_since(worktree: &Path, from: &str, scratch: &Path) -> io::Result<C
     Ok(show)
 }
 
+fn git_in(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    forget_caller(&mut command);
+    command.current_dir(dir);
+    command
+}
+
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").current_dir(dir).args(args).stderr(Stdio::null()).output().ok()?;
+    let out = git_in(dir).args(args).stderr(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !text.is_empty()).then_some(text)
 }

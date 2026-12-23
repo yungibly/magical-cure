@@ -6,6 +6,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::scan::forget_caller;
+
 /// Settings that would run somebody else's program, or have git write more than
 /// we asked for. What the user ignores (`core.excludesFile`) is left as it is.
 const SETTINGS: &[&str] = &[
@@ -19,16 +21,6 @@ const SETTINGS: &[&str] = &[
     "maintenance.auto=false",
 ];
 
-/// Variables that say where git finds its settings and itself. All others that
-/// begin with `GIT_` come from whoever started us (a hook, an agent) and are
-/// about their repository, not ours.
-const INHERITED: &[&str] = &[
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_NOSYSTEM",
-    "GIT_EXEC_PATH",
-];
-
 /// One git command, started in a certain folder.
 pub struct Git {
     command: Command,
@@ -39,12 +31,7 @@ impl Git {
     /// In a checkout; git finds the repository from there.
     pub fn at(dir: &Path) -> Git {
         let mut command = Command::new("git");
-        for (name, _) in std::env::vars_os() {
-            let ours = INHERITED.iter().any(|k| name == *k);
-            if name.as_bytes().starts_with(b"GIT_") && !ours {
-                command.env_remove(name);
-            }
-        }
+        forget_caller(&mut command);
         command
             .current_dir(dir)
             .env("LC_ALL", "C")

@@ -2,14 +2,12 @@
 //! It does so on our own bench, and the real repo stays as it is.
 
 use super::command::{version, Answer, Git, Scratch, Trouble};
+use super::past::DIRECT;
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::Instant;
 
-/// How many commits of the base branch we are willing to compare with one.
-const PATCHES: usize = 500;
 /// A binary file counts as much as this many lines.
 const BINARY: usize = 50;
 
@@ -49,11 +47,9 @@ impl Bench {
             std::fs::create_dir_all(dir.join("refs"))?;
             std::fs::write(dir.join("HEAD"), "ref: refs/heads/none\n")?;
             // What merges produce is thrown away soon: packing it would take longer than merging.
-            let settings = match sample.len() {
-                64 => "[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tquotePath = false\n\tlooseCompression = 0\n[extensions]\n\tobjectFormat = sha256\n",
-                _ => "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tquotePath = false\n\tlooseCompression = 0\n",
-            };
-            std::fs::write(dir.join("config"), settings)?;
+            let core = "[core]\n\tbare = true\n\tquotePath = false\n\tlooseCompression = 0\n\trepositoryformatversion = ";
+            let format = if sample.len() == 64 { "1\n[extensions]\n\tobjectFormat = sha256\n" } else { "0\n" };
+            std::fs::write(dir.join("config"), [core, format].concat())?;
             let objects = common.join("objects");
             std::fs::write(dir.join("objects/info/alternates"), quoted(objects.as_os_str().as_bytes()))?;
             // Where the history of a shallow clone ends.
@@ -71,10 +67,6 @@ impl Bench {
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_LITERAL_PATHSPECS", "1");
         Ok(Bench { git, merges: version() >= (2, 38), picks: version() >= (2, 40) })
-    }
-
-    pub fn is_late(&self) -> bool {
-        self.git.is_late()
     }
 
     /// How many commits the bases have that `head` has not.
@@ -102,11 +94,8 @@ impl Bench {
 
     /// The bases without those that are part of another one.
     pub fn independent(&self, bases: &[String]) -> Answer<Vec<String>> {
-        let mut bases = bases.to_vec();
-        bases.sort();
-        bases.dedup();
         if bases.len() < 2 {
-            return Ok(bases);
+            return Ok(bases.to_vec());
         }
         let args = ["merge-base", "--independent"].into_iter().chain(bases.iter().map(|b| b.as_str()));
         Ok(text(&self.git.read(args)?).lines().map(String::from).collect())
@@ -155,9 +144,6 @@ impl Bench {
     }
 
     pub fn trees(&self, commits: &[&str]) -> Answer<Vec<String>> {
-        if commits.is_empty() {
-            return Ok(vec![]);
-        }
         let input: String = commits.iter().map(|c| format!("{c}^{{tree}}\n")).collect();
         let out = self.git.ask(["cat-file", "--batch-check=%(objectname) %(objecttype)"], input.as_bytes())?;
         let trees: Vec<String> =
@@ -170,9 +156,6 @@ impl Bench {
 
     /// Merge each pair. With `parent`, only the one commit after it is merged.
     pub fn merge(&self, pairs: &[(&str, &str, Option<&str>)]) -> Answer<Vec<Merged>> {
-        if pairs.is_empty() {
-            return Ok(vec![]);
-        }
         if !self.picks {
             return pairs.iter().map(|(into, head, _)| self.merge_one(into, head)).collect();
         }
@@ -197,10 +180,8 @@ impl Bench {
 
     fn merge_one(&self, into: &str, head: &str) -> Answer<Merged> {
         let args = ["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", into, head];
-        let out = match self.git.run(args, b"")? {
-            (0 | 1, out, _) => out,
-            (_, _, err) => return Err(super::command::complaint(&err)),
-        };
+        // 1 if there are files at odds.
+        let out = self.git.run(args, b"", &[0, 1])?;
         let mut fields = out.split(|b| *b == 0).filter(|f| !f.is_empty());
         let tree = fields.next().map(text).ok_or_else(|| surprise("merge-tree"))?;
         Ok(Merged { tree, at_odds: fields.map(<[u8]>::to_vec).collect() })
@@ -208,9 +189,6 @@ impl Bench {
 
     /// What leads from one tree to the other, for each pair.
     pub fn differences(&self, trees: &[(&str, &str)]) -> Answer<Vec<Change>> {
-        if trees.is_empty() {
-            return Ok(vec![]);
-        }
         let input: String = trees.iter().map(|(a, b)| format!("{a} {b}\n")).collect();
         let args = ["diff-tree", "--stdin", "-r", "-z", "--raw", "--numstat", "--no-renames"];
         let changes = changes(&self.git.ask(args, input.as_bytes())?);
@@ -238,16 +216,6 @@ impl Bench {
         let args = ["log", "--first-parent", "-m", "--no-renames", "--diff-filter=A", "--name-only", "--format=", "-z", "--stdin"];
         let out = self.git.ask(args, &range(text(&common).trim(), &base.commit, files))?;
         Ok(out.split(|b| *b == 0).map(<[u8]>::to_vec).collect())
-    }
-
-    /// What each commit since `fork` that touches any of these files does, newest first.
-    pub fn patches(&self, base: &State, fork: &str, files: &[&[u8]]) -> Answer<Vec<Patch>> {
-        let count = format!("--max-count={PATCHES}");
-        let args = [
-            "log", "--full-history", "--no-merges", "-p", "--full-index", "--no-renames", "--format=tformat:commit",
-            &count, "--stdin",
-        ];
-        Ok(patches(&self.git.ask(args, &range(fork, &base.commit, files))?))
     }
 
     /// True if what came after `state` undid most of what a branch did (`ours`), which
@@ -284,7 +252,7 @@ impl Bench {
             return Ok(false);
         }
         let files: Vec<&[u8]> = files.iter().copied().chain(names.keys().map(|n| n.as_slice())).collect();
-        let later = self.moments(&state.commit, &base.commit, &files, usize::MAX, &names)?;
+        let later = self.moments(DIRECT, &state.commit, &base.commit, &files, &names)?;
         // The renaming itself takes everything out and puts it in again.
         let later: Vec<Lines> = later.iter().map(|m| Lines::together(&[m.lines(&files)])).collect();
         Ok(was_undone(&later))
@@ -312,11 +280,6 @@ impl Bench {
         let out = self.git.read(args)?;
         let fields: Vec<&[u8]> = out.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
         Ok(fields.chunks_exact(3).map(|f| (f[1].to_vec(), f[2].to_vec())).collect())
-    }
-
-    pub fn patch(&self, from: &str, to: &str) -> Answer<Option<Patch>> {
-        let out = self.git.read(["diff-tree", "-p", "--full-index", "--no-renames", from, to])?;
-        Ok(patches(&out).into_iter().next())
     }
 }
 
@@ -471,82 +434,6 @@ fn next_field<'a>(rest: &mut &'a [u8]) -> &'a [u8] {
     field
 }
 
-/// What a commit does, reduced to two numbers: what the changed places looked
-/// like before and after. The same change elsewhere in the file has the same
-/// numbers, and taking it back has them swapped.
-#[derive(Debug, PartialEq)]
-pub struct Patch {
-    before: u64,
-    after: u64,
-}
-
-impl Patch {
-    /// True if one of `theirs` (newest first) does the same and no later one undid it.
-    pub fn was_done_in(&self, theirs: &[Patch]) -> bool {
-        let undone = Patch { before: self.after, after: self.before };
-        theirs.iter().find(|t| *t == self || **t == undone) == Some(self)
-    }
-}
-
-/// Reads `log -p --format=tformat:commit --full-index` or a bare diff.
-fn patches(out: &[u8]) -> Vec<Patch> {
-    let mut found: Vec<(DefaultHasher, DefaultHasher)> = vec![];
-    let mut is_new = true;
-    let mut in_hunk = false;
-    let mut last = b' ';
-    let mut index: Vec<u8> = vec![];
-    for line in out.split(|b| *b == b'\n') {
-        if line == b"commit" {
-            is_new = true;
-            continue;
-        }
-        if let Some(names) = line.strip_prefix(b"diff --git ") {
-            if is_new {
-                found.push((DefaultHasher::new(), DefaultHasher::new()));
-                is_new = false;
-            }
-            if let Some((before, after)) = found.last_mut() {
-                names.hash(before);
-                names.hash(after);
-            }
-            in_hunk = false;
-            continue;
-        }
-        let Some((before, after)) = found.last_mut() else {
-            continue;
-        };
-        if line.starts_with(b"@@ ") {
-            in_hunk = true;
-            "hunk".hash(before);
-            "hunk".hash(after);
-        } else if in_hunk && !line.is_empty() {
-            // `\ No newline at end of file` is about the line before it.
-            last = if line[0] == b'\\' { last } else { line[0] };
-            if last != b'+' {
-                line[1..].hash(before);
-            }
-            if last != b'-' {
-                line[1..].hash(after);
-            }
-        } else if let Some(mode) = line.strip_prefix(b"old mode ").or(line.strip_prefix(b"deleted file mode ")) {
-            mode.hash(before);
-        } else if let Some(mode) = line.strip_prefix(b"new mode ").or(line.strip_prefix(b"new file mode ")) {
-            mode.hash(after);
-        } else if let Some(hashes) = line.strip_prefix(b"index ") {
-            index = hashes.to_vec();
-        } else if line.starts_with(b"Binary files ") {
-            // No text to compare, but the hashes of the whole content.
-            let both = text(&index);
-            let both = both.split(' ').next().unwrap_or_default();
-            if let Some((old, new)) = both.split_once("..") {
-                old.hash(before);
-                new.hash(after);
-            }
-        }
-    }
-    found.into_iter().map(|(before, after)| Patch { before: before.finish(), after: after.finish() }).collect()
-}
-
 /// The input for `log --stdin`: from `fork` to `base`, only what touches `files`.
 pub(super) fn range(fork: &str, base: &str, files: &[&[u8]]) -> Vec<u8> {
     let mut input = format!("{base}\n^{fork}\n").into_bytes();
@@ -561,11 +448,8 @@ pub(super) fn range(fork: &str, base: &str, files: &[&[u8]]) -> Vec<u8> {
     input
 }
 
-/// A path as `info/alternates` wants it.
+/// A path as `info/alternates` wants it, whatever is in it.
 fn quoted(path: &[u8]) -> Vec<u8> {
-    if !path.contains(&b'\n') && !path.starts_with(b"\"") && !path.starts_with(b"#") {
-        return [path, b"\n"].concat();
-    }
     let inner: Vec<u8> = path.iter().flat_map(|b| format!("\\{b:03o}").into_bytes()).collect();
     [b"\"", &inner[..], b"\"\n"].concat()
 }
