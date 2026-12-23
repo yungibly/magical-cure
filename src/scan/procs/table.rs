@@ -235,7 +235,8 @@ pub fn read(pid: u32, file: &str) -> Option<Vec<u8>> {
 }
 
 pub fn text(pid: u32, file: &str) -> Option<String> {
-    Some(String::from_utf8_lossy(&read(pid, file)?).into_owned())
+    // Making it lossy straight away would take several times as long.
+    Some(String::from_utf8(read(pid, file)?).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// Read for every process each time, so it is worth doing without the extra
