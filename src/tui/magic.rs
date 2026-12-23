@@ -90,6 +90,11 @@ impl Magic {
         now + CROSS + LETTER
     }
 
+    /// The list has moved: rows on their way out are no longer where they were.
+    pub fn forget_rows(&mut self) {
+        self.clearings.clear();
+    }
+
     /// The light of a whole sweep, from the middle of `area`. It waits until the
     /// last row is on its way out.
     pub fn finish(&mut self, area: Area, now: f64) {
