@@ -23,7 +23,7 @@ use std::process::{ChildStdin, ChildStdout, Stdio};
 
 /// A path in a record. Nearly always text; a name that is not UTF-8 is written
 /// as its bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(from = "Written", into = "Written")]
 pub struct Place(pub PathBuf);
 
@@ -52,7 +52,7 @@ impl From<Place> for Written {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     /// None if there was no commit yet.
     pub head: Option<String>,
@@ -153,7 +153,7 @@ impl Snapshot {
                 .run()?;
         }
         git().args(["read-tree", &self.staged]).run()?;
-        mark(path, "--skip-worktree", &self.sparse)?;
+        mark(git(), "--skip-worktree", &self.sparse)?;
         git().args(["checkout-index", "--all", "--quiet"]).run()?;
 
         for gone in &self.missing {
@@ -168,7 +168,7 @@ impl Snapshot {
         }
         others()?;
 
-        mark(path, "--skip-worktree", &self.skipped)?;
+        mark(git(), "--skip-worktree", &self.skipped)?;
         let announced: Vec<&Path> = self
             .announced
             .iter()
@@ -185,7 +185,7 @@ impl Snapshot {
         // So that the next `git status` need not read every file. Its exit code
         // only says whether there are changes.
         let _ = git().args(["update-index", "-q", "--refresh"]).run();
-        mark(path, "--assume-unchanged", &self.assumed)
+        mark(git(), "--assume-unchanged", &self.assumed)
     }
 }
 
@@ -216,31 +216,19 @@ fn take(of: &Subject, index: &Path, when: Epoch) -> Result<(Snapshot, Vec<PathBu
             None => return Err(format!("it is on {full}, which is not a branch")),
         },
     };
-    let mut taken = Snapshot {
-        head,
-        branch,
-        staged: String::new(),
-        files: String::new(),
-        different: Vec::new(),
-        missing: Vec::new(),
-        announced: Vec::new(),
-        assumed: Vec::new(),
-        skipped: Vec::new(),
-        sparse: Vec::new(),
-        submodules: Vec::new(),
-    };
+    let mut taken = Snapshot { head, branch, ..Snapshot::default() };
 
+    let mut tree = git().args(["write-tree", "--missing-ok"]).line();
     if !of.exists {
         // What was staged is all there is, if it can still be read.
-        let tree = git().args(["write-tree", "--missing-ok"]).line();
-        let tree = tree.or_else(|_| git().args(["rev-parse", "HEAD^{tree}"]).line())?;
-        taken.staged = commit(&tree, taken.head.as_deref(), "cure: staged")?;
+        tree = tree.or_else(|_| git().args(["rev-parse", "HEAD^{tree}"]).line());
+    }
+    let tree = tree?;
+    taken.staged = commit(&tree, taken.head.as_deref(), "cure: staged")?;
+    if !of.exists {
         taken.files = taken.staged.clone();
         return Ok((taken, Vec::new()));
     }
-
-    let tree = git().args(["write-tree", "--missing-ok"]).line()?;
-    taken.staged = commit(&tree, taken.head.as_deref(), "cure: staged")?;
 
     taken.submodules = check_repositories(of, submodules(&git)?)?;
 
@@ -257,15 +245,8 @@ fn take(of: &Subject, index: &Path, when: Epoch) -> Result<(Snapshot, Vec<PathBu
             taken.assumed.push(Place(path));
         }
     }
-    for (option, places) in [
-        ("--no-skip-worktree", &taken.skipped),
-        ("--no-assume-unchanged", &taken.assumed),
-    ] {
-        if !places.is_empty() {
-            let input = git::list(places.iter().map(|p| p.0.as_path()));
-            git().args(["update-index", "-z", option, "--stdin"]).input(input).run()?;
-        }
-    }
+    mark(git(), "--no-skip-worktree", &taken.skipped)?;
+    mark(git(), "--no-assume-unchanged", &taken.assumed)?;
 
     taken.announced = git()
         .args(["diff-files", "-z", "--name-only", "--diff-filter=A"])
@@ -320,17 +301,17 @@ fn submodules(git: &dyn Fn() -> Git) -> Result<Vec<PathBuf>, String> {
 fn check_repositories(of: &Subject, mut links: Vec<PathBuf>) -> Result<Vec<Place>, String> {
     let mut filled = Vec::new();
     let mut stores = Vec::new();
-    for git in folder::nested_git(of.path)? {
-        let home = git.parent().unwrap_or(&git);
-        let name = home.strip_prefix(of.path).unwrap_or(home).to_owned();
+    for home in folder::nested_repos(of.path)? {
+        let name = home.strip_prefix(of.path).unwrap_or(&home).to_owned();
         if !links.contains(&name) {
-            if !is_download(home, of.path) {
+            if !is_download(&home, of.path) {
                 return Err(folder::has_work(&name));
             }
             continue;
         }
         // It may have submodules as well.
-        links.extend(submodules(&|| Git::at(home))?.into_iter().map(|inner| name.join(inner)));
+        links.extend(submodules(&|| Git::at(&home))?.into_iter().map(|inner| name.join(inner)));
+        let git = home.join(".git");
         if git.is_dir() {
             stores.push((git, name.display().to_string()));
         }
@@ -408,11 +389,11 @@ fn after(entry: &[u8], separator: u8, n: usize) -> Option<&[u8]> {
 
 /// Put the contents of files into the repo, as they are.
 fn store(of: &Subject, paths: Vec<PathBuf>) -> Result<Vec<File>, String> {
+    let unreadable = |path: &Path, e: io::Error| format!("{} cannot be read: {e}", path.display());
     let mut files = Vec::with_capacity(paths.len());
     let mut size = 0;
     for path in paths {
-        let changed = |e| format!("{} cannot be read: {e}", path.display());
-        let about = fs::symlink_metadata(of.path.join(&path)).map_err(changed)?;
+        let about = fs::symlink_metadata(of.path.join(&path)).map_err(|e| unreadable(&path, e))?;
         let mode = if about.is_symlink() {
             None
         } else if about.is_file() {
@@ -427,16 +408,14 @@ fn store(of: &Subject, paths: Vec<PathBuf>) -> Result<Vec<File>, String> {
         return Err(TOO_LARGE.into());
     }
 
-    let (links, regular): (Vec<_>, Vec<_>) = files.iter_mut().partition(|f| f.mode.is_none());
+    let (links, mut regular): (Vec<_>, Vec<_>) = files.iter_mut().partition(|f| f.mode.is_none());
     for file in links {
-        let target = fs::read_link(of.path.join(&file.path.0))
-            .map_err(|e| format!("{} cannot be read: {e}", file.path.0.display()))?;
+        let target = fs::read_link(of.path.join(&file.path.0)).map_err(|e| unreadable(&file.path.0, e))?;
         file.blob = Git::at(of.path)
             .args(["hash-object", "-w", "--stdin"])
             .input(target.into_os_string().into_vec())
             .line()?;
     }
-    let mut regular = regular;
     // As arguments, since names may contain line breaks. A few hundred at once,
     // since the kernel limits how much fits.
     for some in regular.chunks_mut(200) {
@@ -455,12 +434,12 @@ fn store(of: &Subject, paths: Vec<PathBuf>) -> Result<Vec<File>, String> {
     Ok(files)
 }
 
-fn mark(path: &Path, option: &str, places: &[Place]) -> Result<(), String> {
+fn mark(git: Git, option: &str, places: &[Place]) -> Result<(), String> {
     if places.is_empty() {
         return Ok(());
     }
     let input = git::list(places.iter().map(|p| p.0.as_path()));
-    Git::at(path).args(["update-index", "-z", option, "--stdin"]).input(input).run().map(drop)
+    git.args(["update-index", "-z", option, "--stdin"]).input(input).run().map(drop)
 }
 
 /// Delete a file of a fresh checkout, and the folders that are empty without it.
@@ -548,13 +527,9 @@ impl Blobs {
             .and_then(|h| h.trim_end().strip_prefix(" blob "))
             .and_then(|s| s.parse().ok());
         let size = size.ok_or_else(|| io::Error::other("the kept copy cannot be read"))?;
-        let copied = io::copy(&mut (&mut self.answer).take(size), to)?;
-        let mut end = [0];
-        self.answer.read_exact(&mut end)?;
-        match copied == size {
-            true => Ok(()),
-            false => Err(io::Error::other("the kept copy is cut short")),
-        }
+        io::copy(&mut (&mut self.answer).take(size), to)?;
+        // A line break. Missing if git ended before it had said it all.
+        self.answer.read_exact(&mut [0])
     }
 }
 
