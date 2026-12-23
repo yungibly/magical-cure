@@ -158,12 +158,8 @@ impl Run<'_> {
         }
         // Relative to where we ask.
         let repo = root.join(Git::at(root).args(["rev-parse", "--git-common-dir"]).path()?);
-        let linked = git::linked(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
-        let inside = linked.iter().any(|l| l.path.starts_with(&dir.path));
-        if inside || repo.starts_with(&dir.path) {
-            return Err(format!("there is a worktree in {name}"));
-        }
-        if dir.path.join(".git").exists() || !folder::nested_git(&dir.path)?.is_empty() {
+        let is_repo = repo.starts_with(&dir.path) || dir.path.join(".git").exists();
+        if is_repo || !folder::nested_git(&dir.path)?.is_empty() {
             return Err(format!("there is a git repository in {name}"));
         }
         if let Some(who) = (self.around.somebody)(&dir.path, &[]) {
@@ -266,7 +262,6 @@ impl Removal<'_> {
             }
             _ => {}
         }
-        undo::admin_of(repo, path)?;
         let linked = git::linked(&repo.id).map_err(|e| format!("its repository cannot be read: {e}"))?;
         let inside = linked.iter().find(|l| l.path != *path && l.path.starts_with(path) && l.path.exists());
         if let Some(other) = inside {
@@ -327,7 +322,7 @@ impl Removal<'_> {
         let (path, repo) = (&self.known.path, &self.repo.id);
         if let Some(trash) = trash {
             // Takes no time, and leaves no half-deleted worktree behind.
-            rename_new(path, trash).map_err(|e| format!("its folder cannot be moved: {e}"))?;
+            fs::rename(path, trash).map_err(|e| format!("its folder cannot be moved: {e}"))?;
         }
         let back = || match trash.map(|trash| (trash, fs::rename(trash, path))) {
             Some((trash, Err(e))) => Err(format!("its folder is in {} now: {e}", trash.display())),
@@ -367,14 +362,5 @@ impl Removal<'_> {
         let admin = undo::admin_of(self.repo, &self.known.path)?;
         let record = ["HEAD", "index", "logs/HEAD", "locked"].map(|file| admin.join(file));
         Ok(record.iter().any(|file| folder::is_written(file, since)) || folder::is_any_written(trash, since, &builds)?)
-    }
-}
-
-/// Rename, but never onto something.
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(to) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
-        Err(e) => Err(e),
-        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
     }
 }

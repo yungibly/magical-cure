@@ -238,9 +238,6 @@ fn take(of: &Subject, index: &Path, when: Epoch) -> Result<(Snapshot, Vec<PathBu
         return Ok((taken, Vec::new()));
     }
 
-    if let Some(operation) = midway(of.admin) {
-        return Err(format!("git is in the middle of a {operation} there"));
-    }
     let tree = git().args(["write-tree", "--missing-ok"]).line()?;
     taken.staged = commit(&tree, taken.head.as_deref(), "cure: staged")?;
 
@@ -307,22 +304,6 @@ fn split_filtered(git: &dyn Fn() -> Git, paths: Vec<PathBuf>) -> Result<(Vec<Pat
     // PATH, `filter`, NAME, and so on, in the same order.
     let mut names = answer.split(|b| *b == 0).skip(2).step_by(3);
     Ok(paths.into_iter().partition(|_| !matches!(names.next(), Some(b"unspecified" | b"unset" | b"set") | None)))
-}
-
-/// What git has not finished, judging by what it left in the git folder.
-fn midway(admin: &Path) -> Option<&'static str> {
-    [
-        ("rebase-merge", "rebase"),
-        ("rebase-apply", "rebase"),
-        ("MERGE_HEAD", "merge"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-        ("sequencer", "cherry-pick"),
-        ("BISECT_LOG", "bisect"),
-    ]
-    .into_iter()
-    .find(|(file, _)| admin.join(file).exists())
-    .map(|(_, operation)| operation)
 }
 
 /// Where submodules are, filled or not.
@@ -397,10 +378,6 @@ fn status(git: &dyn Fn() -> Git) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String>
     for entry in all.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         match entry[0] {
             b'#' => {}
-            b'?' if entry.ends_with(b"/") => {
-                let name = String::from_utf8_lossy(&entry[2..entry.len() - 1]).into_owned();
-                return Err(format!("{name} is a git repository of its own"));
-            }
             b'?' => different.push(git::path(&entry[2..])),
             // 1 XY sub mH mI mW hH hI path
             b'1' if entry.len() > 9 => {

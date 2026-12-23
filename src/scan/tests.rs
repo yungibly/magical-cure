@@ -805,6 +805,13 @@ fn in_the_middle_of_something() {
     kit.git(&path, &["rebase", "--abort"]);
     kit.try_git(&path, &["merge", "main"]).unwrap_err();
     assert_eq!(kit.look("feature").midway.as_deref(), Some("merge"));
+    kit.git(&path, &["merge", "--abort"]);
+    // The first of two is done, the other one is still to come.
+    change(&kit.shop, "cart.txt", 3, "more");
+    kit.commit(&kit.shop, "more cart");
+    kit.try_git(&path, &["cherry-pick", "main~", "main"]).unwrap_err();
+    kit.commit(&path, "both");
+    assert_eq!(kit.look("feature").midway.as_deref(), Some("cherry-pick"));
 }
 
 #[test]

@@ -660,6 +660,9 @@ fn midway(git_dir: &Path) -> Option<(String, Option<String>)> {
         ("cherry-pick", None)
     } else if has("REVERT_HEAD") {
         ("revert", None)
+    } else if has("sequencer") {
+        // Between two of several.
+        ("cherry-pick", None)
     } else if has("BISECT_LOG") {
         ("bisect", branch("BISECT_START"))
     } else {

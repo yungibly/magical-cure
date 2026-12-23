@@ -190,9 +190,6 @@ impl Keeping {
         let mut local = local_files(repo, worktree, &builds, &mut room)?;
         let subject = Subject { path: &worktree.path, admin, exists: worktree.exists, room };
         let (snapshot, filtered) = Snapshot::take(&subject, &self.dir, self.record.when)?;
-        if snapshot.head.as_deref().unwrap_or_default() != worktree.head {
-            return Err("its last commit is a new one since you looked".into());
-        }
         // Changes that were hidden from git count as local files, but we have
         // looked behind that.
         local.retain(|l| !snapshot.has(&l.path));

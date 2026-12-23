@@ -1124,15 +1124,12 @@ fn a_merge_that_is_not_finished_stays() {
     assert!(plan.steps.is_empty());
     assert_eq!(plan.stays[0].why, "git is in the middle of a merge there");
 
-    // Also if nobody else noticed.
-    let blind = |repo: &Repo, path: &Path| inspect(repo, path).map(|w| Worktree { midway: None, ..w });
-    let mut world = lab.world();
-    world.worktrees.iter_mut().for_each(|w| w.midway = None);
-    let plan = lab.plan(&world, &[Key::Worktree(w.clone())]);
+    // Also if it began since.
+    git_at(&w, &["merge", "--abort"]);
+    let plan = lab.plan_for(&[&w]);
+    try_git(&w, &["merge", "main"]).unwrap_err();
     let before = state(&w);
-    let around =
-        Around { inspect: &blind, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
-    let results = run_around(&around, &plan);
+    let results = lab.run(&plan);
     assert_left_alone(&lab, &w, &before, &results, "git is in the middle of a merge there");
 }
 
@@ -2036,10 +2033,10 @@ fn a_build_folder_has_to_be_one() {
     fails(&lab.main, "is not inside the checkout");
     fails(&lab.main.join("src/../../precious"), "is not inside the checkout");
     fails(&lab.main.join("src"), "git keeps track of files in src");
-    fails(&lab.main.join(".git"), "there is a worktree in .git");
+    fails(&lab.main.join(".git"), "there is a git repository in .git");
     let inner = lab.main.join("vendored/w");
     lab.git(&["worktree", "add", "-q", inner.to_str().unwrap()]);
-    fails(&lab.main.join("vendored"), "there is a worktree in vendored");
+    fails(&lab.main.join("vendored"), "there is a git repository in vendored");
     let results = lab.run_with(&delete_builds(&lab, &[&target]), &|_, _| Some("zsh".into()), &|_| Ok(()));
     assert_eq!(results, [Err("zsh is in target".into())]);
     for clone in ["build", "out/clone"] {
