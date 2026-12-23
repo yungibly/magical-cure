@@ -96,8 +96,6 @@ pub struct Subject<'a> {
     pub admin: &'a Path,
     /// False if the folder is gone and only git's record of it is left.
     pub exists: bool,
-    /// Folders that can be built again. Not looked into.
-    pub builds: &'a [PathBuf],
     /// How much of [`LIMIT`] is left for files that git does not ignore.
     pub room: u64,
 }
@@ -320,7 +318,7 @@ fn submodules(git: &dyn Fn() -> Git) -> Result<Vec<PathBuf>, String> {
 fn check_repositories(of: &Subject, links: &[PathBuf]) -> Result<Vec<Place>, String> {
     let mut filled = Vec::new();
     let mut stores = Vec::new();
-    for git in folder::nested_git(of.path, of.builds)? {
+    for git in folder::nested_git(of.path)? {
         let home = git.parent().unwrap_or(&git);
         let name = home.strip_prefix(of.path).unwrap_or(home).to_owned();
         if !links.contains(&name) {

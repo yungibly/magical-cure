@@ -341,49 +341,55 @@ impl Survey {
     fn read_status(&self, record: &Record, git: &Git, scratch: &Scratch) -> Answer<Files> {
         let root = &record.path;
         let mut files = Files { exists: true, ..Files::default() };
-        let mut ignored: Vec<PathBuf> = vec![];
         let worktrees: Vec<PathBuf> = self.records.iter().map(|r| r.path.clone()).collect();
-
-        let status = git.read([
-            "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none", "--no-renames",
-        ])?;
-        for entry in status.split(|b| *b == 0).filter(|e| e.len() > 3) {
-            let (code, name) = (&entry[..2], path_from(&entry[3..]));
-            if code == b"!!" {
-                ignored.push(name);
-            } else if !worktrees.contains(&root.join(&name)) {
-                files.changes.push(Change {
-                    code: String::from_utf8_lossy(code).into_owned(),
-                    path: String::from_utf8_lossy(&entry[3..]).into_owned(),
-                });
-            }
+        let (changes, ignored) = status(git)?;
+        files.changes = changes;
+        files.changes.retain(|change| !worktrees.contains(&root.join(path_from(change.path.as_bytes()))));
+        if !record.is_main {
+            let main = (!self.repo.bare).then_some(self.repo.main.as_path());
+            (files.local, files.trouble) = self.unmentioned(root, git, &ignored, main, &worktrees, scratch)?;
         }
-        if record.is_main {
-            return Ok(files);
-        }
+        Ok(files)
+    }
 
-        let main = (!self.repo.bare).then_some(self.repo.main.as_path());
-        files.local = local::hand_made(root, &ignored, main, &worktrees);
+    /// Files that would be lost and that git's list of changes leaves out, and
+    /// what else is in the way.
+    fn unmentioned(
+        &self,
+        root: &Path,
+        git: &Git,
+        ignored: &[PathBuf],
+        main: Option<&Path>,
+        worktrees: &[PathBuf],
+        scratch: &Scratch,
+    ) -> Answer<(Vec<PathBuf>, Option<Trouble>)> {
         let index = git.read(["ls-files", "-s", "-v", "-z"])?;
         let index = Index::parse(&index);
+        let mut found = local::hand_made(root, ignored, main, worktrees, &index.folders);
+        let mut trouble = None;
         // Files git was told to stop looking at: it would never mention a change in them.
         let hidden = index.hidden.into_iter().filter(|(path, _)| root.join(path).is_file()).collect::<Vec<_>>();
         for (path, sha) in hidden {
             let now = git.read([OsStr::new("hash-object"), OsStr::new("--"), path.as_os_str()])?;
             if now.trim_ascii() != sha.as_bytes() && !local::is_same_in(main, root, &path) {
-                files.local.push(path);
+                found.push(path);
             }
         }
         // Repos within the checkout keep their own commits, and git only compares
-        // where they are with where they should be.
+        // where they are with where they should be. Nor does it say what they ignore.
         for path in index.repos.iter().filter(|p| root.join(p).join(".git").exists()) {
-            let inner = Git::checkout(&root.join(path), scratch, self.until);
+            let there = root.join(path);
+            let inner = Git::checkout(&there, scratch, self.until);
             let kept = inner.read(["rev-list", "--max-count=1", "HEAD", "--branches", "--glob=refs/stash", "--not", "--remotes"])?;
             if !kept.is_empty() {
-                files.trouble = Some(Trouble(format!("commits in {} that were never pushed", path.display())));
+                trouble = Some(Trouble(format!("commits in {} that were never pushed", path.display())));
             }
+            let main = main.map(|m| m.join(path));
+            let (its, more) = self.unmentioned(&there, &inner, &status(&inner)?.1, main.as_deref(), &[], scratch)?;
+            found.extend(its.iter().map(|p| path.join(p)));
+            trouble = trouble.or(more);
         }
-        Ok(files)
+        Ok((found, trouble))
     }
 
     /// The newest sign of life.
@@ -432,6 +438,25 @@ impl Files {
     fn broken(trouble: Trouble) -> Self {
         Files { exists: true, trouble: Some(trouble), ..Files::default() }
     }
+}
+
+/// Changes, and what git ignores. Folders of which all is ignored are one entry.
+fn status(git: &Git) -> Answer<(Vec<Change>, Vec<PathBuf>)> {
+    let out = git.read([
+        "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none", "--no-renames",
+    ])?;
+    let (mut changes, mut ignored) = (vec![], vec![]);
+    for entry in out.split(|b| *b == 0).filter(|e| e.len() > 3) {
+        let (code, path) = (&entry[..2], &entry[3..]);
+        match code {
+            b"!!" => ignored.push(path_from(path)),
+            _ => changes.push(Change {
+                code: String::from_utf8_lossy(code).into_owned(),
+                path: String::from_utf8_lossy(path).into_owned(),
+            }),
+        }
+    }
+    Ok((changes, ignored))
 }
 
 // ----------------------------------------------------------------------- refs
@@ -632,27 +657,37 @@ fn midway(git_dir: &Path) -> Option<(String, Option<String>)> {
 }
 
 /// What the index has to say that `git status` does not.
-struct Index {
+struct Index<'a> {
     /// Files git was told not to look at (`skip-worktree`, `assume-unchanged`), with their hash.
     hidden: Vec<(PathBuf, String)>,
     /// Submodules, and clones that were added by accident.
     repos: Vec<PathBuf>,
+    /// All folders that something is in, `.gitkeep` and the like aside.
+    folders: HashSet<&'a Path>,
 }
 
-impl Index {
+impl<'a> Index<'a> {
     /// Reads `ls-files -s -v -z`: `H 100644 HASH 0<tab>PATH`.
-    fn parse(out: &[u8]) -> Self {
-        let mut index = Index { hidden: vec![], repos: vec![] };
+    fn parse(out: &'a [u8]) -> Self {
+        let mut index = Index { hidden: vec![], repos: vec![], folders: HashSet::new() };
         for entry in out.split(|b| *b == 0).filter(|e| e.len() > 9) {
             let is_hidden = entry[0] == b'S' || entry[0].is_ascii_lowercase();
             let is_repo = entry[2..].starts_with(b"160000 ");
-            if !is_hidden && !is_repo {
-                continue;
-            }
             let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
                 continue;
             };
-            let path = path_from(&entry[tab + 1..]);
+            let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
+            if path.file_name().is_some_and(|name| !name.as_bytes().starts_with(b".")) {
+                for folder in path.ancestors().skip(1) {
+                    if !index.folders.insert(folder) {
+                        break;
+                    }
+                }
+            }
+            if !is_hidden && !is_repo {
+                continue;
+            }
+            let path = path.to_path_buf();
             if is_repo {
                 index.repos.push(path);
             } else {
