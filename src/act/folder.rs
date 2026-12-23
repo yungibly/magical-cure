@@ -106,6 +106,14 @@ pub fn delete(folder: &Path) -> io::Result<()> {
     }
 }
 
+/// Nothing there is as good as done.
+pub fn if_there<T>(done: io::Result<T>) -> io::Result<()> {
+    match done {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Make every folder in here one that we can empty. Best effort.
 fn open_up(folder: &Path) {
     let _ = each_folder(folder, &mut |dir| {

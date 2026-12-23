@@ -390,8 +390,12 @@ fn assert_same(now: &State, before: &State) {
 
 /// Clear it, have git clean up, bring it back, compare.
 fn there_and_back(lab: &Lab, path: &Path) {
+    there_and_back_seen_by(&inspect, lab, path);
+}
+
+fn there_and_back_seen_by(inspect: &Reader, lab: &Lab, path: &Path) {
     let before = state(path);
-    lab.clear(&[path]);
+    lab.run_seen_by(inspect, &lab.plan_seen_by(inspect, path))[0].as_ref().unwrap();
     lab.git(&["reflog", "expire", "--expire=now", "--all"]);
     lab.git(&["gc", "-q", "--prune=now"]);
     assert!(!path.exists());
@@ -745,6 +749,8 @@ fn hidden_changes_come_back_and_stay_hidden() {
     write(&w.join("src/a.rs"), "my own settings");
     write(&w.join("src/c.rs"), "my own settings too");
     there_and_back(&lab, &w);
+    // The real reader names them as local files, since git does not mention them.
+    there_and_back_seen_by(&that_names(&["src/a.rs", "src/c.rs"]), &lab, &w);
 }
 
 #[test]
@@ -758,22 +764,6 @@ fn a_sparse_checkout_stays_sparse() {
     write(&w.join("src/new.rs"), "outside of what is checked out");
     there_and_back(&lab, &w);
     assert_eq!(git_at(&w, &["sparse-checkout", "list"]), "/docs/\n/src/a.rs");
-}
-
-/// The reader names them as local files too, since git does not mention them.
-#[test]
-fn hidden_changes_are_kept_once() {
-    let lab = Lab::new();
-    let w = lab.worktree("w");
-    git_at(&w, &["update-index", "--skip-worktree", "src/a.rs"]);
-    write(&w.join("src/a.rs"), "my own settings");
-    let before = state(&w);
-    let named = that_names(&["src/a.rs"]);
-    let plan = lab.plan_seen_by(&named, &w);
-    assert_eq!(plan.steps[0].keeps.as_deref(), Some("src/a.rs"));
-    lab.run_seen_by(&named, &plan)[0].as_ref().unwrap();
-    assert_eq!(lab.restore().problems, Vec::<String>::new());
-    assert_same(&state(&w), &before);
 }
 
 /// The main checkout has the same `.env`, so it would not be lost. But the
@@ -804,11 +794,7 @@ fn a_local_folder_comes_back() {
     write(&w.join("vendored/data/one"), "1");
     write(&w.join("vendored/data/two"), "2");
     symlink("one", w.join("vendored/data/link")).unwrap();
-    let before = state(&w);
-    let named = that_names(&["vendored"]);
-    lab.run_seen_by(&named, &lab.plan_seen_by(&named, &w))[0].as_ref().unwrap();
-    lab.restore();
-    assert_same(&state(&w), &before);
+    there_and_back_seen_by(&that_names(&["vendored"]), &lab, &w);
 }
 
 /// Asked for all the same, everything is kept that is not a build folder.

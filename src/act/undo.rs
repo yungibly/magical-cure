@@ -157,12 +157,8 @@ impl Keeping {
                 .map_err(|e| format!("{} could not be copied: {e}", local.path.0.display()))?;
         }
         for file in SETUP {
-            match copy(&admin.join(file), &copies.join("setup").join(file), 0o600, 0o700) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    return Err(format!("its git settings could not be copied: {e}"));
-                }
-                _ => {}
-            }
+            folder::if_there(copy(&admin.join(file), &copies.join("setup").join(file), 0o600, 0o700))
+                .map_err(|e| format!("its git settings could not be copied: {e}"))?;
         }
         let mut commits = vec![kept.snapshot.files.clone()];
         commits.extend(forgotten(&repo.id, &admin, &kept.snapshot.files));

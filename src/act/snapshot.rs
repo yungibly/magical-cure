@@ -109,12 +109,9 @@ impl Snapshot {
     pub fn take(of: &Subject, scratch: &Path, when: Epoch) -> Result<(Snapshot, Vec<PathBuf>), String> {
         let index = scratch.join("index");
         let _ = fs::remove_file(&index);
-        match fs::copy(of.admin.join("index"), &index) {
-            Ok(_) => {}
-            // Never had anything staged or checked out.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("what is staged cannot be read: {e}")),
-        }
+        // There is none if it never had anything staged or checked out.
+        folder::if_there(fs::copy(of.admin.join("index"), &index))
+            .map_err(|e| format!("what is staged cannot be read: {e}"))?;
         let taken = take(of, &index, when);
         let _ = fs::remove_file(&index);
         taken
@@ -444,16 +441,11 @@ fn mark(git: Git, option: &str, places: &[Place]) -> Result<(), String> {
 /// Delete a file of a fresh checkout, and the folders that are empty without it.
 fn remove(top: &Path, file: &Path) -> io::Result<()> {
     let path = top.join(file);
-    let gone = match fs::symlink_metadata(&path) {
-        Err(e) => Err(e),
+    folder::if_there(match fs::symlink_metadata(&path) {
         // The empty folder of a submodule.
         Ok(about) if about.is_dir() => fs::remove_dir(&path),
-        Ok(_) => fs::remove_file(&path),
-    };
-    match gone {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
+        _ => fs::remove_file(&path),
+    })?;
     let mut parent = file.parent();
     while let Some(dir) = parent.filter(|d| !d.as_os_str().is_empty()) {
         if fs::remove_dir(top.join(dir)).is_err() {
@@ -478,10 +470,7 @@ impl File {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        folder::if_there(fs::remove_file(&path))?;
         let Some(mode) = self.mode else {
             let mut target = Vec::new();
             blobs.copy(&self.blob, &mut target)?;
