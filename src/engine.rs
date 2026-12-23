@@ -156,13 +156,13 @@ impl Backend for Engine {
     }
 
     fn pin(&mut self, worktree: PathBuf, on: bool) -> Result<(), String> {
-        let repo = {
+        let found = {
             let state = self.shared.lock();
-            let known = |k: &&Known| k.worktrees.iter().any(|w| w.path == worktree);
-            state.repos.values().find(known).map(|k| k.repo.clone())
+            let mut all = state.repos.values().flat_map(|k| k.worktrees.iter().map(|w| (&k.repo, w)));
+            all.find(|(_, w)| w.path == worktree).map(|(repo, w)| (repo.clone(), w.clone()))
         };
-        let repo = repo.ok_or("it is not there any more")?;
-        act::run::pin(&repo.main, &worktree, on)?;
+        let (repo, worktree) = found.ok_or("it is not there any more")?;
+        pin(&repo, &worktree, on)?;
         let shared = self.shared.clone();
         thread::spawn(move || shared.read(&repo.id, true));
         Ok(())
@@ -313,7 +313,12 @@ impl State {
                     folders.iter().any(|f| cwd.starts_with(f))
                         || self.worktrees().any(|w| cwd.starts_with(&w.path))
                 };
-                let ours = |u: &&Unit| u.cwd.as_deref().is_some_and(is_ours);
+                // An agent may work in there from elsewhere.
+                let works_here = |u: &Unit| {
+                    let mut locks = self.worktrees().filter_map(Worktree::locked_by);
+                    locks.any(|pid| u.members.iter().any(|m| m.id.pid == pid))
+                };
+                let ours = |u: &&Unit| u.cwd.as_deref().is_some_and(is_ours) || works_here(u);
                 units.iter().filter(ours).cloned().collect()
             }
         };
@@ -686,6 +691,14 @@ impl Shared {
     }
 }
 
+/// Pin or unpin. The lock of an agent has to make way for that of a person.
+pub fn pin(repo: &Repo, worktree: &Worktree, on: bool) -> Result<(), String> {
+    if on && worktree.locked_by().is_some() {
+        act::run::pin(&repo.main, &worktree.path, false)?;
+    }
+    act::run::pin(&repo.main, &worktree.path, on)
+}
+
 fn repo_of(what: &What) -> Option<&Path> {
     match what {
         What::RemoveWorktree { repo, .. } | What::DeleteBranches { repo, .. } => Some(&repo.id),
@@ -716,15 +729,16 @@ fn traces(id: &Path) -> u64 {
     hash.finish()
 }
 
-/// Let everything else on the machine go first: the processor and the disk.
+/// Let everything else on the machine go first: the processor and the disk. Not
+/// all the way back: with three agents building, that would mean never.
 fn step_back() {
     const WHO_PROCESS: libc::c_int = 1;
-    const CLASS_IDLE: libc::c_int = 3 << 13;
+    const LAST_IN_LINE: libc::c_int = 2 << 13 | 7;
     // On Linux both mean this thread only, and those it starts.
     unsafe {
         let me = libc::syscall(libc::SYS_gettid) as libc::id_t;
-        libc::setpriority(libc::PRIO_PROCESS, me, 19);
-        libc::syscall(libc::SYS_ioprio_set, WHO_PROCESS, 0, CLASS_IDLE);
+        libc::setpriority(libc::PRIO_PROCESS, me, 10);
+        libc::syscall(libc::SYS_ioprio_set, WHO_PROCESS, 0, LAST_IN_LINE);
     }
 }
 

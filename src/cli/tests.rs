@@ -200,6 +200,9 @@ fn what_yes_does_not_cover() {
     assert_eq!(said(&world, "claude", false), ["claude is an agent. Stopping it ends its conversation."]);
     assert_eq!(said(&world, "postgres", false), ["postgres is a service. Others may be using it."]);
     assert_eq!(said(&world, "demo", false), ["demo is pinned (for friday). `cure unpin demo` first."]);
+    // A main checkout stays, but what runs in it does not.
+    world.here = "/code/shop".into();
+    assert_eq!(said(&world, "shop", false), ["postgres is a service. Others may be using it."]);
     world.here = "/code/shop/.claude/worktrees/4711/src".into();
     assert_eq!(said(&world, "4711", false), ["Somebody uses 4711: you are here."]);
 }

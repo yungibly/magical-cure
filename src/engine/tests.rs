@@ -374,14 +374,17 @@ fn programs_outside_of_the_scope_are_left_out() {
     let made = shop();
     let mut elsewhere = worktree("elsewhere");
     elsewhere.path = "/tmp/elsewhere".into();
-    made.repos.lock().unwrap()[0].1.push(elsewhere);
+    let mut locked = worktree("locked");
+    locked.pinned = Some("claude agent x (pid 8)".into());
+    made.repos.lock().unwrap()[0].1.extend([elsewhere, locked]);
     *made.units.lock().unwrap() = vec![
         unit(5, "vite", Kind::Server, "/code/shop/web", 5),
         unit(6, "next", Kind::Server, "/code/other", 5),
         unit(7, "claude", Kind::Agent, "/tmp/elsewhere/src", 5),
+        unit(8, "claude", Kind::Agent, "/code/other", 5),
     ];
     let mut engine = engine(&made, Scope::Only(vec!["/code/shop".into()]));
     let seen = until(&mut engine, "looked");
-    // The one in the far worktree is there before that worktree.
-    assert_eq!(seen[..3], ["running 1", "running 2", "repo shop: shop a b elsewhere"]);
+    // Those who work in the far worktree and the locked one are there before the repo.
+    assert_eq!(seen[..3], ["running 1", "running 3", "repo shop: shop a b elsewhere locked"]);
 }
