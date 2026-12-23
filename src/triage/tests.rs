@@ -335,6 +335,12 @@ fn a_worktree_with_somebody_in_it_never_can_go() {
             about(|_| {}, vec![owned(server(9 * HOUR), Parent::Service)]),
             "in progress: merged, but vite :5174 is in use",
         ),
+        // An unknown program of an agent that has ended gets as long as a build.
+        (
+            about(|_| {}, vec![unit(7, "worker.py", Kind::Other, X, 59 * 60)]),
+            "in progress: merged, but worker.py is in use",
+        ),
+        (about(|_| {}, vec![unit(7, "worker.py", Kind::Other, X, HOUR)]), "can go: merged"),
         // Programs that were simply left on go with it.
         (about(|_| {}, vec![server(5)]), "can go: merged"),
         (about(|_| {}, vec![owned(server(2 * HOUR), Parent::Agent(99))]), "can go: merged"),
@@ -452,6 +458,8 @@ fn programs() {
         ("language server", vec![busy()], unit(5, "gopls", Kind::Lsp, &at("busy"), HOUR), Some("quiet: left running in busy")),
         ("watcher", vec![busy()], unit(5, "vitest", Kind::Test, &at("busy"), 2 * HOUR), Some("quiet: left running in busy")),
         ("script", vec![], unit(5, "python3", Kind::Other, "/srv/x", 23 * HOUR), None),
+        ("old script", vec![], unit(5, "python3", Kind::Other, "/srv/x", DAY), Some("quiet: left running in /srv/x")),
+        ("script, no folder", vec![], gone(unit(5, "python3", Kind::Other, &at("y"), 5)), Some("can go: its folder is gone")),
         // Never called left behind.
         ("service", vec![], unit(5, "postgres", Kind::Service, "/srv/x", 90 * DAY), None),
         ("service, no folder", vec![], gone(unit(5, "docker", Kind::Service, "/srv/x", 90 * DAY)), None),
@@ -742,6 +750,9 @@ fn the_running_view() {
         unit(7, "zsh", Kind::Shell, "/srv", 60),
         unit(8, "codex", Kind::Agent, "/srv/tool", 9 * DAY),
         unit(9, "gopls", Kind::Lsp, &at("old"), 9 * DAY),
+        unit(10, "worker.py", Kind::Other, &at("busy"), 2 * DAY),
+        unit(11, "watch.sh", Kind::Other, &at("busy"), 23 * HOUR),
+        unit(12, "crawler", Kind::Other, &at("done"), 2 * HOUR),
     ];
     let worktrees = vec![
         main_checkout("shop"),
@@ -760,12 +771,15 @@ fn the_running_view() {
         [
             "left next | deleted | its folder is gone",
             "left codex | /srv/tool | idle 9d",
+            "left crawler | done | goes with its worktree",
             "left gopls | old | left running",
             "left storybook | shop | left running",
             "left tsserver | done | goes with its worktree",
+            "left worker.py | busy | left running",
             "used claude | shop | ",
             "used postgres | /srv/pg | a service",
             "used vite :5173 | busy | started by claude, idle 2h",
+            "used watch.sh | busy | idle 23h",
         ]
     );
 }

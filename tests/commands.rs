@@ -91,6 +91,14 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
+        // What a failed test has left running in there.
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else { continue };
+            if std::fs::read_link(entry.path().join("cwd")).is_ok_and(|c| c.starts_with(&self.0)) {
+                // SAFETY: a process that this test started, in a folder of its own.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -214,6 +222,37 @@ fn stopping_what_is_on_a_port() {
     assert_eq!(home.cure(&["stop", &format!(":{}", first.port), "-y"]).0, 3);
     let (code, said) = home.cure(&["stop", done.to_str().unwrap(), "-y"]);
     assert_eq!((code, second.runs(), third.runs()), (0, false, true), "{said}");
+}
+
+/// What an agent has started in the background and left there.
+#[test]
+fn a_worker_goes_with_its_worktree() {
+    let home = Home::new("worker");
+    let (done, open) = (home.worktree("done"), home.worktree("open"));
+    let start = |folder: &Path| -> u32 {
+        std::fs::write(home.0.join("worker.py"), "import time; time.sleep(60)").unwrap();
+        let line = "python3 ../../../../worker.py >/dev/null 2>&1 & echo $!";
+        let mut shell = Command::new("setsid");
+        // An agent that runs this test would count as its owner.
+        shell.env_clear().env("PATH", std::env::var("PATH").unwrap());
+        let out = shell.args(["sh", "-c", line]).current_dir(folder).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
+    };
+    let (pid, other) = (start(&done), start(&open));
+    let runs = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.contains("worker"));
+    let end = Instant::now() + Duration::from_secs(10);
+    while !(runs(pid) && runs(other)) {
+        assert!(Instant::now() < end, "it does not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let list = home.list();
+    assert!(list.contains(&"in-progress: done, merged, but worker.py is in use".into()), "{list:?}");
+    assert_eq!((home.cure(&["clear", done.to_str().unwrap(), "-y"]).0, runs(pid)), (2, true));
+    let (code, said) = home.cure(&["clear", done.to_str().unwrap(), "--force"]);
+    assert_eq!((code, done.exists(), runs(pid), runs(other)), (0, false, false, true), "{said}");
+    assert_eq!(home.cure(&["stop", open.to_str().unwrap(), "-y"]).0, 0);
+    assert!(!runs(other) && open.exists());
 }
 
 #[test]

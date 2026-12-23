@@ -515,6 +515,8 @@ fn build_folders_that_are_in_use_stay() {
     let plan = plan::trim(&world, Path::new("/shop"));
     assert!(plan.steps.is_empty());
     assert_eq!(plan.stays[0].why, "storybook :5173 is using its build files");
+    *world.units.last_mut().unwrap() = unit(3, "crawler", Kind::Other, Path::new("/shop"));
+    assert_eq!(plan::trim(&world, Path::new("/shop")).stays[0].why, "crawler is using its build files");
 }
 
 #[test]

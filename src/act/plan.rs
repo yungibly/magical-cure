@@ -214,7 +214,7 @@ impl Making<'_> {
 fn builds(world: &World, w: &Worktree, key: &Key, name: &str) -> Result<Step, String> {
     let dirs = build_dirs(w)?;
     let here = world.units.iter().filter(|u| triage::home(world, u).is_some_and(|home| home.path == w.path));
-    let needs_them = |u: &&Unit| matches!(u.kind, Kind::Server | Kind::Build | Kind::Test);
+    let needs_them = |u: &&Unit| matches!(u.kind, Kind::Server | Kind::Build | Kind::Test | Kind::Other);
     if let Some(unit) = here.clone().find(needs_them) {
         return Err(format!("{} is using its build files", unit.title()));
     }

@@ -48,10 +48,17 @@ pub struct Class {
     pub role: Role,
     pub kind: Kind,
     pub label: Cow<'static, str>,
+    /// For what we know nothing about: the script or program file. None if it
+    /// was given code instead.
+    pub file: Option<String>,
 }
 
 fn class(role: Role, kind: Kind, label: impl Into<Cow<'static, str>>) -> Class {
-    Class { role, kind, label: label.into() }
+    Class { role, kind, label: label.into(), file: None }
+}
+
+fn own(file: &str, label: String) -> Class {
+    Class { file: Some(file.trim_start_matches("file://").to_string()), ..class(Role::Program, Kind::Other, label) }
 }
 
 /// `comm` is the kernel's name for the process, `exe` the path of its program,
@@ -65,8 +72,11 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
     let exe_name = base(exe);
 
     if is_in(SHELLS, &name) {
-        let role = if waits_for_commands(rest) { Role::Shell } else { Role::Script };
-        return class(role, Kind::Shell, name);
+        return match shell_script(rest) {
+            None => class(Role::Shell, Kind::Shell, name),
+            Some("") => class(Role::Script, Kind::Shell, format!("{name} -c")),
+            Some(file) => Class { role: Role::Script, kind: Kind::Shell, ..own(file, file_name(file).to_string()) },
+        };
     }
     if is_in(WRAPPERS, &name) {
         return class(Role::Wrapper, Kind::Other, name);
@@ -127,8 +137,11 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
     }
     let shown = file_name(first).trim_start_matches('-').to_string();
     // A script that gave itself a title is still a script, wherever node is.
-    let installed = language.is_none() && (exe.is_empty() || is_installed(Path::new(exe)));
-    class(if installed { Role::Unknown } else { Role::Program }, Kind::Other, shown)
+    match language {
+        Some(_) => class(Role::Program, Kind::Other, shown),
+        None if exe.is_empty() || is_installed(Path::new(exe)) => class(Role::Unknown, Kind::Other, shown),
+        None => own(exe, shown),
+    }
 }
 
 /// The arguments, or the words of the title that was written over them.
@@ -173,8 +186,9 @@ fn is_in(table: &'static str, name: &str) -> bool {
 
 const SHELLS: &str = "sh bash zsh fish dash ash ksh mksh tcsh csh nu xonsh elvish pwsh";
 
-/// True for `bash`, `zsh -il`; false for `sh -c ...` and `bash dev.sh`.
-fn waits_for_commands(rest: &[&str]) -> bool {
+/// None for `bash`, `zsh -il`, which wait for commands; `dev.sh` for `bash dev.sh`;
+/// nothing for `sh -c ...`.
+fn shell_script<'a>(rest: &[&'a str]) -> Option<&'a str> {
     let mut args = rest.iter();
     while let Some(arg) = args.next() {
         match *arg {
@@ -182,17 +196,17 @@ fn waits_for_commands(rest: &[&str]) -> bool {
             | "--env-config" => {
                 args.next();
             }
-            "--command" | "-Command" | "-File" | "--commands" => return false,
+            "--command" | "-Command" | "-File" | "--commands" => return Some(""),
             a if a.starts_with("--") => {}
             a if a.starts_with('-') || a.starts_with('+') => {
                 if a.contains('c') {
-                    return false;
+                    return Some("");
                 }
             }
-            _ => return false,
+            file => return Some(file),
         }
     }
-    true
+    None
 }
 
 const WRAPPERS: &str = "
@@ -548,7 +562,7 @@ fn java(rest: &[&str]) -> Class {
         w if w.contains("cloud-firestore-emulator") || w.contains("firebase-database-emulator") => {
             class(Role::Tool, Kind::Server, "firebase")
         }
-        w if w.ends_with(".jar") => class(Role::Program, Kind::Other, file_name(w).to_string()),
+        w if w.ends_with(".jar") => own(w, file_name(w).to_string()),
         w => class(Role::Program, Kind::Other, w.rsplit(['.', '/']).next().unwrap_or(w).to_string()),
     }
 }
@@ -565,7 +579,7 @@ fn dotnet(rest: &[&str]) -> Class {
             "VBCSCompiler" => class(Role::Tool, Kind::Build, "roslyn compiler"),
             "OmniSharp" => class(Role::Lsp, Kind::Lsp, "omnisharp"),
             "Microsoft.CodeAnalysis.LanguageServer" => class(Role::Lsp, Kind::Lsp, "roslyn"),
-            name => class(Role::Program, Kind::Other, name.to_string()),
+            name => own(path, name.to_string()),
         },
         Some((verb, _)) => class(Role::Tool, Kind::Build, format!("dotnet {verb}")),
         None => nameless("dotnet"),
@@ -653,7 +667,7 @@ fn by_script(path: &str, rest: &[&str]) -> Class {
         }
     }
     if let Some(package) = package {
-        return package_tool(&package, rest).unwrap_or_else(|| class(Role::Program, Kind::Other, package));
+        return package_tool(&package, rest).unwrap_or_else(|| own(path, package));
     }
 
     let relative = !path.starts_with('/') && !path.starts_with("file:");
@@ -663,8 +677,10 @@ fn by_script(path: &str, rest: &[&str]) -> Class {
         Some(folder) if relative && is_generic(&lower) => folder.to_string(),
         _ => file.to_string(),
     };
-    let role = if is_installed(Path::new(path)) { Role::Unknown } else { Role::Program };
-    class(role, Kind::Other, label)
+    if is_installed(Path::new(path)) {
+        return class(Role::Unknown, Kind::Other, label);
+    }
+    own(path, label)
 }
 
 /// The parts of a path, with `.` and `..` worked out: `.bin/../vite/bin/vite.js`
@@ -1049,6 +1065,23 @@ mod tests {
     }
 
     #[test]
+    fn where_an_unknown_program_is_kept() {
+        for (line, file) in [
+            ("python3 -u worker.py --all", Some("worker.py")),
+            ("node /w/scripts/build-index.js", Some("/w/scripts/build-index.js")),
+            ("node /w/node_modules/some-dev-thing/dist/index.js", Some("/w/node_modules/some-dev-thing/dist/index.js")),
+            ("bash ./watch.sh", Some("./watch.sh")),
+            ("/w/target/release/crawler --port 1", Some("/w/target/release/crawler")),
+            ("java -jar build/shop.jar", Some("build/shop.jar")),
+            ("python3 -c while(1):pass", None),
+            ("python3 -m shop.worker", None),
+            ("bash -c true", None),
+        ] {
+            assert_eq!(of(line).file.as_deref(), file, "{line}");
+        }
+    }
+
+    #[test]
     fn agents_in_every_disguise() {
         for (comm, exe, args, label) in [
             ("claude", "/home/u/.local/share/claude/versions/2.1.0", "claude --resume", "claude"),
@@ -1110,10 +1143,17 @@ mod tests {
         {
             assert_eq!(of(line).role, Role::Shell, "{line}");
         }
-        for line in
-            ["sh -c vite", "bash -lc true", "bash dev.sh", "zsh -o errexit -c x", "/bin/bash -c source x", "bash -ic x"]
-        {
-            assert_eq!(of(line).role, Role::Script, "{line}");
+        for (line, label) in [
+            ("sh -c vite", "sh -c"),
+            ("bash -lc true", "bash -c"),
+            ("zsh -o errexit -c x", "zsh -c"),
+            ("/bin/bash -c source x", "bash -c"),
+            ("bash -ic x", "bash -c"),
+            ("bash dev.sh", "dev.sh"),
+            ("/bin/sh -e ./bin/watch --all", "watch"),
+        ] {
+            let c = of(line);
+            assert_eq!((c.role, c.label.as_ref()), (Role::Script, label), "{line}");
         }
         assert_eq!(of("timeout 60 node x").role, Role::Wrapper);
         assert_eq!(of("node /w/node_modules/.bin/cross-env A=1 vite").role, Role::Wrapper);

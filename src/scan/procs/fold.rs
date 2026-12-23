@@ -21,6 +21,9 @@ pub struct Node<'a> {
     pub cwd: Option<&'a Path>,
     /// It runs in somebody's project, see [`super::table::is_project`].
     pub in_project: bool,
+    /// We know nothing about it but that it is a script or program of somebody's
+    /// project, see [`super::table::is_homemade`].
+    pub homemade: bool,
     pub tie: Tie,
 }
 
@@ -46,6 +49,9 @@ pub struct Draft {
     pub agent: Option<usize>,
     /// The agent or editor (a draft) right above it.
     pub host: Option<usize>,
+    /// We know nothing about it, so it is worth a mention only if it was left
+    /// alone.
+    pub unknown: bool,
 }
 
 /// What is above the process we are looking at.
@@ -191,7 +197,9 @@ impl Fold<'_> {
             }
             _ if above.host.is_none()
                 && self.is_stranger(end)
-                && !chain.iter().any(|c| self.role(*c) == Role::Launcher) =>
+                && !chain.iter().any(|c| self.role(*c) == Role::Launcher)
+                // `watch.sh` with its `inotifywait`.
+                && !(self.first[end] == NONE && chain.iter().any(|c| self.nodes[*c].homemade)) =>
             {
                 self.place_children(end, Above::default());
             }
@@ -214,7 +222,8 @@ impl Fold<'_> {
         let serves =
             matches!(class.kind, Kind::Build | Kind::Other) && members.iter().any(|m| self.nodes[*m].port.is_some());
         let kind = if serves { Kind::Server } else { class.kind };
-        self.drafts.push(Draft { root: members[0], lead, kind, members, agent: above.agent, host: above.host });
+        let (agent, host) = (above.agent, above.host);
+        self.drafts.push(Draft { root: members[0], lead, kind, members, agent, host, unknown: false });
     }
 
     fn job(&mut self, root: usize, above: Above) {
@@ -239,11 +248,23 @@ impl Fold<'_> {
                 Some(twin) => self.join(Some(twin), &members),
                 None => self.draft(lead, members, above),
             },
-            None => self.join(above.host, &members),
+            None => match self.homemade(&members).filter(|_| above.host.is_none() && elsewhere.is_empty()) {
+                Some(lead) => {
+                    let (agent, host, kind) = (above.agent, above.host, Kind::Other);
+                    self.drafts.push(Draft { root, lead, kind, members, agent, host, unknown: true });
+                }
+                None => self.join(above.host, &members),
+            },
         }
         for i in elsewhere {
             self.place(i, above);
         }
+    }
+
+    /// `worker.py` rather than the `run.sh` that started it.
+    fn homemade(&self, members: &[usize]) -> Option<usize> {
+        let of = |role: Role| members.iter().copied().find(|m| self.nodes[*m].homemade && self.role(*m) == role);
+        of(Role::Program).or_else(|| of(Role::Script))
     }
 
     fn begins_something_else(&self, i: usize, above: Above) -> bool {
@@ -408,6 +429,7 @@ mod tests {
                 port: p.port,
                 cwd: Some(&p.cwd),
                 in_project: p.cwd.starts_with("/w"),
+                homemade: p.cwd.starts_with("/w") && matches!(p.class.role, Role::Program | Role::Script),
                 tie: p.tie,
             })
             .collect();
@@ -420,6 +442,9 @@ mod tests {
                 assert_eq!(d.members[0], d.root);
                 if let Some(agent) = d.agent {
                     text += &format!(" < {}", nodes[drafts[agent].root].pid);
+                }
+                if d.unknown {
+                    text += ", if left alone";
                 }
                 text
             })
@@ -550,10 +575,37 @@ mod tests {
     }
 
     #[test]
-    fn unknown_programs_need_a_port_and_a_project() {
+    fn unknown_programs_need_a_port_or_nobody_and_a_project() {
         assert_eq!(units(vec![p(2, 1, "node server.js").port(3000)]), ["server.js Server: 2"]);
         assert!(units(vec![p(2, 1, "node server.js").port(3000).at("/home/u")]).is_empty());
-        assert!(units(vec![p(2, 1, "node server.js")]).is_empty());
+        assert_eq!(units(vec![p(2, 1, "node server.js")]), ["server.js Other: 2, if left alone"]);
+        assert!(units(vec![p(2, 1, "node server.js").at("/home/u")]).is_empty());
+        assert!(units(vec![p(2, 1, "/usr/bin/something")]).is_empty());
+        let table = vec![
+            p(2, 1, "bash ./run.sh"),
+            p(3, 2, "python3 worker.py"),
+            p(4, 3, "/usr/bin/ffmpeg -i x"),
+            p(5, 1, "bash ./watch.sh"),
+            p(6, 5, "/usr/bin/inotifywait -m src"),
+            // Somebody works in there.
+            p(7, 1, "python3 terminal.py"),
+            p(8, 7, "zsh").tty(),
+            // What a container was started with keeps all of its programs apart.
+            p(10, 1, "bash ./entrypoint.sh"),
+            p(11, 10, "/usr/bin/some-supervisor"),
+            p(12, 11, "node /w/node_modules/.bin/vite").port(5173),
+            p(13, 11, "node api.js").port(3000),
+        ];
+        assert_eq!(
+            units(table),
+            [
+                "worker.py Other: 2 3 4, if left alone",
+                "watch.sh Other: 5 6, if left alone",
+                "zsh Shell: 8",
+                "vite Server: 12",
+                "api.js Server: 13"
+            ]
+        );
         assert!(units(vec![p(2, 1, "/usr/bin/evolution").port(3000).at("/")]).is_empty());
         assert_eq!(units(vec![p(2, 1, "/usr/bin/something").port(3000)]), ["something Server: 2"]);
         for desktop in ["firefox", "/opt/google/chrome/chrome", "spotify", "ssh -L 5432:db:5432 box", "tmux"] {
@@ -625,7 +677,15 @@ mod tests {
             p(6, 1, "bash -c 'sleep 100'"),
             p(7, 6, "sleep 100"),
         ];
-        assert_eq!(units(table), ["context7-mcp Other: 2 3", "headless chrome Test: 4", "esbuild Build: 5"]);
+        assert_eq!(
+            units(table),
+            [
+                "context7-mcp Other: 2 3",
+                "headless chrome Test: 4",
+                "esbuild Build: 5",
+                "bash -c Other: 6 7, if left alone"
+            ]
+        );
     }
 
     #[test]
