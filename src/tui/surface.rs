@@ -19,7 +19,6 @@ pub struct Style {
     pub bg: Ink,
     pub bold: bool,
     pub dim: bool,
-    pub reverse: bool,
 }
 
 impl Style {
@@ -115,8 +114,6 @@ impl Surface {
             if w == 2 && col + 1 < self.cols {
                 self.put(col + 1, y, ' ', st);
                 self.cells[y * self.cols + col + 1].ch = '\0';
-                // put() above blanked the first half; set it again.
-                self.cells[y * self.cols + col].ch = ch;
             }
             col += w;
         }
@@ -191,12 +188,11 @@ pub fn fit(s: &str, max: usize) -> String {
 pub struct Painter {
     shown: Option<Surface>,
     depth: Depth,
-    buf: Vec<u8>,
 }
 
 impl Painter {
     pub fn new(depth: Depth) -> Self {
-        Painter { shown: None, depth, buf: Vec::new() }
+        Painter { shown: None, depth }
     }
 
     /// Send everything next time: after a resize, or when something else drew.
@@ -206,10 +202,10 @@ impl Painter {
 
     /// Returns how many bytes it took.
     pub fn paint(&mut self, next: &Surface, out: &mut impl Write) -> io::Result<usize> {
-        self.buf.clear();
+        let mut buf = Vec::new();
         let prev = self.shown.as_ref().filter(|p| p.cols == next.cols && p.rows == next.rows);
         if prev.is_none() {
-            self.buf.extend_from_slice(b"\x1b[0m\x1b[2J");
+            buf.extend_from_slice(b"\x1b[0m\x1b[2J");
         }
         let mut style: Option<Style> = None;
         for y in 0..next.rows {
@@ -224,39 +220,39 @@ impl Painter {
                     continue;
                 }
                 if at != Some(x) {
-                    let _ = write!(self.buf, "\x1b[{};{}H", y + 1, x + 1);
+                    let _ = write!(buf, "\x1b[{};{}H", y + 1, x + 1);
                 }
                 let mut wanted = cell.style;
-                if let Some(now) = style.filter(|_| cell.ch == ' ' && !wanted.reverse) {
+                if let Some(now) = style.filter(|_| cell.ch == ' ') {
                     // Of a blank, only its ground is seen.
-                    wanted = Style { bg: wanted.bg, reverse: false, ..now };
+                    wanted = Style { bg: wanted.bg, ..now };
                 }
-                change_style(&mut self.buf, style, wanted, self.depth);
+                change_style(&mut buf, style, wanted, self.depth);
                 style = Some(wanted);
                 let mut utf = [0u8; 4];
-                self.buf.extend_from_slice(cell.ch.encode_utf8(&mut utf).as_bytes());
+                buf.extend_from_slice(cell.ch.encode_utf8(&mut utf).as_bytes());
                 at = Some(x + cell.ch.width().unwrap_or(1).max(1));
             }
         }
-        if !self.buf.is_empty() {
+        if !buf.is_empty() {
             out.write_all(b"\x1b[?2026h")?;
-            out.write_all(&self.buf)?;
+            out.write_all(&buf)?;
             out.write_all(b"\x1b[0m\x1b[?2026l")?;
             out.flush()?;
         }
         self.shown = Some(next.clone());
-        Ok(self.buf.len())
+        Ok(buf.len())
     }
 }
 
 /// Go from one style to another, saying only what is different: a screen full of
 /// light is mostly this.
 fn change_style(buf: &mut Vec<u8>, from: Option<Style>, to: Style, depth: Depth) {
-    let known = from.filter(|f| (f.bold, f.dim, f.reverse) == (to.bold, to.dim, to.reverse));
+    let known = from.filter(|f| (f.bold, f.dim) == (to.bold, to.dim));
     let mut codes = String::new();
     if known.is_none() {
         codes.push('0');
-        for (on, code) in [(to.bold, ";1"), (to.dim, ";2"), (to.reverse, ";7")] {
+        for (on, code) in [(to.bold, ";1"), (to.dim, ";2")] {
             codes += if on { code } else { "" };
         }
     }

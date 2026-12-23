@@ -1,12 +1,12 @@
 //! App -> Surface. Pure.
 
-use super::app::{is_about, App, Hit, Line, Press, Shown, Spot, View};
+use super::app::{is_about, App, Hit, Line, Press, Sheet, Shown, Spot, View};
 use super::magic::Area;
 use super::surface::{fit, width, Style, Surface};
 use super::theme::Theme;
-use super::words::{self, Tone};
+use super::words::{self, Fact, Tone};
 use crate::model::{Group, Item, Key, Kind, Unit, What};
-use crate::triage::{ago, amount, bytes};
+use crate::triage::{ago, amount, bytes, count};
 use crossterm::event::KeyCode;
 use std::borrow::Cow;
 
@@ -16,7 +16,8 @@ pub const LEAST: (usize, usize) = (60, 16);
 /// Everything starts here: heart, names, titles, keys. Signs hang in the margin.
 const LEFT: usize = 3;
 const WIDEST: usize = 124;
-/// The first line of the list, below the heart.
+/// The first line of the heart, and that of the list below it.
+const HEAD: usize = 1;
 const LIST: usize = 5;
 /// From this many rows up there are blank lines around things.
 const ROOMY: usize = 24;
@@ -29,13 +30,11 @@ struct Frame {
     /// Where the content begins, and how wide it is, margins not included.
     x: usize,
     w: usize,
-    head: usize,
-    list: usize,
     list_h: usize,
-    /// First line of the keys or of the sheet.
+    /// First line of the keys or of the sheet, and the one below their last.
     foot: usize,
-    /// Room for blank lines around the list, and in the sheet.
-    roomy: bool,
+    end: usize,
+    /// Room for blank lines in the sheet.
     airy: bool,
 }
 
@@ -53,19 +52,19 @@ impl Frame {
 
 fn frame(app: &App) -> Frame {
     let (cols, rows) = app.size;
-    let roomy = rows >= ROOMY;
+    let roomy = usize::from(rows >= ROOMY);
     let w = (cols - LEFT - if cols >= 80 { 3 } else { 1 }).min(WIDEST - 2 * LEFT);
     // On a wide screen, a page in the middle.
     let x = LEFT + cols.saturating_sub(WIDEST) / 2;
-    let end = rows - usize::from(roomy);
+    let end = rows - roomy;
     let (foot_h, airy) = match &app.sheet {
-        Some(_) => sheet_height(app, sheet_lines(app, w).len(), roomy),
-        None => (1, roomy),
+        Some(sheet) => sheet_height(app, sheet, sheet_lines(app, sheet, w).len()),
+        None => (1, false),
     };
     let foot = end.saturating_sub(foot_h);
-    let gap = 1 + usize::from(roomy && app.sheet.is_none());
+    let gap = if app.sheet.is_none() { 1 + roomy } else { 1 };
     let list_h = foot.saturating_sub(LIST + gap);
-    Frame { x, w, head: 1, list: LIST, list_h, foot, roomy, airy }
+    Frame { x, w, list_h, foot, end, airy }
 }
 
 /// Lines of the list, its title line included.
@@ -99,10 +98,10 @@ pub fn draw(app: &App, theme: &Theme) -> Shown {
     }
     // Light falls on everything but a question.
     app.magic.draw_effects(&mut c.s, theme, app.time);
-    if app.sheet.is_some() {
-        c.sheet(app, &f);
+    if let Some(sheet) = &app.sheet {
+        c.sheet(app, sheet, &f);
     }
-    let list = Area { x: f.edge(), y: f.list, w: (f.w + 2 * LEFT).min(app.size.0), h: f.list_h };
+    let list = Area { x: f.edge(), y: LIST, w: (f.w + 2 * LEFT).min(app.size.0), h: f.list_h };
     Shown {
         hits: c.hits,
         list: Some(list),
@@ -118,14 +117,6 @@ struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
-    fn tone(&self, tone: Tone) -> Style {
-        match tone {
-            Tone::Soft => self.t.soft,
-            Tone::Faint => self.t.faint,
-            Tone::Amber => self.t.amber,
-        }
-    }
-
     fn too_small(&mut self, app: &App) {
         let (cols, rows) = app.size;
         let lines = ["cure needs a little more room,".to_string(), format!("{} by {} at least.", LEAST.0, LEAST.1)];
@@ -138,7 +129,7 @@ impl Canvas<'_> {
     // ------------------------------------------------------------- the header
 
     fn header(&mut self, app: &App, f: &Frame) {
-        app.magic.draw_heart(&mut self.s, self.t, f.x, f.head, app.time);
+        app.magic.draw_heart(&mut self.s, self.t, f.x, HEAD, app.time);
         let x = f.x + 7 + 3;
         let right = f.x + f.w;
         let m = &app.world.machine;
@@ -151,7 +142,7 @@ impl Canvas<'_> {
             ];
             let wide = lines.iter().map(|l| width(l)).max().unwrap_or(0);
             for (i, l) in lines.iter().enumerate() {
-                self.s.text_right(right - wide, f.head + i, wide, l, self.t.faint);
+                self.s.text_right(right - wide, HEAD + i, wide, l, self.t.faint);
             }
             w -= wide + 3;
         }
@@ -160,12 +151,12 @@ impl Canvas<'_> {
         let first = wrap(&first, w);
         let rest = wrap(&rest, w);
         // A single line stands in the middle of the heart.
-        let mut y = f.head + usize::from(first.len() + rest.len() == 1);
+        let mut y = HEAD + usize::from(first.len() + rest.len() == 1);
         for line in first.iter().take(2) {
             self.s.text(x, y, w, line, self.t.text.bold());
             y += 1;
         }
-        for line in rest.iter().take((f.head + 3).saturating_sub(y)) {
+        for line in rest.iter().take((HEAD + 3).saturating_sub(y)) {
             self.sentence_line(x, y, w, line);
             y += 1;
         }
@@ -198,7 +189,7 @@ impl Canvas<'_> {
         let cols = Cols::for_rows(app, f);
         self.title(app, f, &cols);
         for (i, line) in app.lines.iter().enumerate().skip(app.top).take(f.list_h - 1) {
-            let y = f.list + 1 + i - app.top;
+            let y = LIST + 1 + i - app.top;
             match line {
                 Line::Gap => {}
                 // Not as the last thing on the screen, with nothing below it.
@@ -212,14 +203,7 @@ impl Canvas<'_> {
                         self.row(app, f, &cols, item, y);
                     }
                 }
-                Line::Fact(_, fact) => {
-                    let (x, at) = (f.x + 2, cols.facts);
-                    self.s.text(x, y, at - x, fact.label, self.t.faint);
-                    let style = self.tone(fact.tone);
-                    let room = f.x + f.w - at;
-                    let text = if fact.label == "folder" { fit_path(&fact.text, room) } else { fact.text.clone() };
-                    self.s.text(at, y, room, &text, style);
-                }
+                Line::Fact(_, fact) => self.fact(f, fact, f.x + 2, cols.facts, y),
                 Line::Program(r, id) => {
                     if let (Some(item), Some(u)) = (app.rows.get(*r), app.world.unit(*id)) {
                         let first = !matches!(app.lines.get(i.wrapping_sub(1)), Some(Line::Program(..)));
@@ -231,23 +215,23 @@ impl Canvas<'_> {
         let below = app.lines.iter().skip(app.top + f.list_h - 1).filter(|l| matches!(l, Line::Row(_))).count();
         if below > 0 && app.sheet.is_none() {
             // At the right edge, or it would look like one of the rows.
-            self.s.text_right(f.x, f.list + f.list_h, f.w, &format!("{below} more below"), self.t.faint);
+            self.s.text_right(f.x, LIST + f.list_h, f.w, &format!("{below} more below"), self.t.faint);
         }
     }
 
     /// The first line: the group that the topmost row is in, and what the columns are.
     fn title(&mut self, app: &App, f: &Frame, cols: &Cols) {
-        let y = f.list;
-        let above = app.lines[..(app.top + 1).min(app.lines.len())].iter().rev();
-        let group = above.filter_map(|l| if let Line::Title(g) = l { Some(*g) } else { None }).next();
-        let title = group.map_or("", |g| title_of(app.view, g));
+        let y = LIST;
+        let mut above = app.lines.iter().take(app.top + 1).rev();
+        let title = above.find_map(|l| if let Line::Title(g) = l { Some(title_of(app.view, *g)) } else { None });
         let style = if app.sheet.is_some() { self.t.faint } else { self.t.text };
-        self.s.text(f.x, y, 20, title, style.bold());
+        self.s.text(f.x, y, 20, title.unwrap_or(""), style.bold());
         let faint = self.t.faint;
         if let Some((x, w)) = cols.running {
             self.s.text(x, y, w, "running", faint);
         }
-        for (col, name) in [(cols.cpu, "cpu"), (cols.memory, "memory"), (cols.disk, "disk"), (cols.age, cols.age_name)] {
+        let age = if app.view == View::Left { "idle" } else { "age" };
+        for (col, name) in [(cols.cpu, "cpu"), (cols.memory, "memory"), (cols.disk, "disk"), (cols.age, age)] {
             if let Some((x, w)) = col {
                 self.s.text_right(x, y, w, name, faint);
             }
@@ -271,16 +255,13 @@ impl Canvas<'_> {
             self.cursor(f, y);
         }
         let t = self.t;
-        let chosen = app.is_chosen(&item.key);
         let now = app.run.as_ref().and_then(|r| r.now.as_ref()).is_some_and(|k| is_about(k, &item.key));
         // With a question open, only what it is about is lit.
         let aside = app.sheet.is_some() && !app.is_asked(&item.key);
         let or_faint = |s: Style| if aside { t.faint } else { s };
-        if now {
-            self.s.put(f.x - 2, y, app.magic.mark(app.time), if on { t.rose.on(t.row) } else { t.rose });
-        } else if chosen {
-            self.s.text(f.x - 2, y, 1, "✦", t.rose);
-        } else if is_pinned(app, &item.key) {
+        if now || app.is_chosen(&item.key) {
+            self.s.text(f.x - 2, y, 1, if now { app.magic.mark(app.time) } else { "✦" }, t.rose);
+        } else if app.is_pinned(&item.key) {
             self.s.text(f.x - 2, y, 1, "♡", t.faint);
         } else if let Some(u) = agent_of(app, item).filter(|_| cols.running.is_none()) {
             self.s.text(f.x - 2, y, 1, "●", self.agent(app, u, aside));
@@ -325,8 +306,7 @@ impl Canvas<'_> {
                 // Nothing that anybody would clear it for.
                 Some(..MB) => {}
                 Some(d) => self.number(x, y, w, &bytes(d), aside),
-                None if is_measurable(app, &item.key) => self.s.text_right(x, y, w, "…", t.faint),
-                None => {}
+                None => self.s.text_right(x, y, w, "…", t.faint),
             }
         }
         if let Some((x, w)) = cols.age.filter(|_| item.touched > 0) {
@@ -413,6 +393,19 @@ impl Canvas<'_> {
         }
     }
 
+    /// The label at `x`, the text at `at`.
+    fn fact(&mut self, f: &Frame, fact: &Fact, x: usize, at: usize, y: usize) {
+        self.s.text(x, y, at - x, fact.label, self.t.faint);
+        let style = match fact.tone {
+            Tone::Soft => self.t.soft,
+            Tone::Faint => self.t.faint,
+            Tone::Amber => self.t.amber,
+        };
+        let room = f.x + f.w - at;
+        let text = if fact.label == "folder" { fit_path(&fact.text, room) } else { fact.text.clone() };
+        self.s.text(at, y, room, &text, style);
+    }
+
     fn nothing(&mut self, app: &App, f: &Frame) {
         let (first, second) = if let Some(s) = app.search.as_ref().filter(|s| !s.text.is_empty()) {
             (format!("Nothing matches \u{201c}{}\u{201d}.", s.text), "")
@@ -425,8 +418,8 @@ impl Canvas<'_> {
         } else {
             return;
         };
-        self.s.text(f.x, f.list + 1, f.w, &first, self.t.soft);
-        self.s.text(f.x, f.list + 2, f.w, second, self.t.faint);
+        self.s.text(f.x, LIST + 1, f.w, &first, self.t.soft);
+        self.s.text(f.x, LIST + 2, f.w, second, self.t.faint);
     }
 
     // --------------------------------------------------------------- the foot
@@ -440,7 +433,7 @@ impl Canvas<'_> {
             if s.typing {
                 self.s.text(x, f.foot, 1, "▏", self.t.rose);
             }
-            let found = if s.text.is_empty() || n == 0 { String::new() } else { words::count(n, "match") };
+            let found = if s.text.is_empty() || n == 0 { String::new() } else { count(n, "match", "matches") };
             self.s.text(x + 2, f.foot, 14, &found, self.t.faint);
             let hints: Vec<Hint> = if s.typing {
                 vec![Hint::new("enter", "done", KeyCode::Enter), Hint::new("esc", "show all", KeyCode::Esc)]
@@ -473,8 +466,7 @@ impl Canvas<'_> {
         x + used + 1 + self.s.text(x + used + 1, y, width(&h.1), &h.1, self.t.soft)
     }
 
-    fn sheet(&mut self, app: &App, f: &Frame) {
-        let Some(sheet) = &app.sheet else { return };
+    fn sheet(&mut self, app: &App, sheet: &Sheet, f: &Frame) {
         let (x, t) = (f.x, self.t);
         let gap = usize::from(f.airy);
         let mut y = f.foot;
@@ -493,14 +485,12 @@ impl Canvas<'_> {
         }
         self.s.text_right(x, y, f.w, &back, t.soft);
         y += 1 + gap;
-        let lines = sheet_lines(app, f.w);
-        let room = sheet_room(app);
+        let lines = sheet_lines(app, sheet, f.w);
+        let room = sheet_room(sheet, f);
         let below = lines.len().saturating_sub(sheet.top + room);
         let shown = room - usize::from(below > 0).min(room);
-        for (label, text, tone) in lines.iter().skip(sheet.top).take(shown) {
-            self.s.text(x, y, LABEL, label, t.faint);
-            let style = self.tone(*tone);
-            self.s.text(x + LABEL, y, f.w - LABEL, text, style);
+        for fact in lines.iter().skip(sheet.top).take(shown) {
+            self.fact(f, fact, x, x + LABEL, y);
             y += 1;
         }
         if below > 0 {
@@ -566,14 +556,14 @@ impl Canvas<'_> {
         let half = KEYS.len() / 2;
         let col = (f.w / 2).clamp(34, 46);
         for (i, (key, what)) in KEYS.iter().enumerate() {
-            let (x, y) = (f.x + i / half * col, f.list + i % half);
-            if y < f.list + f.list_h {
+            let (x, y) = (f.x + i / half * col, LIST + i % half);
+            if y < LIST + f.list_h {
                 self.s.text(x, y, 6, key, self.t.rose);
                 self.s.text(x + 7, y, col - 8, what, self.t.soft);
             }
         }
-        let y = f.list + half + 1;
-        if y + GROUPS.len() <= f.list + f.list_h {
+        let y = LIST + half + 1;
+        if y + GROUPS.len() <= LIST + f.list_h {
             for (i, (group, what)) in GROUPS.iter().enumerate() {
                 self.s.text(f.x, y + i, 14, title_of(View::Left, *group), self.t.text.bold());
                 self.s.text(f.x + 14, y + i, f.w - 14, what, self.t.soft);
@@ -589,57 +579,55 @@ const LABEL: usize = 11;
 
 /// What the plan does, broken into lines. The names of the worktrees are among
 /// them unless all of them are in sight above.
-fn sheet_lines(app: &App, w: usize) -> Vec<(&'static str, String, Tone)> {
-    let Some(sheet) = &app.sheet else { return Vec::new() };
+fn sheet_lines(app: &App, sheet: &Sheet, w: usize) -> Vec<Fact> {
     let lines = |in_sight: bool| {
         let mut out = Vec::new();
         for fact in words::deeds(&sheet.plan, &app.world, in_sight) {
-            for (i, line) in wrap(&fact.text, w - LABEL).into_iter().enumerate() {
-                out.push((if i == 0 { fact.label } else { "" }, line, fact.tone));
+            for (i, text) in wrap(&fact.text, w - LABEL).into_iter().enumerate() {
+                out.push(Fact { label: if i == 0 { fact.label } else { "" }, text, tone: fact.tone });
             }
         }
         out
     };
     let short = lines(true);
-    let roomy = app.size.1 >= ROOMY;
-    let below = sheet_height(app, short.len(), roomy).0 + usize::from(roomy);
+    let below = sheet_height(app, sheet, short.len()).0 + usize::from(app.size.1 >= ROOMY);
     let list_h = app.size.1.saturating_sub(below + LIST + 1);
     if app.asked_about().is_some_and(|lines| lines.len() < list_h) { short } else { lines(false) }
 }
 
 /// Lines of the sheet apart from those.
-fn sheet_rest(app: &App, airy: bool) -> usize {
-    let comfort = app.sheet.as_ref().is_some_and(|s| !words::comfort(&s.plan).is_empty());
-    3 + usize::from(comfort) + if airy { 3 + usize::from(comfort) } else { 0 }
+fn sheet_rest(sheet: &Sheet, airy: bool) -> usize {
+    let parts = 3 + usize::from(!words::comfort(&sheet.plan).is_empty());
+    if airy { 2 * parts } else { parts }
 }
 
 /// The height of the sheet, and whether there is room for blank lines in it.
-fn sheet_height(app: &App, lines: usize, roomy: bool) -> (usize, bool) {
+fn sheet_height(app: &App, sheet: &Sheet, lines: usize) -> (usize, bool) {
+    let roomy = app.size.1 >= ROOMY;
     // Something of the list stays in sight, more if there is room.
     let most = app.size.1 - LIST - if roomy { 6 } else { 4 };
-    let full = sheet_rest(app, true) + lines;
-    if roomy && full <= most { (full, true) } else { ((sheet_rest(app, false) + lines).min(most), false) }
+    let full = sheet_rest(sheet, true) + lines;
+    if roomy && full <= most { (full, true) } else { ((sheet_rest(sheet, false) + lines).min(most), false) }
 }
 
 /// How many of the lines are seen at once.
-fn sheet_room(app: &App) -> usize {
-    let f = frame(app);
-    let end = app.size.1 - usize::from(f.roomy);
-    (end - f.foot).saturating_sub(sheet_rest(app, f.airy))
+fn sheet_room(sheet: &Sheet, f: &Frame) -> usize {
+    (f.end - f.foot).saturating_sub(sheet_rest(sheet, f.airy))
 }
 
 /// How far the sheet can be scrolled.
-pub fn sheet_slack(app: &App) -> usize {
-    sheet_lines(app, frame(app).w).len().saturating_sub(sheet_room(app))
+pub fn sheet_slack(app: &App, sheet: &Sheet) -> usize {
+    let f = frame(app);
+    sheet_lines(app, sheet, f.w).len().saturating_sub(sheet_room(sheet, &f))
 }
 
 // ------------------------------------------------------------------- the keys
 
 /// Key, what it does, and what a click on it presses.
-struct Hint(&'static str, Cow<'static, str>, KeyCode);
+struct Hint(&'static str, String, KeyCode);
 
 impl Hint {
-    fn new(key: &'static str, what: impl Into<Cow<'static, str>>, code: KeyCode) -> Hint {
+    fn new(key: &'static str, what: impl Into<String>, code: KeyCode) -> Hint {
         Hint(key, what.into(), code)
     }
 
@@ -659,8 +647,8 @@ fn hints(app: &App) -> Vec<Hint> {
     let mut out = Vec::new();
     let marked = app.marks.len();
     if let Some(item) = app.current() {
-        let pinned = is_pinned(app, &item.key);
-        let open = matches!(&app.spot, Some(Spot::Row(k)) if app.is_open(k));
+        let pinned = app.is_pinned(&item.key);
+        let open = matches!(&app.spot, Some(Spot::Row(k)) if app.opened.contains(k));
         if !pinned {
             out.push(Hint::new("space", "mark", ch(' ')));
         }
@@ -669,7 +657,7 @@ fn hints(app: &App) -> Vec<Hint> {
         } else if !pinned {
             out.push(Hint::new("x", if app.only_stops(&item.key) { "stop" } else { "clear" }, ch('x')));
         }
-        if app.view == View::Left && app.sweepable() > 0 && marked == 0 {
+        if app.view == View::Left && !app.swept().is_empty() && marked == 0 {
             out.push(Hint::new("s", "sweep", ch('s')));
         }
         out.push(Hint::new("enter", if open { "close" } else { "open" }, KeyCode::Enter));
@@ -678,7 +666,7 @@ fn hints(app: &App) -> Vec<Hint> {
         }
         if pinned {
             out.push(Hint::new("p", "stop keeping", ch('p')));
-        } else if open && app.pinned().is_some() {
+        } else if open && app.keepable().is_some() {
             out.push(Hint::new("p", "keep", ch('p')));
         }
         if open && app.has_builds() {
@@ -705,7 +693,6 @@ struct Cols {
     memory: Option<(usize, usize)>,
     disk: Option<(usize, usize)>,
     age: Option<(usize, usize)>,
-    age_name: &'static str,
     /// Where the text of an opened row starts.
     facts: usize,
     short: bool,
@@ -716,115 +703,104 @@ const NAME: usize = 32;
 
 impl Cols {
     fn for_rows(app: &App, f: &Frame) -> Cols {
-        let Frame { x: left_edge, w, .. } = *f;
         let rows = &app.rows;
-        let longest = |f: &dyn Fn(&Item) -> usize| rows.iter().map(f).max().unwrap_or(0);
         let left = app.view == View::Left;
-        let full_name = longest(&|i| width(&i.name)).max(12);
-        let mut name = full_name.min(NAME);
-        let mut repo = longest(&|i| i.repo.as_deref().map_or(0, width)).min(20);
-        if left && app.world.repos.len() < 2 {
-            repo = 0;
-        }
-        let mut short = false;
+        let longest = |f: &dyn Fn(&Item) -> usize| rows.iter().map(f).max().unwrap_or(0);
         // A row where nothing runs can write on into the next column.
-        let reasons = |beside: usize, f: &dyn Fn(&str) -> usize| {
-            let rows = rows.iter().filter(|i| beside == 0 || running_width(app, i) > 0);
-            let reason = |i: &Item| f(&if beside > 0 { without_name(&i.reason) } else { Cow::from(&i.reason) });
+        let reasons = |beside: bool, short: bool| {
+            let rows = rows.iter().filter(|i| !beside || running_width(app, i) > 0);
+            let reason = |i: &Item| {
+                let text = if beside { without_name(&i.reason) } else { Cow::from(&i.reason) };
+                width(if short { shorter(&text) } else { &text })
+            };
             rows.map(reason).max().unwrap_or(0).clamp(16, 34)
         };
+        let full_name = longest(&|i| width(&i.name)).max(12);
         let full_running = if left { longest(&|i| running_width(app, i)).min(30) } else { 0 };
-        let full_reason = reasons(full_running, &width);
-        let mut reason = full_reason;
-        let mut running = full_running;
-        let mut cpu = if left { 0 } else { 4 };
-        let mut memory = longest(&|i| if i.memory >= MB { width(&bytes(i.memory)).max(6) } else { 0 });
-        let mut disk = if left { longest(&|i| width(&bytes(i.disk.unwrap_or(0)))).max(6) } else { 0 };
-        let mut age = 4;
-        let mut gap = 3;
-        let need = |name, repo, reason, running, cpu, memory, disk, age, gap| {
-            let texts = [name, repo, reason, running];
-            let numbers = [cpu, memory, disk, age];
-            let all: usize = texts.iter().sum::<usize>() + numbers.iter().sum::<usize>();
-            let text_gaps = texts.iter().filter(|w| **w > 0).count().saturating_sub(1) * gap;
-            all + text_gaps + numbers.iter().filter(|w| **w > 0).count() * 2
+        let full_repo = longest(&|i| i.repo.as_deref().map_or(0, width)).min(20);
+
+        // Four columns of text, four of numbers, and the space after a text.
+        let [name, repo, reason, running, cpu, memory, disk, age, gap]: [usize; 9] = std::array::from_fn(|i| i);
+        let mut w = [
+            full_name.min(NAME),
+            if left && app.world.repos.len() < 2 { 0 } else { full_repo },
+            reasons(full_running > 0, false),
+            full_running,
+            if left { 0 } else { 4 },
+            longest(&|i| if i.memory >= MB { width(&bytes(i.memory)).max(6) } else { 0 }),
+            if left { longest(&|i| width(&bytes(i.disk.unwrap_or(0)))).max(6) } else { 0 },
+            4,
+            3,
+        ];
+        let there = |cols: &[usize]| cols.iter().filter(|w| **w > 0).count();
+        let need = |w: &[usize; 9]| {
+            let gaps = (there(&w[..cpu]) - 1) * w[gap] + there(&w[cpu..gap]) * 2;
+            w[..gap].iter().sum::<usize>() + gaps
         };
         // A few long names do not take the room of everything else.
         let few_longer = |than: usize| rows.iter().filter(|i| width(&i.name) > than).count() * 4 <= rows.len();
-        // What gives way, in this order, until everything fits.
-        for concession in 0.. {
-            let over = need(name, repo, reason, running, cpu, memory, disk, age, gap).saturating_sub(w);
+        // What gives way until everything fits, in this order, and how much of it
+        // stays. Which of two agents it is depends on where it runs.
+        let (first, second) = if left { (repo, age) } else { (age, repo) };
+        let order = [
+            (running, 20), (gap, 2), (reason, 34), (running, 15), (name, 22), (reason, 20), (first, 0),
+            (second, 0), (running, 0), (cpu, 0), (name, 20), (disk, 0), (memory, 0), (name, 0),
+        ];
+        let mut short = false;
+        for (col, least) in order {
+            let over = need(&w).saturating_sub(f.w);
             if over == 0 {
                 break;
             }
-            match concession {
-                0 => running -= over.min(running.saturating_sub(20)),
-                1 => gap = 2,
-                2 => {
+            w[col] = match least {
+                // First, its last word goes.
+                34 => {
                     short = true;
-                    reason = reasons(running, &|r| width(shorter(r)));
+                    reasons(w[running] > 0, true)
                 }
-                3 => running -= over.min(running.saturating_sub(15)),
-                4 if few_longer(22) => name -= over.min(name.saturating_sub(22)),
-                5 => reason -= over.min(reason.saturating_sub(20)),
-                // Which of two agents it is depends on where it runs.
-                6 if left => repo = 0,
-                6 => age = 0,
-                7 if left => age = 0,
-                7 => repo = 0,
-                8 => running = 0,
-                9 => cpu = 0,
-                10 if few_longer(20) => name -= over.min(name.saturating_sub(20)),
-                11 => disk = 0,
-                12 => memory = 0,
-                4 | 10 => {}
-                _ => {
-                    name = name.saturating_sub(over);
-                    break;
-                }
-            }
+                0 if col != name => 0,
+                1.. if col == name && !few_longer(least) => w[col],
+                _ => w[col] - over.min(w[col].saturating_sub(least)),
+            };
         }
         // What is left over goes back to the texts first, then between the columns.
-        let mut spare = w.saturating_sub(need(name, repo, reason, running, cpu, memory, disk, age, gap));
-        let mut grow = |col: &mut usize, full: usize| {
-            let more = spare.min(full.saturating_sub(*col));
-            *col += more;
+        let mut spare = f.w.saturating_sub(need(&w));
+        let beside = w[running] > 0;
+        let full_reason = reasons(beside, false);
+        let full_running = if beside { full_running } else { 0 };
+        let full = [(reason, reasons(beside, true)), (running, full_running), (reason, full_reason), (name, full_name)];
+        for (col, full) in full {
+            let more = spare.min(full.saturating_sub(w[col]));
+            w[col] += more;
             spare -= more;
-        };
-        grow(&mut reason, reasons(running, &|r| width(shorter(r))));
-        if running > 0 {
-            grow(&mut running, full_running);
         }
-        let full_reason = reasons(running, &width);
-        grow(&mut reason, full_reason);
-        short &= reason < full_reason;
-        grow(&mut name, full_name);
-        let texts = 1 + usize::from(repo > 0) + usize::from(running > 0);
-        let gap = gap + (spare / texts).min(4);
-        let mut x = left_edge;
-        let mut text = |w: usize| {
-            let at = (x, w);
-            x += if w > 0 { w + gap } else { 0 };
-            (w > 0).then_some(at)
-        };
-        let name = text(name).unwrap_or((left_edge, 0));
-        let repo = text(repo);
-        let reason = text(reason).unwrap_or((left_edge, 0));
-        let running = text(running);
+        short &= w[reason] < full_reason;
+        let space = w[gap] + (spare / (there(&w[..cpu]) - 1)).min(4);
+
+        let mut at = [None; 8];
+        let mut x = f.x;
+        for col in (name..cpu).filter(|col| w[*col] > 0) {
+            at[col] = Some((x, w[col]));
+            x += w[col] + space;
+        }
         // Numbers stand at the right edge.
-        let mut end = left_edge + w;
-        let mut number = |w: usize| {
-            end -= w;
-            let at = (end, w);
-            end -= if w > 0 { 2 } else { 0 };
-            (w > 0).then_some(at)
-        };
-        let age = number(age);
-        let disk = number(disk);
-        let memory = number(memory);
-        let cpu = number(cpu);
-        let facts = repo.map_or(left_edge + 13, |(x, _)| x).clamp(left_edge + 13, left_edge + 30);
-        Cols { name, repo, reason, running, cpu, memory, disk, age, age_name: if left { "idle" } else { "age" }, facts, short }
+        let mut end = f.x + f.w;
+        for col in (cpu..gap).rev().filter(|col| w[*col] > 0) {
+            at[col] = Some((end - w[col], w[col]));
+            end -= w[col] + 2;
+        }
+        Cols {
+            name: at[name].unwrap_or_default(),
+            repo: at[repo],
+            reason: at[reason].unwrap_or_default(),
+            running: at[running],
+            cpu: at[cpu],
+            memory: at[memory],
+            disk: at[disk],
+            age: at[age],
+            facts: at[repo].map_or(0, |(x, _)| x).clamp(f.x + 13, f.x + 30),
+            short,
+        }
     }
 }
 
@@ -870,16 +846,8 @@ fn title_with_sign(u: &Unit) -> String {
     if u.kind == Kind::Agent { format!("● {}", u.title()) } else { u.title() }
 }
 
-fn is_pinned(app: &App, key: &Key) -> bool {
-    matches!(key, Key::Worktree(p) if app.world.worktree(p).is_some_and(|w| w.pin().is_some()))
-}
-
 fn agent_of<'a>(app: &'a App, item: &Item) -> Option<&'a Unit> {
     item.running.iter().filter_map(|id| app.world.unit(*id)).find(|u| u.kind == Kind::Agent)
-}
-
-fn is_measurable(app: &App, key: &Key) -> bool {
-    matches!(key, Key::Worktree(p) if app.world.worktree(p).is_some_and(|w| w.exists))
 }
 
 /// The end of a path says more than its start.

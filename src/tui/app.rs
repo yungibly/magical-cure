@@ -8,7 +8,7 @@ use super::view;
 use super::words::{self, Fact};
 use crate::act::plan::{self, Choices};
 use crate::model::{
-    Epoch, Group, Item, Key, Kind, Outcome, Plan, Policy, ProcId, Restored, Step, Unit, Update, What, World,
+    Epoch, Group, Item, Key, Kind, Outcome, Plan, Policy, ProcId, Restored, Step, Unit, Update, What, World, Worktree,
 };
 use crate::triage;
 use crossterm::event::{
@@ -31,8 +31,9 @@ pub enum Effect {
     Quit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
+    #[default]
     Left,
     Running,
 }
@@ -110,6 +111,7 @@ pub struct Shown {
     pub surface: Option<Surface>,
 }
 
+#[derive(Default)]
 pub struct App {
     pub world: World,
     pub policy: Policy,
@@ -130,7 +132,7 @@ pub struct App {
     /// False until the user moves: the cursor stays at the top while rows come in.
     settled: bool,
     pub marks: BTreeSet<Key>,
-    opened: BTreeSet<Key>,
+    pub opened: BTreeSet<Key>,
     pub sheet: Option<Sheet>,
     pub search: Option<Search>,
     pub help: bool,
@@ -143,8 +145,9 @@ pub struct App {
     cleared_here: bool,
     stopped_here: bool,
     pub failures: BTreeMap<Key, String>,
-    /// Cleared rows that are turning into light.
+    /// Cleared rows that are turning into light, and what was stopped for them.
     leaving: Vec<Key>,
+    stopped: Vec<ProcId>,
     /// When the last of them began, and when their gaps close. All at once: a
     /// list that jumps at every step cannot be looked at.
     last_start: f64,
@@ -158,7 +161,8 @@ pub struct App {
     /// Seconds since the start.
     pub time: f64,
     pub shown: Shown,
-    drawn: Option<Placing>,
+    /// What decided where on the screen a row was.
+    drawn: Option<(View, bool, [usize; 4])>,
     /// Something changed since the last frame.
     pub dirty: bool,
 }
@@ -169,16 +173,6 @@ const NOTICE: f64 = 9.0;
 const NOTICE_LEAST: f64 = 1.2;
 /// Between two rows that turn into light.
 const WAVE: f64 = 0.07;
-/// What decides where on the screen a row is.
-#[derive(Clone, Copy, PartialEq)]
-struct Placing {
-    view: View,
-    top: usize,
-    lines: usize,
-    size: (usize, usize),
-    help: bool,
-}
-
 /// How long a gap stays open for the next row to follow.
 const PAUSE: f64 = 0.6;
 /// After so many seconds, rows are put in order even if some sizes are missing.
@@ -188,43 +182,7 @@ const BRIEF: Epoch = 10;
 
 impl App {
     pub fn new(world: World, policy: Policy, calm: bool, size: (usize, usize)) -> Self {
-        let mut app = App {
-            date: world.now,
-            measured: false,
-            world,
-            policy,
-            size,
-            view: View::Left,
-            items: Vec::new(),
-            rows: Vec::new(),
-            lines: Vec::new(),
-            top: 0,
-            spot: None,
-            settled: false,
-            marks: BTreeSet::new(),
-            opened: BTreeSet::new(),
-            sheet: None,
-            search: None,
-            help: false,
-            notice: None,
-            run: None,
-            queue: VecDeque::new(),
-            cleared_here: false,
-            stopped_here: false,
-            failures: BTreeMap::new(),
-            leaving: Vec::new(),
-            last_start: 0.0,
-            closes: 0.0,
-            gone: BTreeSet::new(),
-            held: VecDeque::new(),
-            undoable: None,
-            looking_again: false,
-            magic: Magic::new(calm),
-            time: 0.0,
-            shown: Shown::default(),
-            drawn: None,
-            dirty: true,
-        };
+        let mut app = App { date: world.now, world, policy, size, magic: Magic::new(calm), ..App::default() };
         app.refresh();
         app
     }
@@ -251,10 +209,6 @@ impl App {
     /// What was cleared no longer counts, even while its light is still there.
     fn still_here(&self) -> Vec<Item> {
         self.items.iter().filter(|i| !self.is_leaving(&i.key)).cloned().collect()
-    }
-
-    pub fn is_open(&self, key: &Key) -> bool {
-        self.opened.contains(key)
     }
 
     pub fn is_leaving(&self, key: &Key) -> bool {
@@ -300,45 +254,38 @@ impl App {
         }
     }
 
-    /// How many things `s` would clear.
-    pub fn sweepable(&self) -> usize {
-        self.swept().len()
-    }
-
-    fn swept(&self) -> Vec<Key> {
+    /// What `s` would clear.
+    pub fn swept(&self) -> Vec<Key> {
         self.rows.iter().filter(|i| i.group == Group::CanGo && !self.is_leaving(&i.key) && !self.is_under_way(&i.key)).map(|i| i.key.clone()).collect()
     }
 
     /// The checkout the cursor is in or on.
-    fn checkout(&self) -> Option<PathBuf> {
+    fn checkout(&self) -> Option<&Worktree> {
         match self.spot.as_ref()? {
-            Spot::Row(Key::Worktree(p) | Key::Builds(p)) | Spot::Program(Key::Worktree(p), _) => Some(p.clone()),
-            Spot::Row(Key::Unit(id)) => {
-                let unit = self.world.unit(*id)?;
-                self.world.home_of(unit).map(|w| w.path.clone())
-            }
+            Spot::Row(Key::Worktree(p) | Key::Builds(p)) | Spot::Program(Key::Worktree(p), _) => self.world.worktree(p),
+            Spot::Row(Key::Unit(id)) => self.world.home_of(self.world.unit(*id)?),
             _ => None,
         }
     }
 
     /// Does the worktree under the cursor hold anything that is not in the base branch?
     pub fn has_diff(&self) -> bool {
-        let tree = self.checkout().and_then(|p| self.world.worktree(&p).cloned());
-        tree.is_some_and(|w| w.exists && !(w.commits.is_empty() && w.changes.is_empty()))
+        self.checkout().is_some_and(|w| w.exists && !(w.commits.is_empty() && w.changes.is_empty()))
     }
 
-    /// None: cannot be pinned. Some(true): is pinned.
-    pub fn pinned(&self) -> Option<bool> {
+    /// The worktree whose row the cursor is on, if it can be kept.
+    pub fn keepable(&self) -> Option<&Worktree> {
         let Some(Spot::Row(Key::Worktree(p))) = &self.spot else { return None };
-        self.world.worktree(p).filter(|w| !w.is_main && w.exists).map(|w| w.pin().is_some())
+        self.world.worktree(p).filter(|w| !w.is_main && w.exists)
+    }
+
+    pub fn is_pinned(&self, key: &Key) -> bool {
+        matches!(key, Key::Worktree(p) if self.world.worktree(p).is_some_and(|w| w.pin().is_some()))
     }
 
     pub fn has_builds(&self) -> bool {
-        matches!(&self.spot, Some(Spot::Row(Key::Worktree(_))))
-            && self
-                .checkout()
-                .and_then(|p| self.world.worktree(&p).and_then(|w| w.disk.as_ref()).map(|d| !d.builds.is_empty()))
-                .unwrap_or(false)
+        let Some(Spot::Row(Key::Worktree(p))) = &self.spot else { return false };
+        self.world.worktree(p).and_then(|w| w.disk.as_ref()).is_some_and(|d| !d.builds.is_empty())
     }
 
     /// Does clearing it do no more than stop what runs in it?
@@ -391,6 +338,9 @@ impl App {
         }
         if !self.leaving.is_empty() && time >= self.closes {
             self.gone.extend(std::mem::take(&mut self.leaving));
+            // It can take a moment until what runs is read again.
+            let stopped = std::mem::take(&mut self.stopped);
+            self.world.units.retain(|u| !stopped.contains(&u.root));
             for u in std::mem::take(&mut self.held) {
                 self.update(u);
             }
@@ -403,7 +353,7 @@ impl App {
     }
 
     pub fn draw(&mut self, theme: &Theme) {
-        let list = Placing { view: self.view, top: self.top, lines: self.lines.len(), size: self.size, help: self.help };
+        let list = (self.view, self.help, [self.top, self.lines.len(), self.size.0, self.size.1]);
         // Rows that dissolve do so at a place on the screen, not in the list.
         if self.drawn.replace(list).is_some_and(|before| before != list) {
             self.magic.forget_rows();
@@ -433,15 +383,14 @@ impl App {
             Update::Undone(result) => self.undone(result),
             // A row that is turning into light must not be pulled away early.
             u if !self.leaving.is_empty() => self.held.push_back(u),
-            Update::Running(units, machine) => {
-                let units = units.into_iter().map(|u| self.steady(u)).collect();
-                self.world.apply(&Update::Running(units, machine));
-                self.refresh();
-            }
-            u => {
-                if matches!(u, Update::Looked) {
-                    self.looking_again = false;
-                    self.gone.clear();
+            mut u => {
+                match &mut u {
+                    Update::Running(units, _) => units.iter_mut().for_each(|unit| self.steady(unit)),
+                    Update::Looked => {
+                        self.looking_again = false;
+                        self.gone.clear();
+                    }
+                    _ => {}
                 }
                 self.world.apply(&u);
                 self.refresh();
@@ -451,13 +400,12 @@ impl App {
 
     /// Memory always moves a little. A number that flickers says nothing, so it
     /// only changes when it matters.
-    fn steady(&self, mut unit: Unit) -> Unit {
+    fn steady(&self, unit: &mut Unit) {
         if let Some(old) = self.world.unit(unit.root) {
             if old.memory.abs_diff(unit.memory) < old.memory / 25 && old.members.len() == unit.members.len() {
                 unit.memory = old.memory;
             }
         }
-        unit
     }
 
     fn cleared(&mut self, outcome: Outcome) {
@@ -469,6 +417,8 @@ impl App {
                 if self.run.as_ref().is_none_or(|r| r.removes(&key)) {
                     self.opened.remove(&key);
                     self.dissolve(&key);
+                    let steps = self.run.iter().flat_map(|r| &r.plan.steps).filter(|s| s.key == key);
+                    self.stopped.extend(steps.flat_map(|s| &s.stops).map(|s| s.root));
                     self.leaving.push(key);
                 }
             }
@@ -562,8 +512,6 @@ impl App {
             self.marks.retain(|k| exists(k));
             self.opened.retain(|k| exists(k));
             self.failures.retain(|k, _| exists(k) || matches!(k, Key::Builds(path) if world.worktree(path).is_some()));
-        }
-        if !self.world.looking {
             self.magic.set_level(triage::wellness(&self.still_here()), self.time);
         }
         self.rows = match self.view {
@@ -628,27 +576,17 @@ impl App {
         // see where it runs, not all it ever made.
         let with_prefix = words.iter().any(|w| w.contains('/'));
         let plain = |b: &str| if with_prefix { b.into() } else { b.rsplit('/').next().unwrap_or(b).to_string() };
-        let mut text = format!("{} {}", item.name, item.repo.as_deref().unwrap_or(""));
+        let mut text = vec![item.name.clone(), item.repo.clone().unwrap_or_default()];
         match &item.key {
-            Key::Worktree(p) => {
-                if let Some(b) = self.world.worktree(p).and_then(|w| w.branch.as_ref()) {
-                    text += &format!(" {}", plain(b));
-                }
-            }
-            Key::Branches(id) => {
-                for b in self.world.repo(id).iter().flat_map(|r| &r.branches) {
-                    text += &format!(" {}", plain(&b.name));
-                }
-            }
+            Key::Worktree(p) => text.extend(self.world.worktree(p).and_then(|w| w.branch.as_deref()).map(plain)),
+            Key::Branches(id) => text.extend(self.world.repo(id).iter().flat_map(|r| &r.branches).map(|b| plain(&b.name))),
             _ => {}
         }
         for u in item.running.iter().filter_map(|id| self.world.unit(*id)) {
-            text += &format!(" {}", u.label);
-            for p in &u.ports {
-                text += &format!(" :{p}");
-            }
+            text.push(u.label.clone());
+            text.extend(u.ports.iter().map(|p| format!(":{p}")));
         }
-        let text = text.to_lowercase();
+        let text = text.join(" ").to_lowercase();
         words.iter().all(|w| text.contains(w))
     }
 
@@ -711,16 +649,10 @@ impl App {
         if here(&old) {
             return;
         }
-        if let Spot::Program(key, _) = &old {
-            let row = Spot::Row(key.clone());
-            if here(&row) {
-                self.spot = Some(row);
-                return;
-            }
-        }
-        let at = before.iter().position(|s| s == &old).unwrap_or(0);
-        let (above, below) = before.split_at(at.min(before.len()));
-        let near = below.iter().find(|s| here(s)).or_else(|| above.iter().rev().find(|s| here(s)));
+        // For a program, that is the row it is in.
+        let row = if let Spot::Program(key, _) = &old { Some(Spot::Row(key.clone())) } else { None };
+        let (above, below) = before.split_at(before.iter().position(|s| s == &old).unwrap_or(0));
+        let near = row.iter().chain(below).chain(above.iter().rev()).find(|s| here(s));
         self.spot = near.cloned().or(first);
     }
 
@@ -740,7 +672,9 @@ impl App {
     /// of them has no row here.
     pub fn asked_about(&self) -> Option<std::ops::Range<usize>> {
         let plan = &self.sheet.as_ref()?.plan;
-        let line = |s: &Step| self.lines.iter().position(|l| matches!(l, Line::Row(i) if is_about(&s.key, &self.rows[*i].key)));
+        // The lines may still be those of before, when there were more rows.
+        let is_on = |l: &Line, key: &Key| matches!(l, Line::Row(i) if self.rows.get(*i).is_some_and(|r| is_about(key, &r.key)));
+        let line = |s: &Step| self.lines.iter().position(|l| is_on(l, &s.key));
         let lines: Vec<usize> = plan.steps.iter().map(line).collect::<Option<_>>()?;
         Some(*lines.iter().min()?..lines.iter().max()? + 1)
     }
@@ -810,7 +744,11 @@ impl App {
             match key.code {
                 KeyCode::Char('c') => return vec![Effect::Quit],
                 KeyCode::Char('z') => return vec![Effect::Suspend],
-                KeyCode::Char('u') if self.is_typing() => self.search_for(String::new()),
+                KeyCode::Char('u') if self.is_typing() => {
+                    self.search = Some(Search { text: String::new(), typing: true });
+                    self.top = 0;
+                    self.refresh();
+                }
                 _ => {}
             }
             return Vec::new();
@@ -957,8 +895,7 @@ impl App {
 
     /// Pinned: says so and returns true.
     fn is_kept(&mut self, item: &Item) -> bool {
-        let Key::Worktree(p) = &item.key else { return false };
-        let kept = self.world.worktree(p).is_some_and(|w| w.pin().is_some());
+        let kept = self.is_pinned(&item.key);
         if kept {
             self.say(format!("{} is kept. p changes that.", item.name), NOTICE);
         }
@@ -1000,11 +937,14 @@ impl App {
             return;
         }
         let plan = self.plan(&keys, Choices::default());
-        if plan.steps.is_empty() {
-            self.say_stays(&plan);
-            return;
+        if !plan.steps.is_empty() {
+            return self.open_sheet(plan, keys);
         }
-        self.open_sheet(plan, keys);
+        let text = match plan.stays.first() {
+            Some(s) => format!("{} stays: {}.", s.name, s.why.trim_end_matches('.')),
+            None => "There is nothing here to clear.".into(),
+        };
+        self.say(text, NOTICE);
     }
 
     fn open_sheet(&mut self, plan: Plan, keys: Vec<Key>) {
@@ -1022,36 +962,25 @@ impl App {
         sheet.plan
     }
 
-    /// Nothing of a plan can be done; this is why.
-    fn say_stays(&mut self, plan: &Plan) {
-        let text = match plan.stays.first() {
-            Some(s) => format!("{} stays: {}.", s.name, s.why.trim_end_matches('.')),
-            None => "There is nothing here to clear.".into(),
-        };
-        self.say(text, NOTICE);
-    }
-
     fn plan(&self, keys: &[Key], choices: Choices) -> Plan {
         // In the order of the list, whatever they were marked in.
         let mut items: Vec<Item> = keys.iter().filter_map(|k| self.item(k)).collect();
         items.sort_by_key(|i| self.rows.iter().position(|r| r.key == i.key).unwrap_or(usize::MAX));
-        // A program goes together with the worktree it runs in.
-        let stopped: BTreeSet<ProcId> =
-            items.iter().filter(|i| matches!(i.key, Key::Worktree(_))).flat_map(|i| i.running.clone()).collect();
-        items.retain(|i| !matches!(i.key, Key::Unit(id) if stopped.contains(&id)));
         plan::clear(&self.world, &items.iter().collect::<Vec<_>>(), choices)
     }
 
     fn ask_trim(&mut self) {
-        let Some(path) = self.checkout().filter(|p| !self.is_under_way(&Key::Worktree(p.clone()))) else { return };
+        let Some(path) = self.checkout().map(|w| w.path.clone()) else { return };
+        if self.is_under_way(&Key::Worktree(path.clone())) {
+            return;
+        }
         let plan = plan::trim(&self.world, &path);
         if let Some(s) = plan.stays.first() {
             self.say(format!("{} stays as it is: {}.", s.name, s.why), NOTICE);
         }
-        if plan.steps.is_empty() {
-            return;
+        if !plan.steps.is_empty() {
+            self.open_sheet(plan, Vec::new());
         }
-        self.open_sheet(plan, Vec::new());
     }
 
     /// The next plan to carry out, if none is under way. One at a time, so that
@@ -1099,15 +1028,15 @@ impl App {
             }
             _ => {}
         }
-        let last = view::sheet_slack(self);
-        if let Some(sheet) = &mut self.sheet {
+        let last = self.sheet.as_ref().map(|sheet| view::sheet_slack(self, sheet));
+        if let (Some(sheet), Some(last)) = (&mut self.sheet, last) {
             sheet.top = sheet.top.min(last);
         }
         Vec::new()
     }
 
     fn pin(&mut self) -> Vec<Effect> {
-        let (Some(pinned), Some(path)) = (self.pinned(), self.checkout()) else {
+        let Some((path, pinned)) = self.keepable().map(|w| (w.path.clone(), w.pin().is_some())) else {
             self.say("Only worktrees can be kept.", NOTICE);
             return Vec::new();
         };
@@ -1120,29 +1049,29 @@ impl App {
     }
 
     fn diff(&mut self) -> Vec<Effect> {
-        let tree = self.checkout().and_then(|p| self.world.worktree(&p).cloned());
-        let Some(w) = tree.filter(|w| w.exists) else {
+        let Some(w) = self.checkout().filter(|w| w.exists) else {
             self.say("There is no worktree here to look into.", NOTICE);
             return Vec::new();
         };
+        let worktree = w.path.clone();
         let base = self.world.repo(&w.repo).map(|r| r.base.clone()).unwrap_or_default();
         if !self.has_diff() {
             let than = if base.is_empty() { "The last commit".into() } else { base };
             self.say(format!("No diff. {than} has all of its changes already."), NOTICE);
             return Vec::new();
         }
-        vec![Effect::Diff { worktree: w.path, base }]
+        vec![Effect::Diff { worktree, base }]
     }
 
     fn copy(&mut self) -> Vec<Effect> {
-        let path = self.checkout().or_else(|| match self.spot.as_ref()? {
-            Spot::Row(Key::Branches(id)) => self.world.repo(id).map(|r| r.main.clone()),
-            Spot::Row(Key::Unit(id)) | Spot::Program(_, id) => self.world.unit(*id)?.cwd.clone(),
+        let path = self.checkout().map(|w| &w.path).or_else(|| match self.spot.as_ref()? {
+            Spot::Row(Key::Branches(id)) => self.world.repo(id).map(|r| &r.main),
+            Spot::Row(Key::Unit(id)) | Spot::Program(_, id) => self.world.unit(*id)?.cwd.as_ref(),
             _ => None,
         });
-        let Some(path) = path else { return Vec::new() };
+        let Some(path) = path.map(|p| p.display().to_string()) else { return Vec::new() };
         self.say("Path copied.", 3.0);
-        vec![Effect::Copy(path.display().to_string())]
+        vec![Effect::Copy(path)]
     }
 
     fn undo(&mut self) -> Vec<Effect> {
@@ -1150,72 +1079,50 @@ impl App {
             self.say("Still clearing. One moment.", NOTICE);
             return Vec::new();
         }
-        match self.undoable.as_deref() {
+        let text = match self.undoable.as_deref() {
             None | Some([]) => {
                 self.say("Nothing to undo.", NOTICE);
-                Vec::new()
+                return Vec::new();
             }
-            Some(names) => {
-                let text = match names {
-                    [one] => format!("Bringing back {one}…"),
-                    many => format!("Bringing back {} things…", many.len()),
-                };
-                self.say(text, 60.0);
-                vec![Effect::Undo]
-            }
-        }
+            Some([one]) => format!("Bringing back {one}…"),
+            Some(many) => format!("Bringing back {} things…", many.len()),
+        };
+        self.say(text, 60.0);
+        vec![Effect::Undo]
     }
 
     // ------------------------------------------------------------------ search
 
     fn search_key(&mut self, code: KeyCode) {
-        let text = self.search.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        let Some(search) = &mut self.search else { return };
         match code {
-            KeyCode::Esc => {
-                self.search = None;
-                self.refresh();
-            }
-            KeyCode::Enter => {
-                if let Some(s) = &mut self.search {
-                    s.typing = false;
-                }
-                if text.is_empty() {
-                    self.search = None;
-                }
-                self.refresh();
-            }
-            KeyCode::Backspace if text.is_empty() => {
-                self.search = None;
-                self.refresh();
-            }
+            KeyCode::Esc => self.search = None,
+            KeyCode::Enter | KeyCode::Backspace if search.text.is_empty() => self.search = None,
+            KeyCode::Enter => search.typing = false,
             KeyCode::Backspace => {
-                let mut text = text;
-                text.pop();
-                self.search_for(text);
+                search.text.pop();
+                self.top = 0;
             }
-            KeyCode::Up => self.step(-1),
-            KeyCode::Down => self.step(1),
-            KeyCode::Tab => self.switch(),
-            KeyCode::Char(c) => self.search_for(format!("{text}{c}")),
-            _ => {}
+            KeyCode::Char(c) => {
+                search.text.push(c);
+                self.top = 0;
+            }
+            KeyCode::Up => return self.step(-1),
+            KeyCode::Down => return self.step(1),
+            KeyCode::Tab => return self.switch(),
+            _ => return,
         }
+        self.refresh();
     }
 
     /// Pasted text is only text: in the list it must not press keys.
     pub fn paste(&mut self, text: &str) {
-        if self.is_typing() {
-            let old = self.search.as_ref().map(|s| s.text.clone()).unwrap_or_default();
-            let line = text.lines().next().unwrap_or("");
-            self.search_for(old + line);
+        let is_typing = self.is_typing();
+        if let Some(search) = self.search.as_mut().filter(|_| is_typing) {
+            search.text += text.lines().next().unwrap_or("");
+            self.top = 0;
+            self.refresh();
         }
-    }
-
-    fn search_for(&mut self, text: String) {
-        if let Some(s) = &mut self.search {
-            s.text = text;
-        }
-        self.top = 0;
-        self.refresh();
     }
 
     // ------------------------------------------------------------------- mouse

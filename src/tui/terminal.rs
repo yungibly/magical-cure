@@ -1,7 +1,7 @@
 //! Setting the terminal up, asking for its colours, and leaving it as it was.
 
 use super::surface::Depth;
-use super::theme::{depth_from, light_from, Theme};
+use super::theme::{depth_from, light_from, Rgb, Theme};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::io::{self, IsTerminal, Write};
@@ -20,8 +20,6 @@ const PATIENCE: Duration = Duration::from_millis(250);
 static OPEN: AtomicBool = AtomicBool::new(false);
 static ENDING: AtomicBool = AtomicBool::new(false);
 static CONTINUED: AtomicBool = AtomicBool::new(false);
-
-type Rgb = (u8, u8, u8);
 
 pub struct Terminal {
     colours: Colours,
@@ -50,24 +48,11 @@ impl Terminal {
         restore_on_panic();
         listen_for_signals();
         let mut term = Terminal { colours: Colours::default(), stray: None };
-        term.enter()?;
+        enter()?;
         if depth() > Depth::Ansi16 || std::env::var_os("COLORFGBG").is_none() {
             term.colours = ask_colours();
         }
         Ok(term)
-    }
-
-    /// Take the screen over, again if need be.
-    pub fn enter(&mut self) -> io::Result<()> {
-        enable_raw_mode()?;
-        OPEN.store(true, Ordering::Relaxed);
-        let mut out = io::stdout().lock();
-        out.write_all(ENTER.as_bytes())?;
-        out.flush()
-    }
-
-    pub fn leave(&mut self) {
-        restore();
     }
 
     pub fn theme(&self) -> Theme {
@@ -108,13 +93,25 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        restore();
+        leave();
         // From here on ctrl+c means now, even if we are still finishing something.
         unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
     }
 }
 
-fn restore() {
+/// Take the screen over, again if need be.
+pub fn enter() -> io::Result<()> {
+    // While we were stopped the shell has set its own mode. crossterm does not know
+    // that, and would leave it so.
+    disable_raw_mode()?;
+    enable_raw_mode()?;
+    OPEN.store(true, Ordering::Relaxed);
+    let mut out = io::stdout().lock();
+    out.write_all(ENTER.as_bytes())?;
+    out.flush()
+}
+
+pub fn leave() {
     if OPEN.swap(false, Ordering::Relaxed) {
         let mut out = io::stdout();
         let _ = out.write_all(LEAVE.as_bytes());
@@ -129,7 +126,7 @@ fn restore_on_panic() {
     std::panic::set_hook(Box::new(move |info| {
         // A thread in the background must not write over a screen that goes on.
         if std::thread::current().id() == screen {
-            restore();
+            leave();
             before(info);
         }
     }));
