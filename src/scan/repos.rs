@@ -3,7 +3,7 @@
 use super::canonical;
 use super::git::read_link_file;
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -173,7 +173,8 @@ impl Places {
 }
 
 /// Report the repos below a folder. Does not look into a repo, except into
-/// `top` itself: some people keep their whole home folder in one.
+/// `top` itself: some people keep their whole home folder in one. Links are only
+/// followed out of `top` itself, for those whose projects are on a larger disk.
 fn walk(top: &Path, depth: usize, report: &mut dyn FnMut(PathBuf)) {
     let Ok(device) = top.metadata().map(|m| m.dev()) else {
         return;
@@ -203,19 +204,39 @@ fn walk(top: &Path, depth: usize, report: &mut dyn FnMut(PathBuf)) {
                 continue;
             }
             for (name, entry) in entries {
-                let skip = name.as_bytes().starts_with(b".") || SKIPPED.iter().any(|s| name == *s);
-                if skip || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if name.as_bytes().starts_with(b".") || SKIPPED.iter().any(|s| name == *s) {
                     continue;
                 }
-                // Another drive, or somebody else's machine.
-                if entry.metadata().is_ok_and(|m| m.dev() == device) {
-                    next.push(entry.path());
+                let path = match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => entry.path(),
+                    Ok(kind) if kind.is_symlink() && folder == top => match entry.path().canonicalize() {
+                        Ok(path) if path.is_dir() && !path.starts_with(top) && !top.starts_with(&path) => path,
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                if path.symlink_metadata().is_ok_and(|m| m.dev() == device || is_on_a_disk(&path)) {
+                    next.push(path);
                 }
             }
         }
         next.sort();
         level = next;
     }
+}
+
+/// False for what is on somebody else's machine, where each look takes long, and
+/// for what is made up, like `/proc`.
+fn is_on_a_disk(path: &Path) -> bool {
+    // ext, xfs, btrfs, zfs, f2fs, bcachefs, and what containers have.
+    const DISKS: &[u32] = &[0xEF53, 0x5846_5342, 0x9123_683E, 0x2FC1_2FC1, 0xF2F5_2010, 0xCA45_1A4E, 0x794C_7630];
+    let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: all fields of statfs are numbers, for which zero is fine.
+    let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a C string and a struct that both outlive the call.
+    unsafe { libc::statfs(name.as_ptr(), &mut info) == 0 && DISKS.contains(&(info.f_type as u32)) }
 }
 
 /// The repo that contains `path`.
@@ -284,11 +305,14 @@ mod tests {
         let neighbour = repo(&kit, "elsewhere/neighbour");
         write(&kit.dir, "home/.claude.json", &format!("{{\"projects\":{{\"{}/elsewhere/agent\":{{}}}}}}", kit.dir.display()));
         fs::create_dir_all(kit.dir.join("elsewhere/running/src")).unwrap();
-        std::os::unix::fs::symlink(kit.dir.join("elsewhere"), kit.dir.join("home/link")).unwrap();
+        let far = repo(&kit, "large/disk/far");
+        for (to, name) in [("large", "home/link"), ("large", "home/a/link"), ("home/a", "home/loop"), ("", "home/up")] {
+            std::os::unix::fs::symlink(kit.dir.join(to), kit.dir.join(name)).unwrap();
+        }
 
         let places = places(&kit);
         let hints = [kit.dir.join("elsewhere/running/src"), kit.dir.join("elsewhere/running")];
-        assert_eq!(found(&places, Scope::Everywhere, &hints), [&running, &agent, &neighbour, &bare, &near, &deep].map(Clone::clone));
+        assert_eq!(found(&places, Scope::Everywhere, &hints), [&running, &agent, &neighbour, &bare, &near, &far, &deep].map(Clone::clone));
 
         // Remembered without the hint, forgotten once it is gone.
         places.remember(&[running.clone(), near.clone()]).unwrap();
