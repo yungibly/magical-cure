@@ -354,6 +354,19 @@ fn one_program_can_be_stopped_alone() {
 }
 
 #[test]
+fn a_program_is_stopped_even_if_its_worktree_has_to_stay() {
+    let mut world = Demo::settled(Scene::Usual);
+    world.worktrees.iter_mut().find(|w| w.name == "search-facets").unwrap().midway = Some("rebase".into());
+    let mut s = Stage::new(world, (100, 40));
+    s.go_to("search-facets");
+    s.press("space");
+    s.go_to("search-facets");
+    s.press("tab space x");
+    let plan = &s.app.sheet.as_ref().unwrap().plan;
+    assert_eq!((plan.steps[0].name.as_str(), plan.stays[0].name.as_str()), ("next :3000", "search-facets"));
+}
+
+#[test]
 fn the_branch_can_stay() {
     let mut s = Stage::usual();
     s.go_to(&std::env::var("CURE_AT").unwrap_or("scratch".into()));

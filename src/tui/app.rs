@@ -1037,10 +1037,6 @@ impl App {
         // In the order of the list, whatever they were marked in.
         let mut items: Vec<Item> = keys.iter().filter_map(|k| self.item(k)).collect();
         items.sort_by_key(|i| self.rows.iter().position(|r| r.key == i.key).unwrap_or(usize::MAX));
-        // A program goes together with the worktree it runs in.
-        let stopped: BTreeSet<ProcId> =
-            items.iter().filter(|i| matches!(i.key, Key::Worktree(_))).flat_map(|i| i.running.clone()).collect();
-        items.retain(|i| !matches!(i.key, Key::Unit(id) if stopped.contains(&id)));
         plan::clear(&self.world, &items.iter().collect::<Vec<_>>(), choices)
     }
 
