@@ -272,10 +272,9 @@ impl Bench {
             return Ok(false);
         };
         let args = ["log", "--first-parent", "-m", "--format=tformat:commit", "--stdin"].into_iter().chain(how);
-        let mut later = lines(&self.git.ask(args, &range(state, &base.commit, files))?);
+        let later = lines(&self.git.ask(args, &range(state, &base.commit, files))?);
         // It may also have gone bit by bit, so look at all of it together as well.
-        later.extend(lines(&self.git.read(["diff-tree", "-r"].into_iter().chain(how).chain([state, &base.commit]))?));
-        Ok(later.iter().any(|l| l.undo(ours)))
+        Ok(later.iter().any(|l| l.undo(ours)) || Lines::together(&later).undo(ours))
     }
 
     pub fn patch(&self, from: &str, to: &str) -> Answer<Option<Patch>> {
@@ -292,6 +291,17 @@ pub struct Lines {
 }
 
 impl Lines {
+    /// What several commits do as a whole. Lines that come and go do not count.
+    fn together(all: &[Lines]) -> Lines {
+        let mut sum: HashMap<u64, isize> = HashMap::new();
+        for lines in all {
+            lines.added.iter().for_each(|(line, n)| *sum.entry(*line).or_default() += *n as isize);
+            lines.removed.iter().for_each(|(line, n)| *sum.entry(*line).or_default() -= *n as isize);
+        }
+        let only = |sign: isize| sum.iter().filter(|(_, n)| **n * sign > 0).map(|(line, n)| (*line, n.unsigned_abs())).collect();
+        Lines { removed: only(-1), added: only(1) }
+    }
+
     /// True if most of `ours` is undone here: what it took out is back, and what
     /// it put in is gone. If it only put something in, all of it must be gone and
     /// nothing in its place, or this is just somebody working on it.
