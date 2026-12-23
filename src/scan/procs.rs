@@ -15,7 +15,8 @@ use names::{Class, Role};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use table::{Hints, Proc, Slice, Stat};
+pub use table::own_line;
+use table::{Hints, Slice, Stat};
 
 /// What only work adds up to, in seconds of cpu time. See [`work`].
 const WORK: f32 = 0.5;
@@ -23,21 +24,17 @@ const WORK: f32 = 0.5;
 /// Keeps what is needed between samples: cpu times, last activity.
 #[derive(Default)]
 pub struct Sampler {
-    proc: Proc,
     /// This user's processes as of the last look, by pid.
-    table: Vec<Stat>,
-    known: HashMap<u32, Known>,
+    table: Vec<Known>,
     /// (inode, port) of the listening sockets.
     listening: Vec<(u64, u16)>,
     last: Option<Instant>,
-    looks: u64,
 }
 
-/// What we remember of a process, so that most of /proc is read only once.
+/// What we know of a process. Kept from look to look, so that most of /proc is
+/// read only once.
 struct Known {
-    start: u64,
-    comm: table::Comm,
-    args_at: u64,
+    stat: Stat,
     class: Class,
     cmdline: String,
     cwd: Option<PathBuf>,
@@ -49,9 +46,9 @@ struct Known {
     opened: Option<PathBuf>,
     /// Its listening sockets. None = not looked yet.
     sockets: Option<Vec<u64>>,
-    port: Option<u16>,
-    /// Cpu time at the last sample.
-    ticks: Option<u64>,
+    /// Its cpu time since the last look, in clock ticks. One that is new did all
+    /// of its work since then.
+    spent: u64,
     started: Epoch,
     active: Option<Epoch>,
     /// What its unit has done lately, in seconds of cpu time. Wears off.
@@ -59,7 +56,6 @@ struct Known {
     origin: Option<(Hints, Slice)>,
     /// For a fork: what it had to itself when it was this large.
     private: Option<(u64, u64)>,
-    seen: u64,
 }
 
 impl Sampler {
@@ -73,8 +69,7 @@ impl Sampler {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as Epoch);
         let drafts = self.look(now);
 
-        let elapsed = self.last.map(|t| t.elapsed().as_secs_f32().max(0.001));
-        self.last = Some(Instant::now());
+        let elapsed = self.last.replace(Instant::now()).map(|t| t.elapsed().as_secs_f32().max(0.001));
         let mut units = Vec::with_capacity(drafts.len());
         for draft in &drafts {
             if self.is_contained(draft.root) {
@@ -85,142 +80,58 @@ impl Sampler {
                 units.push(self.unit(draft, &drafts, parent, now, elapsed));
             }
         }
-        for stat in &self.table {
-            if let Some(known) = self.known.get_mut(&stat.pid) {
-                known.ticks = Some(stat.ticks);
-            }
-        }
 
-        let (mem_total, mem_used) = self.proc.meminfo();
+        let (mem_total, mem_used) = table::parse_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
         (units, Machine { mem_total, mem_used, ..Machine::default() })
     }
 
-    /// Read the process table and fold it. The drafts refer to each other by
-    /// their place in the list.
+    /// Read the process table and fold it. The drafts refer to the table and to
+    /// each other by their place in the list.
     fn look(&mut self, now: Epoch) -> Vec<Draft> {
-        self.looks += 1;
-        self.read_table();
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let (uptime, tick_rate) = (table::uptime(), table::tick_rate() as f64);
-        for i in 0..self.table.len() {
-            let stat = self.table[i];
-            self.recognise(&stat, &home, now - (uptime - stat.start as f64 / tick_rate) as Epoch);
+        let mut before = std::mem::take(&mut self.table).into_iter().peekable();
+        for stat in read_table() {
+            while before.next_if(|k| k.stat.id.pid < stat.id.pid).is_some() {}
+            let before = before.next_if(|k| k.stat.id == stat.id);
+            let started = now - (uptime - stat.id.start as f64 / tick_rate) as Epoch;
+            self.table.push(recognise(stat, before, &home, started));
         }
-        let looks = self.looks;
-        self.known.retain(|_, k| k.seen == looks);
         self.find_ports(&home);
 
-        let me = std::process::id();
-        let above = table::above(&mut self.proc, me);
+        let own = own_line();
         let nodes: Vec<Node> = self
             .table
             .iter()
-            .map(|stat| {
-                let known = &self.known[&stat.pid];
-                Node {
-                    pid: stat.pid,
-                    ppid: stat.ppid,
-                    start: stat.start,
-                    class: &known.class,
-                    on_tty: stat.tty != 0,
-                    port: known.port,
-                    cwd: known.cwd.as_deref(),
-                    in_project: known.in_project,
-                    homemade: known.homemade,
-                    tie: match stat.pid {
-                        pid if pid == me => Tie::Cure,
-                        pid if above.contains(&pid) => Tie::Above,
-                        _ => Tie::None,
-                    },
-                }
+            .map(|known| Node {
+                pid: known.stat.id.pid,
+                ppid: known.stat.ppid,
+                start: known.stat.id.start,
+                class: &known.class,
+                on_tty: known.stat.on_tty,
+                port: ports(known, &self.listening).min(),
+                cwd: known.cwd.as_deref(),
+                in_project: known.in_project,
+                homemade: known.homemade,
+                tie: match own.iter().position(|pid| *pid == known.stat.id.pid) {
+                    Some(0) => Tie::Cure,
+                    Some(_) => Tie::Above,
+                    None => Tie::None,
+                },
             })
             .collect();
         fold::fold(&nodes)
-    }
-
-    fn read_table(&mut self) {
-        self.table.clear();
-        let me = table::my_uid();
-        let Ok(dir) = std::fs::read_dir("/proc") else { return };
-        for entry in dir.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
-            // Asking for the owner is several times cheaper than reading a file.
-            if table::owner(pid) != Some(me) {
-                continue;
-            }
-            if let Some(stat) = self.proc.stat(pid).filter(|s| !s.kernel && !s.ended) {
-                self.table.push(stat);
-            }
-        }
-        self.table.sort_unstable_by_key(|s| s.pid);
-    }
-
-    /// Fill in or refresh what is known about a process.
-    fn recognise(&mut self, stat: &Stat, home: &Path, started: Epoch) {
-        let same = |k: &&mut Known| k.start == stat.start;
-        // A program that starts another in its place keeps its pid and start time.
-        let current = |k: &Known| k.comm == stat.comm && k.args_at == stat.args_at;
-        if !self.known.get_mut(&stat.pid).filter(same).is_some_and(|k| current(k)) {
-            let args = table::parse_args(self.proc.read(stat.pid, "cmdline").unwrap_or(b""));
-            let class = names::classify(stat.comm.as_str(), &table::exe_of(stat.pid), &args);
-            let before = self.known.remove(&stat.pid).filter(|k| k.start == stat.start);
-            let opened = if class.role == Role::Editor { opened(stat.pid, &args) } else { None };
-            let known = Known {
-                start: stat.start,
-                comm: stat.comm,
-                args_at: stat.args_at,
-                class,
-                cmdline: table::printable(&args),
-                cwd: None,
-                cwd_gone: false,
-                in_project: false,
-                homemade: false,
-                opened,
-                sockets: None,
-                port: None,
-                ticks: before.as_ref().and_then(|k| k.ticks),
-                started: before.as_ref().map_or(started, |k| k.started),
-                active: before.as_ref().and_then(|k| k.active),
-                work: before.as_ref().map_or(0.0, |k| k.work),
-                origin: None,
-                private: None,
-                seen: 0,
-            };
-            self.known.insert(stat.pid, known);
-        }
-        let Some(known) = self.known.get_mut(&stat.pid) else { return };
-        known.seen = self.looks;
-        // Of the many programs that are nothing of ours, once is enough.
-        let settled = known.class.role == Role::Unknown && known.sockets.is_some() && known.port.is_none();
-        if !settled && !matches!(known.class.role, Role::Outside | Role::Part) {
-            let (cwd, gone) = match &known.opened {
-                Some(folder) => (Some(folder.clone()), false),
-                None => table::cwd_of(stat.pid),
-            };
-            if cwd != known.cwd || gone != known.cwd_gone {
-                known.in_project = cwd.as_deref().is_some_and(|c| table::is_project(c, gone, home));
-                let file = known.class.file.as_deref().map(Path::new);
-                known.homemade = known.in_project
-                    && matches!(known.class.role, Role::Program | Role::Script)
-                    && file.is_none_or(|f| cwd.as_deref().is_some_and(|c| table::is_homemade(f, c, gone, home)));
-                (known.cwd, known.cwd_gone) = (cwd, gone);
-            }
-        }
     }
 
     /// Match the listening sockets to processes. Going through the open files of
     /// a process is the most expensive thing here, so each is asked once, and
     /// again only while there is a new socket whose owner has not been found.
     fn find_ports(&mut self, home: &Path) {
-        let before = std::mem::take(&mut self.listening);
-        self.proc.listening(&mut self.listening);
+        let before = std::mem::replace(&mut self.listening, table::listening());
         let mut missing: Vec<u64> =
             self.listening.iter().filter(|s| before.binary_search(s).is_err()).map(|s| s.0).collect();
-        // A new socket most likely belongs to a new process.
-        let mut newest_first: Vec<(u64, u32)> = self.table.iter().map(|s| (s.start, s.pid)).collect();
-        newest_first.sort_unstable_by(|a, b| b.cmp(a));
-        for (_, pid) in newest_first {
-            let Some(known) = self.known.get_mut(&pid) else { continue };
+        // A new socket most likely belongs to a new process, which has a high pid.
+        for known in self.table.iter_mut().rev() {
             let at_rest = known.cwd.as_deref().is_none_or(|c| c == home || c == Path::new("/"));
             let matters = match known.class.role {
                 Role::Outside | Role::Part | Role::Script | Role::Wrapper | Role::Shell | Role::Editor => false,
@@ -228,86 +139,71 @@ impl Sampler {
                 _ => true,
             };
             if matters && (known.sockets.is_none() || !missing.is_empty()) {
-                let found = known.sockets.get_or_insert_default();
-                table::sockets_of(pid, &self.listening, found);
+                let found = table::sockets_of(known.stat.id.pid, &self.listening);
                 missing.retain(|m| !found.contains(m));
+                known.sockets = Some(found);
             }
-            known.port = ports(known, &self.listening).min();
         }
+    }
+
+    fn find(&self, pid: u32) -> Option<&Known> {
+        self.table.binary_search_by_key(&pid, |k| k.stat.id.pid).ok().map(|i| &self.table[i])
     }
 
     /// From the table, or fresh if it belongs to somebody else.
-    fn stat(&mut self, pid: u32) -> Option<Stat> {
-        match self.table.binary_search_by_key(&pid, |s| s.pid) {
-            Ok(i) => Some(self.table[i]),
-            Err(_) => self.proc.stat(pid).filter(|s| !s.ended),
-        }
+    fn stat(&self, pid: u32) -> Option<Stat> {
+        self.find(pid).map(|k| k.stat.clone()).or_else(|| table::stat(pid).filter(|s| !s.ended))
     }
 
-    fn origin(&mut self, pid: u32) -> (Hints, Slice) {
-        if let Some(origin) = self.known.get(&pid).and_then(|k| k.origin.clone()) {
-            return origin;
-        }
-        let hints = self.proc.read(pid, "environ").map(table::parse_environ).unwrap_or_default();
-        let slice = self.proc.text(pid, "cgroup").map_or(Slice::Other, table::parse_cgroup);
-        if let Some(known) = self.known.get_mut(&pid) {
-            known.origin = Some((hints, slice.clone()));
-        }
-        (hints, slice)
+    fn origin(&mut self, i: usize) -> (Hints, Slice) {
+        let pid = self.table[i].stat.id.pid;
+        let ask = || {
+            let hints = table::parse_environ(&table::read(pid, "environ").unwrap_or_default());
+            (hints, slice_of(pid))
+        };
+        self.table[i].origin.get_or_insert_with(ask).clone()
     }
 
     /// Is it inside a container we are not in ourselves? Its folder is not one of
     /// ours then, whatever its name, and stopping it is the container's business.
     fn is_contained(&mut self, root: usize) -> bool {
-        let pid = self.table[root].pid;
-        match self.origin(pid).1 {
-            Slice::Container(theirs) => {
-                let own = self.proc.text(std::process::id(), "cgroup").map(table::parse_cgroup);
-                own != Some(Slice::Container(theirs))
-            }
-            _ => false,
-        }
+        let slice = self.origin(root).1;
+        matches!(slice, Slice::Container(_)) && slice != slice_of(std::process::id())
     }
 
     fn unit(&mut self, draft: &Draft, all: &[Draft], parent: Parent, now: Epoch, elapsed: Option<f32>) -> Unit {
-        let (root, lead) = (self.table[draft.root], self.table[draft.lead]);
-
         let mut members = Vec::with_capacity(draft.members.len());
         let mut ports = Vec::new();
         let (mut ticks, mut shared) = (0, 0);
         for m in &draft.members {
-            let stat = self.table[*m];
-            let (own, all_shared) = self.memory(&stat);
+            let (own, all_shared) = self.memory(*m);
             // Shared memory comes free once, however many processes use it.
             shared = all_shared.max(shared);
-            let known = &self.known[&stat.pid];
-            // One that is new since the last sample did all of its work since then.
-            ticks += stat.ticks - known.ticks.unwrap_or(0).min(stat.ticks);
+            let known = &self.table[*m];
+            ticks += known.spent;
             ports.extend(self::ports(known, &self.listening));
             members.push(Member {
-                id: ProcId { pid: stat.pid, start: stat.start },
+                id: known.stat.id,
                 name: known.class.label.to_string(),
                 cmdline: known.cmdline.clone(),
                 memory: own,
             });
         }
-        if let Some(first) = members.first_mut() {
-            first.memory += shared;
-        }
+        members[0].memory += shared;
         ports.sort_unstable();
         ports.dedup();
 
         let spent = ticks as f32 / table::tick_rate() as f32;
         let cpu = elapsed.map_or(0.0, |e| spent / e * 100.0);
-        let lead_known = &self.known[&lead.pid];
+        let (root, lead) = (&self.table[draft.root], &self.table[draft.lead]);
         // Some tools go to a folder of their own (pyright does). What was called
         // is then still where the work is, or else the agent that uses it.
-        let user = draft.agent.filter(|_| draft.kind == Kind::Lsp).map(|a| self.table[all[a].lead].pid);
-        let place = [Some(lead.pid), Some(root.pid), user].into_iter().flatten().map(|p| &self.known[&p]);
-        let place = place.into_iter().find(|k| k.in_project).unwrap_or(lead_known);
-        let started = self.known[&root.pid].started;
+        let user = draft.agent.filter(|_| draft.kind == Kind::Lsp).map(|a| all[a].lead);
+        let place = [draft.lead, draft.root].into_iter().chain(user).map(|i| &self.table[i]);
+        let place = place.into_iter().find(|k| k.in_project).unwrap_or(lead);
+        let started = root.started;
         // Kept with every member: the root can end before the rest does.
-        let before = || draft.members.iter().map(|m| &self.known[&self.table[*m].pid]);
+        let before = || draft.members.iter().map(|m| &self.table[*m]);
         let work = before().map(|k| k.work).fold(0.0, f32::max);
         // "No jobs, waiting" every few seconds does not mean that anybody needs
         // an unknown program. But it may be computing something, so at first sight
@@ -317,12 +213,12 @@ impl Sampler {
         let active = match before().filter_map(|k| k.active).max() {
             _ if work > WORK => now,
             active if draft.unknown => active.unwrap_or(started),
-            Some(active) => active.max(last_output(lead.pid)),
-            None => first_active(lead.pid, lead_known),
+            Some(active) => active.max(last_output(lead.stat.id.pid)),
+            None => first_active(lead),
         };
         let unit = Unit {
-            root: ProcId { pid: root.pid, start: root.start },
-            label: lead_known.class.label.to_string(),
+            root: root.stat.id,
+            label: lead.class.label.to_string(),
             kind: draft.kind,
             ports,
             memory: members.iter().map(|m| m.memory).sum(),
@@ -335,10 +231,7 @@ impl Sampler {
             parent,
         };
         for m in &draft.members {
-            if let Some(known) = self.known.get_mut(&self.table[*m].pid) {
-                known.active = Some(unit.active);
-                known.work = work;
-            }
+            (self.table[*m].active, self.table[*m].work) = (Some(unit.active), work);
         }
         unit
     }
@@ -352,49 +245,47 @@ impl Sampler {
     /// wrong for forks that have not started another program, which share most of
     /// it with their parent. For those the exact number is read, and read again
     /// only when their size has changed by an eighth.
-    fn memory(&mut self, stat: &Stat) -> (u64, u64) {
-        let memory = self.proc.text(stat.pid, "status").map(table::parse_memory).unwrap_or_default();
-        let parent = self.table.binary_search_by_key(&stat.ppid, |s| s.pid).map(|i| self.table[i]);
-        let is_fork = stat.args_at != 0 && parent.is_ok_and(|p| p.args_at == stat.args_at);
-        if !is_fork || memory.own < 1 << 20 {
-            return (memory.own, memory.shared);
+    fn memory(&mut self, i: usize) -> (u64, u64) {
+        let known = &self.table[i];
+        let (pid, args_at) = (known.stat.id.pid, known.stat.args_at);
+        let (own, shared) = table::parse_memory(&table::text(pid, "status").unwrap_or_default());
+        let is_fork = args_at != 0 && self.find(known.stat.ppid).is_some_and(|p| p.stat.args_at == args_at);
+        if !is_fork || own < 1 << 20 {
+            return (own, shared);
         }
-        let before = self.known.get(&stat.pid).and_then(|k| k.private);
-        if let Some((_, private)) = before.filter(|(size, _)| memory.own.abs_diff(*size) <= size / 8) {
-            return (private, memory.shared);
+        if let Some((_, private)) = known.private.filter(|(size, _)| own.abs_diff(*size) <= size / 8) {
+            return (private, shared);
         }
-        let private = self.proc.text(stat.pid, "smaps_rollup").map_or(memory.own, table::parse_private).min(memory.own);
-        if let Some(known) = self.known.get_mut(&stat.pid) {
-            known.private = Some((memory.own, private));
-        }
-        (private, memory.shared)
+        let private = table::text(pid, "smaps_rollup").map_or(own, |t| table::parse_private(&t)).min(own);
+        self.table[i].private = Some((own, private));
+        (private, shared)
     }
 
     /// Who started it, and are they still there? In doubt they are.
     fn parent(&mut self, draft: &Draft, all: &[Draft]) -> Parent {
         if let Some(agent) = draft.agent {
-            return Parent::Agent(self.table[all[agent].root].pid);
+            return Parent::Agent(self.table[all[agent].root].stat.id.pid);
         }
         // An agent, an editor or a shell is somebody in its own right.
         if draft.host.is_some() || matches!(draft.kind, Kind::Agent | Kind::Editor | Kind::Shell) {
             return Parent::Somebody;
         }
-        let root = self.table[draft.root];
-        let Some(above) = self.stat(root.ppid).filter(|_| root.ppid != 0) else { return Parent::Somebody };
-        let (hints, slice) = self.origin(root.pid);
-        let is_adopted = is_adopted(&root, &above);
+        let (hints, slice) = self.origin(draft.root);
+        let root = &self.table[draft.root].stat;
+        let Some(above) = self.stat(root.ppid) else { return Parent::Somebody };
+        let is_adopted = is_adopted(root, &above);
         // Agents also start things in a tmux of their own, which outlives them. But
         // what was typed into a shell there is somebody's.
-        let in_a_shell = self.known.get(&above.pid).is_some_and(|k| k.class.role == Role::Shell);
+        let in_a_shell = self.find(root.ppid).is_some_and(|k| k.class.role == Role::Shell);
         if !is_adopted && (in_a_shell || !hints.by_agent) {
             return Parent::Somebody;
         }
-        if hints.service == Some(root.pid) || slice == Slice::Service || draft.kind == Kind::Service {
+        if hints.service == Some(root.id.pid) || slice == Slice::Service || draft.kind == Kind::Service {
             return Parent::Service;
         }
         // The shell it was started from is still open, or it holds a terminal of
         // its own.
-        let leader = if root.sid == root.pid { root.tty != 0 } else { root.sid != 0 && self.stat(root.sid).is_some() };
+        let leader = if root.sid == root.id.pid { root.on_tty } else { self.stat(root.sid).is_some() };
         if is_adopted && leader {
             return Parent::Somebody;
         }
@@ -407,26 +298,94 @@ impl Sampler {
     /// Agents start servers in the background through a shell that ends at once,
     /// which cuts the tie between the two. Find the agent, if it still runs.
     fn starter(&self, draft: &Draft, all: &[Draft], hints: Hints) -> Option<u32> {
-        let root = &self.table[draft.root];
-        let cwd = |d: &Draft| self.known[&self.table[d.lead].pid].cwd.as_deref();
+        let id = |i: usize| self.table[i].stat.id;
+        let cwd = |d: &Draft| self.table[d.lead].cwd.as_deref();
+        // One that is younger has only come by the same number.
+        let is_older = |i: usize| id(i).start <= id(draft.root).start;
         all.iter()
-            .filter(|d| d.kind == Kind::Agent && self.table[d.root].start <= root.start)
+            .filter(|d| d.kind == Kind::Agent && is_older(d.root))
             .find(|d| match hints.agent {
-                // One that is younger has only come by the same number.
-                Some(pid) => d.members.iter().any(|m| self.table[*m].pid == pid && self.table[*m].start <= root.start),
+                Some(pid) => d.members.iter().any(|m| id(*m).pid == pid && is_older(*m)),
                 // It did not leave its number. One that runs in the same folder
                 // or above it may well be the one.
                 None => {
                     hints.by_agent && matches!((cwd(draft), cwd(d)), (Some(ours), Some(its)) if ours.starts_with(its))
                 }
             })
-            .map(|d| self.table[d.root].pid)
+            .map(|d| id(d.root).pid)
     }
+}
+
+fn read_table() -> Vec<Stat> {
+    let me = table::my_uid();
+    let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let mut table: Vec<Stat> = entries
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        // Asking for the owner is several times cheaper than reading a file.
+        .filter(|pid| table::owner(*pid) == Some(me))
+        .filter_map(table::stat)
+        .filter(|s| !s.kernel && !s.ended)
+        .collect();
+    table.sort_unstable_by_key(|s| s.id.pid);
+    table
+}
+
+/// What is known about a process, refreshed. `before` is about the same process.
+fn recognise(stat: Stat, before: Option<Known>, home: &Path, started: Epoch) -> Known {
+    let pid = stat.id.pid;
+    let spent = stat.ticks.saturating_sub(before.as_ref().map_or(0, |k| k.stat.ticks));
+    let mut known = match before {
+        Some(k) if k.stat.comm == stat.comm && k.stat.args_at == stat.args_at => Known { stat, spent, ..k },
+        // A program that starts another in its place keeps its pid and start time.
+        before => {
+            let args = table::parse_args(&table::read(pid, "cmdline").unwrap_or_default());
+            let class = names::classify(&stat.comm, &table::exe_of(pid), &args);
+            Known {
+                stat,
+                cmdline: table::printable(&args),
+                cwd: None,
+                cwd_gone: false,
+                in_project: false,
+                homemade: false,
+                opened: if class.role == Role::Editor { opened(pid, &args) } else { None },
+                class,
+                sockets: None,
+                spent,
+                started: before.as_ref().map_or(started, |k| k.started),
+                active: before.as_ref().and_then(|k| k.active),
+                work: before.as_ref().map_or(0.0, |k| k.work),
+                origin: None,
+                private: None,
+            }
+        }
+    };
+    // Of the many programs that are nothing of ours, once is enough.
+    let settled = known.class.role == Role::Unknown && known.sockets.as_ref().is_some_and(|s| s.is_empty());
+    if settled || matches!(known.class.role, Role::Outside | Role::Part) {
+        return known;
+    }
+    let (cwd, gone) = match &known.opened {
+        Some(folder) => (Some(folder.clone()), false),
+        None => table::cwd_of(pid),
+    };
+    if cwd != known.cwd || gone != known.cwd_gone {
+        known.in_project = cwd.as_deref().is_some_and(|c| table::is_project(c, gone, home));
+        let file = known.class.file.as_deref().map(Path::new);
+        known.homemade = known.in_project
+            && matches!(known.class.role, Role::Program | Role::Script)
+            && file.is_none_or(|f| cwd.as_deref().is_some_and(|c| table::is_homemade(f, c, gone, home)));
+        (known.cwd, known.cwd_gone) = (cwd, gone);
+    }
+    known
 }
 
 fn ports<'a>(known: &'a Known, listening: &'a [(u64, u16)]) -> impl Iterator<Item = u16> + 'a {
     let sockets = known.sockets.as_deref().unwrap_or_default();
     sockets.iter().filter_map(|s| listening.binary_search_by_key(s, |l| l.0).ok()).map(|i| listening[i].1)
+}
+
+fn slice_of(pid: u32) -> Slice {
+    table::parse_cgroup(&table::text(pid, "cgroup").unwrap_or_default())
 }
 
 /// Has `child` been handed over to `parent` after whoever started it ended?
@@ -438,9 +397,9 @@ fn is_adopted(child: &Stat, parent: &Stat) -> bool {
     if child.sid == parent.sid {
         return false;
     }
-    let takes_in = parent.pid == 1
+    let takes_in = parent.id.pid == 1
         || matches!(parent.comm.as_str(), "systemd" | "init" | "tini" | "dumb-init" | "docker-init" | "catatonit");
-    takes_in || (child.sid != child.pid && child.sid != 0 && parent.sid != 0)
+    takes_in || (child.sid != child.id.pid && child.sid != 0 && parent.sid != 0)
 }
 
 /// The folder of the first file or folder in the arguments of an editor.
@@ -466,12 +425,12 @@ fn work(before: f32, spent: f32, elapsed: f32) -> f32 {
 /// When did a process we see for the first time last do something? The kernel
 /// does not say, but its output does. Agents are quiet there; Claude Code writes
 /// a transcript.
-fn first_active(pid: u32, known: &Known) -> Epoch {
+fn first_active(known: &Known) -> Epoch {
     let transcript = match (&known.cwd, known.class.role, known.class.label.as_ref()) {
         (Some(cwd), Role::Agent, "claude") => newest_transcript(cwd),
         _ => 0,
     };
-    last_output(pid).max(transcript)
+    last_output(known.stat.id.pid).max(transcript)
 }
 
 /// The time its log or terminal was last written to. 0 if it has none.
@@ -502,7 +461,7 @@ fn newest_transcript(cwd: &Path) -> Epoch {
 
 /// The process as it is now, if it is still the same one.
 pub fn stat_of(id: ProcId) -> Option<Stat> {
-    Proc::default().stat(id.pid).filter(|s| s.start == id.start && !s.ended)
+    table::stat(id.pid).filter(|s| s.id == id && !s.ended)
 }
 
 /// Still the same process as when it was sampled?
@@ -512,14 +471,6 @@ pub fn is_alive(id: ProcId) -> bool {
 
 pub fn is_mine(id: ProcId) -> bool {
     table::owner(id.pid) == Some(table::my_uid())
-}
-
-/// cure itself and everything it was started from.
-pub fn own_line() -> Vec<u32> {
-    let me = std::process::id();
-    let mut line = table::above(&mut Proc::default(), me);
-    line.insert(0, me);
-    line
 }
 
 /// Who is in a folder right now, or below it: the [`Unit::label`] of an agent,
@@ -532,13 +483,8 @@ pub fn somebody_in(folder: &Path, known_already: &[ProcId]) -> Option<String> {
     let folder = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
     let mut sampler = Sampler::new();
     let mut drafts = sampler.look(0);
-    drafts.retain(|d| {
-        let root = &sampler.table[d.root];
-        let id = ProcId { pid: root.pid, start: root.start };
-        !known_already.contains(&id) && !sampler.is_contained(d.root)
-    });
-    let known = |i: usize| &sampler.known[&sampler.table[i].pid];
-    let inside = |i: usize| known(i).cwd.as_deref().is_some_and(|c| c.starts_with(&folder));
+    drafts.retain(|d| !known_already.contains(&sampler.table[d.root].stat.id) && !sampler.is_contained(d.root));
+    let inside = |i: usize| sampler.table[i].cwd.as_deref().is_some_and(|c| c.starts_with(&folder));
     let of = |kind: Kind| {
         // An agent that sits in the main checkout may be running a command in a
         // worktree, so all of its processes count.
@@ -546,58 +492,54 @@ pub fn somebody_in(folder: &Path, known_already: &[ProcId]) -> Option<String> {
         drafts.iter().filter(|d| d.kind == kind).find(is_in)
     };
     let who = of(Kind::Agent).or_else(|| of(Kind::Editor)).or_else(|| of(Kind::Shell))?;
-    Some(known(who.lead).class.label.to_string())
+    Some(sampler.table[who.lead].class.label.to_string())
 }
 
 /// Processes that `members` have started and that belong with them, but are not
 /// among them. Leaves out what is a unit of its own by now: stopping an agent
 /// does not stop the server it started.
 pub fn joined_since(members: &[ProcId]) -> Vec<ProcId> {
-    let mut sampler = Sampler::new();
-    sampler.read_table();
-    if sampler.below(members, |_, _| true).is_empty() {
+    if below(&read_table(), members, |_, _| true).is_empty() {
         return Vec::new(); // the usual case, and much cheaper
     }
+    let mut sampler = Sampler::new();
     let drafts = sampler.look(0);
+    let table: Vec<Stat> = sampler.table.iter().map(|k| k.stat.clone()).collect();
     let mut unit_of = HashMap::new();
     for (i, draft) in drafts.iter().enumerate() {
-        unit_of.extend(draft.members.iter().map(|m| (sampler.table[*m].pid, i)));
+        unit_of.extend(draft.members.iter().map(|m| (table[*m].id.pid, i)));
     }
     let own = own_line();
-    sampler.below(members, |child, parent| {
-        let role = sampler.known.get(&child).map(|k| k.class.role);
+    below(&table, members, |child, parent| {
+        let role = sampler.find(child).map(|k| k.class.role);
         let apart = matches!(role, None | Some(Role::Outside | Role::Agent | Role::Editor | Role::Shell));
         !own.contains(&child) && unit_of.get(&child) == unit_of.get(&parent) && (!apart || unit_of.contains_key(&child))
     })
 }
 
-impl Sampler {
-    /// Children of `members`, their children and so on, as far as `belongs(child,
-    /// parent)` goes along. Only those not in `members`.
-    fn below(&self, members: &[ProcId], belongs: impl Fn(u32, u32) -> bool) -> Vec<ProcId> {
-        let mut all = members.to_vec();
-        let mut i = 0;
-        while i < all.len() {
-            let parent = all[i];
-            i += 1;
-            if self.table.binary_search_by_key(&parent.pid, |s| s.pid).map(|p| self.table[p].start) != Ok(parent.start)
-            {
-                continue;
-            }
-            for stat in self.table.iter().filter(|s| s.ppid == parent.pid) {
-                let id = ProcId { pid: stat.pid, start: stat.start };
-                if !all.contains(&id) && belongs(id.pid, parent.pid) {
-                    all.push(id);
-                }
+/// Children of `members`, their children and so on, as far as `belongs(child,
+/// parent)` goes along. Only those not in `members`.
+fn below(table: &[Stat], members: &[ProcId], belongs: impl Fn(u32, u32) -> bool) -> Vec<ProcId> {
+    let mut all = members.to_vec();
+    let mut i = 0;
+    while i < all.len() {
+        let parent = all[i];
+        i += 1;
+        if !table.iter().any(|s| s.id == parent) {
+            continue;
+        }
+        for stat in table.iter().filter(|s| s.ppid == parent.pid) {
+            if !all.contains(&stat.id) && belongs(stat.id.pid, parent.pid) {
+                all.push(stat.id);
             }
         }
-        all.split_off(members.len())
     }
+    all.split_off(members.len())
 }
 
 #[cfg(test)]
 pub fn start_of(pid: u32) -> Option<u64> {
-    Proc::default().stat(pid).map(|s| s.start)
+    table::stat(pid).map(|s| s.id.start)
 }
 
 #[cfg(test)]
