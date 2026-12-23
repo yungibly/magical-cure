@@ -341,9 +341,11 @@ impl Removal<'_> {
         if let Some((name, _)) = &branch {
             git::delete_branches(repo, &[(name.to_string(), head.clone())]).map_err(back_because)?;
         }
-        if let Err(why) = undo::forget_worktree(repo, path) {
+        if let Err(mut why) = undo::forget_worktree(repo, path) {
             if let Some((name, settings)) = &branch {
-                let _ = git::make_branch(repo, name, head, settings);
+                if let Err(e) = git::make_branch(repo, name, head, settings) {
+                    why += &format!(". And its branch {name}, at {head}, could not be made again: {e}");
+                }
             }
             return Err(back_because(why));
         }
