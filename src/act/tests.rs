@@ -303,14 +303,12 @@ fn inspect(repo: &Repo, path: &Path) -> Option<Worktree> {
         exists,
         pinned: lock.map(|l| l.trim_end().to_owned()),
         landed,
-        behind: 0,
         changes,
-        commits: Vec::new(),
         local_files,
         touched: NOW - 2 * DAY,
         disk: Some(Disk { total: 5000, builds, repos: vec![] }),
         midway,
-        trouble: None,
+        ..Worktree::default()
     })
 }
 
@@ -400,16 +398,9 @@ fn pretend(names: &[&str]) -> World {
         head: "abc".into(),
         is_main,
         exists: true,
-        pinned: None,
         landed: if is_main { Landed::Base } else { Landed::Merged },
-        behind: 0,
-        changes: vec![],
-        commits: vec![],
-        local_files: vec![],
-        touched: 0,
-        disk: Some(Disk { total: 100 << 20, builds: vec![], repos: vec![] }),
-        midway: None,
-        trouble: None,
+        disk: Some(Disk { total: 100 << 20, ..Disk::default() }),
+        ..Worktree::default()
     };
     let mut worktrees = vec![worktree("/shop", true)];
     worktrees.extend(names.iter().map(|n| worktree(n, false)));

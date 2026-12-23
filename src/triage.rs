@@ -176,7 +176,7 @@ impl<'a> Look<'a> {
         let still = self.still(last);
         let not_yet = |reason: String, careful: bool| Verdict { group: still, reason, careful };
 
-        if !w.exists {
+        if !w.exists && !w.unplugged {
             return self.judge_missing(w, company, still);
         }
         let work = work(w);
@@ -597,6 +597,9 @@ fn finished(landed: &Landed) -> Option<&'static str> {
 
 /// What exists only in this worktree, or a doubt about that. None if it is clean.
 pub fn work(w: &Worktree) -> Option<String> {
+    if w.unplugged {
+        return Some("its disk may not be connected".into());
+    }
     if let Some(trouble) = &w.trouble {
         return Some(format!("could not read it: {}", first_line(trouble)));
     }

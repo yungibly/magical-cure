@@ -94,6 +94,8 @@ pub struct Worktree {
     pub is_main: bool,
     /// False if the folder is gone and only git's record of it is left.
     pub exists: bool,
+    /// It is gone, but so is everything else on the disk that it was on.
+    pub unplugged: bool,
     /// `git worktree lock`, with its reason (may be empty).
     pub pinned: Option<String>,
     pub landed: Landed,

@@ -226,6 +226,12 @@ fn worktrees() {
             about(|w| (w.exists, w.landed, w.branch) = (false, Landed::Unknown, None), vec![]),
             "in progress: !folder is gone, but its commits could not be checked",
         ),
+        // Or perhaps it is not.
+        (about(|w| (w.exists, w.unplugged) = (false, true), vec![]), "in progress: !its disk may not be connected"),
+        (
+            about(|w| (w.exists, w.unplugged, w.pinned) = (false, true, Some("on the usb disk".into())), vec![]),
+            "kept: !on the usb disk",
+        ),
         (
             about(|w| (w.exists, w.pinned) = (false, Some("on the usb disk".into())), vec![]),
             "kept: on the usb disk, folder is gone",

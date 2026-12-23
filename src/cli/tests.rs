@@ -187,6 +187,13 @@ fn what_yes_does_not_cover() {
         said(&world, "redesign", false),
         ["redesign has work that is only here: 4 commits.", "Somebody uses redesign: claude is in it."]
     );
+    // What is on a disk that is not there cannot be checked.
+    let there = world.worktrees[4].clone();
+    (world.worktrees[4].exists, world.worktrees[4].unplugged) = (false, true);
+    for keep_branch in [false, true] {
+        assert_eq!(said(&world, "4711", keep_branch), ["4711 has work that is only here: its disk may not be connected."]);
+    }
+    world.worktrees[4] = there;
     // The commits stay on the branch; claude is still there.
     assert_eq!(said(&world, "redesign", true), ["Somebody uses redesign: claude is in it."]);
     world.worktrees[2].local_files = vec![".env".into()];

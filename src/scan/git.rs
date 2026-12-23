@@ -76,20 +76,10 @@ fn unreadable(id: &Path, trouble: Trouble) -> (Repo, Vec<Worktree>) {
         name: repo.name.clone(),
         path: main,
         repo: repo.id.clone(),
-        branch: None,
-        head: String::new(),
         is_main: true,
         exists: true,
-        pinned: None,
-        landed: Landed::Unknown,
-        behind: 0,
-        changes: vec![],
-        commits: vec![],
-        local_files: vec![],
-        touched: 0,
-        disk: None,
-        midway: None,
         trouble: Some(trouble.0),
+        ..Worktree::default()
     };
     (repo, vec![worktree])
 }
@@ -304,6 +294,7 @@ impl Survey {
             head: record.head.clone(),
             is_main: record.is_main,
             exists: files.exists,
+            unplugged: files.unplugged,
             pinned: record.pinned.clone(),
             landed,
             behind: verdicts.behind.get(&record.head).copied().unwrap_or(0),
@@ -333,7 +324,7 @@ impl Survey {
         match path.symlink_metadata() {
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-                return Files::default();
+                return Files { unplugged: is_unplugged(path, Path::new("/")), ..Files::default() };
             }
             Err(e) => return Files::broken(Trouble(format!("its folder cannot be read: {e}"))),
         }
@@ -394,6 +385,7 @@ struct Verdicts {
 #[derive(Default)]
 pub(super) struct Files {
     exists: bool,
+    unplugged: bool,
     pub changes: Vec<Change>,
     pub local: Vec<PathBuf>,
     pub trouble: Option<Trouble>,
@@ -403,6 +395,16 @@ impl Files {
     fn broken(trouble: Trouble) -> Self {
         Files { exists: true, trouble: Some(trouble), ..Files::default() }
     }
+}
+
+/// Was this on a disk that is not connected? Then the folder where that belongs is empty
+/// or gone too: `/mnt/usb`, `/media/usb`, `/media/me/usb`, `/run/media/me/usb`.
+pub(super) fn is_unplugged(path: &Path, root: &Path) -> bool {
+    let is_empty = |folder: &Path| folder.read_dir().map_or(true, |mut inside| inside.next().is_none());
+    [("mnt", 1), ("media", 2), ("run/media", 2)].iter().any(|(place, depth)| {
+        let deep = |folder: &Path| folder.strip_prefix(root.join(place)).map_or(0, |rest| rest.iter().count());
+        path.ancestors().skip(1).any(|folder| (1..=*depth).contains(&deep(folder)) && is_empty(folder))
+    })
 }
 
 /// What would be lost with the checkout at `root`: what git calls a change, the
@@ -454,7 +456,7 @@ pub(super) fn unsaved(
         found.extend(inner.local.iter().map(|p| path.join(p)));
         trouble = trouble.or(inner.trouble);
     }
-    Ok(Files { exists: true, changes, local: found, trouble })
+    Ok(Files { exists: true, changes, local: found, trouble, ..Files::default() })
 }
 
 /// Changes, and what git ignores. Folders of which all is ignored are one entry.
