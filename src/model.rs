@@ -431,6 +431,15 @@ pub enum Update {
     Undone(Result<Restored, String>),
 }
 
+/// True if `path` is `folder` or somewhere in it. Both have to be canonical. Then
+/// this says the same as [`Path::starts_with`], but on a machine with hundreds of
+/// worktrees it is asked a hundred thousand times for each picture, and that one
+/// takes the paths apart every time.
+pub fn is_in(path: &Path, folder: &Path) -> bool {
+    let (path, folder) = (path.as_os_str().as_encoded_bytes(), folder.as_os_str().as_encoded_bytes());
+    path.strip_prefix(folder).is_some_and(|rest| matches!(rest.first(), None | Some(b'/')) || folder == b"/")
+}
+
 impl World {
     pub fn apply(&mut self, update: &Update) {
         match update {
@@ -482,7 +491,7 @@ impl World {
     pub fn worktree_at(&self, path: &Path) -> Option<&Worktree> {
         self.worktrees
             .iter()
-            .filter(|w| path.starts_with(&w.path))
+            .filter(|w| is_in(path, &w.path))
             .max_by_key(|w| w.path.as_os_str().len())
     }
 

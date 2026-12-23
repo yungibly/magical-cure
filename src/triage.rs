@@ -1,7 +1,7 @@
 //! World -> rows. Pure: all judgement lives here, and all of it can be tested.
 
 use crate::model::{
-    BuildDir, Epoch, Group, Item, Key, Kind, Landed, Parent, Policy, ProcId, Repo, Unit, World,
+    is_in, BuildDir, Epoch, Group, Item, Key, Kind, Landed, Parent, Policy, ProcId, Repo, Unit, World,
     Worktree,
 };
 use std::cmp::Reverse;
@@ -79,6 +79,8 @@ struct Look<'a> {
     world: &'a World,
     policy: &'a Policy,
     at: HashMap<&'a Path, Vec<&'a Unit>>,
+    /// The worktree cure was started in.
+    here: Option<&'a Path>,
 }
 
 impl<'a> Look<'a> {
@@ -92,7 +94,8 @@ impl<'a> Look<'a> {
         for units in at.values_mut() {
             units.sort_by_key(|u| (telling(u.kind), u.title(), u.root));
         }
-        Look { world, policy, at }
+        let here = world.worktree_at(&world.here).map(|w| w.path.as_path());
+        Look { world, policy, at, here }
     }
 
     fn rows(&self, all: bool) -> Vec<Item> {
@@ -243,8 +246,7 @@ impl<'a> Look<'a> {
     /// not company.
     fn company(&self, w: &Worktree) -> Option<Company> {
         let now = self.world.now;
-        let here = self.world.worktree_at(&self.world.here).is_some_and(|h| h.path == w.path);
-        if here {
+        if self.here == Some(&w.path) {
             return Some(Company { who: "you are here".into(), is_agent: false, active: now });
         }
         if let Some(pid) = w.locked_by() {
@@ -298,7 +300,7 @@ impl<'a> Look<'a> {
         self.world
             .worktrees
             .iter()
-            .find(|o| o.exists && o.path != w.path && o.path.starts_with(&w.path))
+            .find(|o| o.exists && o.path != w.path && is_in(&o.path, &w.path))
             .map(|o| self.name(o))
     }
 
