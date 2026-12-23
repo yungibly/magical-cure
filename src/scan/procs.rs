@@ -291,9 +291,10 @@ impl Sampler {
         let cpu = elapsed.map_or(0.0, |e| spent / e * 100.0);
         let lead_known = &self.known[&lead.pid];
         // Some tools go to a folder of their own (pyright does). What was called
-        // is then still where the work is.
-        let place =
-            [lead.pid, root.pid].map(|p| &self.known[&p]).into_iter().find(|k| k.in_project).unwrap_or(lead_known);
+        // is then still where the work is, or else the agent that uses it.
+        let user = draft.agent.filter(|_| draft.kind == Kind::Lsp).map(|a| self.table[all[a].lead].pid);
+        let place = [Some(lead.pid), Some(root.pid), user].into_iter().flatten().map(|p| &self.known[&p]);
+        let place = place.into_iter().find(|k| k.in_project).unwrap_or(lead_known);
         let started = self.known[&root.pid].started;
         // Kept with every member: the root can end before the rest does.
         let before = || draft.members.iter().map(|m| &self.known[&self.table[*m].pid]);
@@ -584,7 +585,7 @@ pub fn start_of(pid: u32) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::live::Stage;
+    use super::live::{until, Stage};
     use super::*;
     use std::time::Duration;
 
@@ -689,6 +690,28 @@ time.sleep(100)\"";
         assert_eq!(somebody_in(&stage.folder("empty"), &[]), None);
         // What the agent started for itself goes with it, the server does not.
         assert_eq!(joined_since(&[id]).len(), 2);
+    }
+
+    /// pyright works from the folder it is installed in, and worktrees often
+    /// share that with the main checkout.
+    #[test]
+    fn a_language_server_is_where_its_user_is() {
+        let stage = Stage::new();
+        let tree = stage.folder("tree");
+        stage.folder("main/node_modules/pyright/dist");
+        for line in [
+            "(cd @/main/node_modules/pyright/dist; exec -a pyright python3 @/wait.py); true",
+            "exec -a claude python3 -c \"import subprocess
+subprocess.run(['pyright', '@/wait.py'], executable='python3', cwd='@/main/node_modules/pyright/dist')\"",
+        ] {
+            let id = stage.detach(&tree, line);
+            let unit = until(|| {
+                let (units, _) = Sampler::new().sample();
+                let ours = |u: &Unit| u.root == id || u.parent == Parent::Agent(id.pid);
+                units.into_iter().find(|u| u.label == "pyright" && ours(u))
+            });
+            assert_eq!(unit.cwd.as_deref(), Some(tree.as_path()), "{line}");
+        }
     }
 
     #[test]
