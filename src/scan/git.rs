@@ -33,7 +33,7 @@ pub fn inspect(repo_id: &Path, now: Epoch) -> Option<(Repo, Vec<Worktree>)> {
         Err(trouble) => return Some(unreadable(repo_id, trouble)),
     };
     let all: Vec<&Record> = survey.records.iter().collect();
-    let (worktrees, branches) = survey.look(&all, true, now);
+    let (worktrees, branches) = survey.look(&Scratch::new(), &all, true, now);
     let mut repo = survey.repo;
     repo.branches = branches;
     Some((repo, worktrees))
@@ -58,7 +58,7 @@ pub fn inspect_worktree(repo: &Repo, path: &Path, now: Epoch) -> Option<Worktree
     };
     let path = canonical(path);
     let record = survey.records.iter().find(|r| r.path == path)?;
-    survey.look(&[record], false, now).0.pop()
+    survey.look(&Scratch::new(), &[record], false, now).0.pop()
 }
 
 fn is_git_dir(path: &Path) -> bool {
@@ -174,24 +174,20 @@ impl Survey {
     }
 
     /// Read `records`, and the branches that are not checked out if `branches`.
-    fn look(&self, records: &[&Record], branches: bool, now: Epoch) -> (Vec<Worktree>, Vec<Branch>) {
-        let scratch = Scratch::new();
+    fn look(&self, scratch: &Answer<Scratch>, records: &[&Record], branches: bool, now: Epoch) -> (Vec<Worktree>, Vec<Branch>) {
         let checked_out: HashSet<&str> = self.records.iter().filter_map(|r| r.branch.as_deref()).collect();
         let mut loose: Vec<_> = self.heads.iter().filter(|(name, ..)| branches && !checked_out.contains(name.as_str())).collect();
         loose.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
 
         let (verdicts, files) = std::thread::scope(|scope| {
-            let verdicts = scope.spawn(|| match &scratch {
-                Ok(scratch) => self.judge(scratch, records, &loose),
-                Err(trouble) => Verdicts { trouble: Some(trouble.clone()), ..Verdicts::default() },
+            let verdicts = scope.spawn(|| self.judge(scratch, records, &loose));
+            let files = each(records, |record| {
+                let broken = |trouble| Files { exists: true, trouble: Some(trouble), ..Files::default() };
+                self.read_files(record, scratch).unwrap_or_else(broken)
             });
-            let files = each(records, |record| match &scratch {
-                Ok(scratch) => self.read_files(record, scratch),
-                Err(trouble) => Files { trouble: Some(trouble.clone()), ..Files::default() },
-            });
-            let broken = || Verdicts { trouble: Some(Trouble("cure stumbled over its history".into())), ..Verdicts::default() };
-            (verdicts.join().unwrap_or_else(|_| broken()), files)
+            (verdicts.join().unwrap_or_else(|_| Err(Trouble("cure stumbled over its history".into()))), files)
         });
+        let verdicts = verdicts.unwrap_or_else(|trouble| Verdicts { trouble: Some(trouble), ..Verdicts::default() });
 
         let worktrees = records.iter().zip(files).map(|(record, files)| self.worktree(record, files, &verdicts, now)).collect();
         let branches = loose
@@ -204,15 +200,12 @@ impl Survey {
         (worktrees, branches)
     }
 
-    fn judge(&self, scratch: &Scratch, records: &[&Record], loose: &[&(String, String, Epoch)]) -> Verdicts {
+    fn judge(&self, scratch: &Answer<Scratch>, records: &[&Record], loose: &[&(String, String, Epoch)]) -> Answer<Verdicts> {
         let mut verdicts = Verdicts::default();
         let Some(sample) = self.bases.first() else {
-            return verdicts;
+            return Ok(verdicts);
         };
-        let bench = match Bench::new(&self.repo.id, scratch, sample, self.until) {
-            Ok(bench) => bench,
-            Err(trouble) => return Verdicts { trouble: Some(trouble), ..verdicts },
-        };
+        let bench = Bench::new(&self.repo.id, scratch.as_ref().map_err(Clone::clone)?, sample, self.until)?;
         // In the middle of a rebase the branch still has what is being rebased.
         let started = records.iter().filter(|r| r.midway.is_some()).filter_map(|r| self.tip(r.branch.as_deref()?));
         let mut heads: Vec<String> = records.iter().map(|r| r.head.clone()).chain(started.map(String::from)).collect();
@@ -233,7 +226,7 @@ impl Survey {
         if !merged.is_empty() {
             verdicts.base_line = bench.on_direct_line(&self.bases, &merged);
         }
-        verdicts
+        Ok(verdicts)
     }
 
     /// The commits that are only here come with it.
@@ -324,31 +317,27 @@ impl Survey {
 
     // ------------------------------------------------------------ one checkout
 
-    fn read_files(&self, record: &Record, scratch: &Scratch) -> Files {
-        let path = &record.path;
-        match path.symlink_metadata() {
+    fn read_files(&self, record: &Record, scratch: &Answer<Scratch>) -> Answer<Files> {
+        let root = &record.path;
+        match root.symlink_metadata() {
             Ok(_) => {}
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
-                return Files::default();
+                return Ok(Files::default());
             }
-            Err(e) => return Files::broken(Trouble(format!("its folder cannot be read: {e}"))),
+            Err(e) => return Err(Trouble(format!("its folder cannot be read: {e}"))),
         }
-        if !record.is_main && !is_link_to(&path.join(".git"), record.git_dir.as_deref()) {
-            return Files::broken(Trouble("its folder no longer belongs to this repo".into()));
+        if !record.is_main && !is_link_to(&root.join(".git"), record.git_dir.as_deref()) {
+            return Err(Trouble("its folder no longer belongs to this repo".into()));
         }
-        let git = Git::checkout(path, scratch, self.until);
-        self.read_status(record, &git, scratch).unwrap_or_else(Files::broken)
-    }
-
-    fn read_status(&self, record: &Record, git: &Git, scratch: &Scratch) -> Answer<Files> {
-        let root = &record.path;
+        let scratch = scratch.as_ref().map_err(Clone::clone)?;
+        let git = Git::checkout(root, scratch, self.until);
         let worktrees: Vec<PathBuf> = self.records.iter().map(|r| r.path.clone()).collect();
         if !record.is_main {
             let main = (!self.repo.bare).then_some(self.repo.main.as_path());
-            return unsaved(root, git, main, &worktrees, &self.filters, scratch);
+            return unsaved(root, &git, main, &worktrees, &self.filters, scratch);
         }
         // In a home folder everything is new.
-        let (mut changes, _) = status(git, !holds_home(root))?;
+        let (mut changes, _) = status(&git, !holds_home(root))?;
         changes.retain(|change| !worktrees.contains(&root.join(path_from(change.path.as_bytes()))));
         Ok(Files { exists: true, changes, ..Files::default() })
     }
@@ -393,12 +382,6 @@ pub(super) struct Files {
     pub changes: Vec<Change>,
     pub local: Vec<PathBuf>,
     pub trouble: Option<Trouble>,
-}
-
-impl Files {
-    fn broken(trouble: Trouble) -> Self {
-        Files { exists: true, trouble: Some(trouble), ..Files::default() }
-    }
 }
 
 /// What would be lost with the checkout at `root`: what git calls a change, the
@@ -766,5 +749,25 @@ fn repo_name(main: &Path) -> String {
     match (name.starts_with('.'), main.parent()) {
         (true, Some(parent)) if parent.file_name().is_some() => file_name(parent),
         _ => name.strip_suffix(".git").unwrap_or(&name).to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{write, Kit};
+    use super::*;
+
+    #[test]
+    fn without_room_to_work_nothing_is_certain() {
+        let kit = Kit::new();
+        write(&kit.worktree("work"), "new.txt", "work");
+        fs::remove_dir_all(kit.worktree("gone")).unwrap();
+        let survey = Survey::read(&kit.shop.join(".git"), Instant::now() + PATIENCE).unwrap();
+        let all: Vec<&Record> = survey.records.iter().collect();
+        let no_room = Trouble("no room to work in /tmp".into());
+        for worktree in &survey.look(&Err(no_room.clone()), &all, true, kit.now()).0[1..] {
+            assert_eq!((&worktree.landed, worktree.trouble.as_ref()), (&Landed::Unknown, Some(&no_room.0)));
+            assert_eq!(worktree.exists, worktree.name == "work");
+        }
     }
 }
