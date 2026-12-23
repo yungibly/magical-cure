@@ -28,6 +28,8 @@ pub struct Sampler {
     table: Vec<Known>,
     /// (inode, port) of the listening sockets.
     listening: Vec<(u64, u16)>,
+    /// Those that we asked everybody about in vain.
+    foreign: Vec<u64>,
     last: Option<Instant>,
 }
 
@@ -125,13 +127,15 @@ impl Sampler {
 
     /// Match the listening sockets to processes. Going through the open files of
     /// a process is the most expensive thing here, so each is asked once, and
-    /// again only while there is a new socket whose owner has not been found.
+    /// again only while there is a socket whose owner has not been found.
     fn find_ports(&mut self, home: &Path) {
-        let before = std::mem::replace(&mut self.listening, table::listening());
-        let mut missing: Vec<u64> =
-            self.listening.iter().filter(|s| before.binary_search(s).is_err()).map(|s| s.0).collect();
-        // A new socket most likely belongs to a new process, which has a high pid.
-        for known in self.table.iter_mut().rev() {
+        self.listening = table::listening();
+        let mut missing = self.ownerless();
+        missing.retain(|s| !self.foreign.contains(s));
+        // A new socket most likely belongs to a new process.
+        let mut newest_first: Vec<&mut Known> = self.table.iter_mut().collect();
+        newest_first.sort_unstable_by_key(|k| std::cmp::Reverse(k.stat.id.start));
+        for known in newest_first {
             let at_rest = known.cwd.as_deref().is_none_or(|c| c == home || c == Path::new("/"));
             let matters = match known.class.role {
                 Role::Outside | Role::Part | Role::Script | Role::Wrapper | Role::Shell | Role::Editor => false,
@@ -144,6 +148,13 @@ impl Sampler {
                 known.sockets = Some(found);
             }
         }
+        self.foreign = self.ownerless();
+    }
+
+    /// Listening sockets of which we do not know who has them.
+    fn ownerless(&self) -> Vec<u64> {
+        let owned: Vec<u64> = self.table.iter().flat_map(|k| k.sockets.iter().flatten().copied()).collect();
+        self.listening.iter().map(|l| l.0).filter(|s| !owned.contains(s)).collect()
     }
 
     fn find(&self, pid: u32) -> Option<&Known> {
@@ -199,8 +210,8 @@ impl Sampler {
         // Some tools go to a folder of their own (pyright does). What was called
         // is then still where the work is, or else the agent that uses it.
         let user = draft.agent.filter(|_| draft.kind == Kind::Lsp).map(|a| all[a].lead);
-        let place = [draft.lead, draft.root].into_iter().chain(user).map(|i| &self.table[i]);
-        let place = place.into_iter().find(|k| k.in_project).unwrap_or(lead);
+        let mut places = [draft.lead, draft.root].into_iter().chain(user).map(|i| &self.table[i]);
+        let place = places.find(|k| k.in_project).unwrap_or(lead);
         let started = root.started;
         // Kept with every member: the root can end before the rest does.
         let before = || draft.members.iter().map(|m| &self.table[*m]);
@@ -821,6 +832,26 @@ while True: os.read(fd, 4096)";
         std::fs::remove_dir_all(&tree).unwrap();
         let unit = stage.unit(&mut sampler, all[0].1, |u| u.cwd_gone);
         assert_eq!(unit.label, "worker.py");
+    }
+
+    /// As `uvicorn --reload` does when the program in it does not start.
+    #[test]
+    fn a_port_stays_when_the_child_that_shares_it_ends() {
+        let stage = Stage::new();
+        let line = "exec -a vite python3 -c \"import os, socket, time
+def wait(name):
+    while not os.path.exists(name): time.sleep(.01)
+wait('go'); s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen()
+if os.fork() == 0: open('ready', 'w'); wait('bye'); os._exit(0)
+os.wait(); time.sleep(100)\"";
+        let id = stage.detach(&stage.dir, line);
+        let mut sampler = Sampler::new();
+        stage.unit(&mut sampler, id, |u| u.label == "vite");
+        std::fs::write(stage.dir.join("go"), "").unwrap();
+        until(|| stage.dir.join("ready").exists().then_some(()));
+        stage.unit(&mut sampler, id, |u| u.members.len() == 2 && u.ports.len() == 1);
+        std::fs::write(stage.dir.join("bye"), "").unwrap();
+        assert_eq!(stage.unit(&mut sampler, id, |u| u.members.len() == 1).ports.len(), 1);
     }
 
     /// Nobody needs a worker for its log. But it may have been computing for days.
