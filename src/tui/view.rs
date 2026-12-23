@@ -837,7 +837,7 @@ fn title_with_sign(u: &Unit) -> String {
 }
 
 fn is_pinned(app: &App, key: &Key) -> bool {
-    matches!(key, Key::Worktree(p) if app.world.worktree(p).is_some_and(|w| w.pinned.is_some()))
+    matches!(key, Key::Worktree(p) if app.world.worktree(p).is_some_and(|w| w.pin().is_some()))
 }
 
 fn agent_of<'a>(app: &'a App, item: &Item) -> Option<&'a Unit> {

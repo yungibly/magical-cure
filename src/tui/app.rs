@@ -8,7 +8,7 @@ use super::view;
 use super::words::{self, Fact};
 use crate::act::plan::{self, Choices};
 use crate::model::{
-    Epoch, Group, Item, Key, Outcome, Plan, Policy, ProcId, Restored, Step, Unit, Update, What, World,
+    Epoch, Group, Item, Key, Kind, Outcome, Plan, Policy, ProcId, Restored, Step, Unit, Update, What, World,
 };
 use crate::triage;
 use crossterm::event::{
@@ -114,6 +114,8 @@ pub struct App {
     pub world: World,
     pub policy: Policy,
     pub size: (usize, usize),
+    /// Now. The world is told once a minute, so that `3m` stands still.
+    date: Epoch,
     pub view: View,
     /// Everything left behind, whatever is searched for.
     pub items: Vec<Item>,
@@ -148,8 +150,7 @@ pub struct App {
     /// Seconds since the start.
     pub time: f64,
     pub shown: Shown,
-    /// What of the list was on screen: which, from where, how many lines.
-    drawn: Option<(View, usize, usize, (usize, usize), bool)>,
+    drawn: Option<Placing>,
     /// Something changed since the last frame.
     pub dirty: bool,
 }
@@ -160,12 +161,25 @@ const NOTICE: f64 = 9.0;
 const NOTICE_LEAST: f64 = 1.2;
 /// Between two rows that turn into light.
 const WAVE: f64 = 0.07;
+/// What decides where on the screen a row is.
+#[derive(Clone, Copy, PartialEq)]
+struct Placing {
+    view: View,
+    top: usize,
+    lines: usize,
+    size: (usize, usize),
+    help: bool,
+}
+
 /// How long a gap stays open for the next row to follow.
 const PAUSE: f64 = 0.6;
+/// Seconds a program has to run before it is shown.
+const BRIEF: Epoch = 10;
 
 impl App {
     pub fn new(world: World, policy: Policy, calm: bool, size: (usize, usize)) -> Self {
         let mut app = App {
+            date: world.now,
             world,
             policy,
             size,
@@ -290,7 +304,7 @@ impl App {
     /// None: cannot be pinned. Some(true): is pinned.
     pub fn pinned(&self) -> Option<bool> {
         let Some(Spot::Row(Key::Worktree(p))) = &self.spot else { return None };
-        self.world.worktree(p).filter(|w| !w.is_main && w.exists).map(|w| w.pinned.is_some())
+        self.world.worktree(p).filter(|w| !w.is_main && w.exists).map(|w| w.pin().is_some())
     }
 
     pub fn has_builds(&self) -> bool {
@@ -331,6 +345,7 @@ impl App {
             self.dirty = true;
         }
         // The list tells time in minutes.
+        self.date = date;
         if date - self.world.now >= 60 || date < self.world.now {
             self.world.now = date;
             self.refresh();
@@ -345,7 +360,7 @@ impl App {
     }
 
     pub fn draw(&mut self, theme: &Theme) {
-        let list = (self.view, self.top, self.lines.len(), self.size, self.help);
+        let list = Placing { view: self.view, top: self.top, lines: self.lines.len(), size: self.size, help: self.help };
         // Rows that dissolve do so at a place on the screen, not in the list.
         if self.drawn.replace(list).is_some_and(|before| before != list) {
             self.magic.forget_rows();
@@ -490,7 +505,12 @@ impl App {
         let all = triage::items(&self.world, &self.policy);
         // Once the world agrees that it is gone, it may come back as something new.
         self.gone.retain(|k| all.iter().any(|i| &i.key == k));
-        self.items = all.into_iter().filter(|i| !self.gone.contains(&i.key)).collect();
+        self.items = all.into_iter().filter(|i| !self.gone.contains(&i.key) && !self.is_brief(&i.key)).collect();
+        let mut items = std::mem::take(&mut self.items);
+        for item in &mut items {
+            item.running.retain(|id| !self.is_brief(&Key::Unit(*id)));
+        }
+        self.items = items;
         if !self.world.looking {
             let world = &self.world;
             let items = &self.items;
@@ -523,7 +543,17 @@ impl App {
 
     fn programs(&self) -> Vec<Item> {
         let rows = triage::running(&self.world, &self.items).into_iter().map(words::program);
-        rows.filter(|i| !self.gone.contains(&i.key)).collect()
+        rows.filter(|i| !self.gone.contains(&i.key) && !self.is_brief(&i.key)).collect()
+    }
+
+    /// Has it only just been started? Agents run a check here and a build there;
+    /// showing each for the seconds it takes would make the rows flicker. Its
+    /// memory counts all the same.
+    fn is_brief(&self, key: &Key) -> bool {
+        let Key::Unit(id) = key else { return false };
+        self.world.unit(*id).is_some_and(|u| {
+            u.kind != Kind::Agent && u.ports.is_empty() && self.date - u.started < BRIEF
+        })
     }
 
     fn matches(&self, item: &Item, words: &[String]) -> bool {
@@ -849,7 +879,7 @@ impl App {
     /// Pinned: says so and returns true.
     fn is_kept(&mut self, item: &Item) -> bool {
         let Key::Worktree(p) = &item.key else { return false };
-        let kept = self.world.worktree(p).is_some_and(|w| w.pinned.is_some());
+        let kept = self.world.worktree(p).is_some_and(|w| w.pin().is_some());
         if kept {
             self.say(format!("{} is kept. p lets it go again.", item.name), NOTICE);
         }

@@ -377,6 +377,41 @@ fn an_open_row_shows_its_programs_in_reach_of_the_cursor() {
 }
 
 #[test]
+fn what_runs_for_seconds_is_not_shown() {
+    let mut s = Stage::usual();
+    let mut units = s.app.world.units.clone();
+    let mut check = units.iter().find(|u| u.label == "tsserver").unwrap().clone();
+    let now = s.app.world.now;
+    check.root.pid = 99_999;
+    check.label = "cargo check".into();
+    check.kind = Kind::Build;
+    check.started = now - 3;
+    check.cwd = units.iter().find(|u| u.kind == Kind::Agent).unwrap().cwd.clone();
+    units.push(check.clone());
+    s.app.resize(140, 45);
+    let machine = s.app.world.machine;
+    s.update(Update::Running(units.clone(), machine));
+    assert!(!s.screen().contains("cargo check"));
+    s.press("tab");
+    assert!(!s.screen().contains("cargo check"));
+    s.app.tick(s.app.time + 8.0, now + 8);
+    s.update(Update::Running(units, machine));
+    assert!(s.screen().contains("cargo check"), "{}", s.screen());
+}
+
+#[test]
+fn a_lock_an_agent_left_is_no_pin() {
+    let mut world = Demo::settled(Scene::Usual);
+    let w = world.worktrees.iter_mut().find(|w| w.name == "invoice-pdf").unwrap();
+    w.pinned = Some("claude agent a1b2 (pid 999999)".into());
+    let mut s = Stage::new(world, (100, 40));
+    s.go_to("invoice-pdf");
+    assert_eq!(s.app.pinned(), Some(false));
+    s.press("x");
+    assert!(s.screen().contains("Clear invoice-pdf?"), "{}", s.screen());
+}
+
+#[test]
 fn dump() {
     let Some(dir) = std::env::var_os("CURE_FRAMES") else { return };
     let light = std::env::var_os("CURE_LIGHT").is_some();
