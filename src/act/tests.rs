@@ -1975,16 +1975,8 @@ fn delete_builds(lab: &Lab, dirs: &[&Path]) -> Plan {
         bytes: 1000,
         touched: 0,
     });
-    let step = Step {
-        key: Key::Builds(lab.main.clone()),
-        name: "shop".into(),
-        what: What::DeleteBuilds { root: lab.main.clone(), dirs: dirs.collect() },
-        stops: vec![],
-        somebody: vec![],
-        disk: 3000,
-        memory: 0,
-        keeps: None,
-    };
+    let what = What::DeleteBuilds { root: lab.main.clone(), dirs: dirs.collect() };
+    let step = Step { disk: 3000, ..plan::step(&Key::Builds(lab.main.clone()), "shop", what) };
     Plan { steps: vec![step], stays: vec![] }
 }
 
