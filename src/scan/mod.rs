@@ -6,6 +6,7 @@
 mod bench;
 mod command;
 pub mod disk;
+mod filters;
 pub mod git;
 mod landed;
 mod local;

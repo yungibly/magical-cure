@@ -440,7 +440,7 @@ impl Maker {
         if let Some(w) = self.world.worktrees.iter_mut().find(|w| w.path == lantern) {
             let target = BuildDir { path: lantern.join("target"), name: "target".into(), bytes: 8_310 * MB, touched: now - 23 * DAY };
             w.touched = now - 23 * DAY;
-            w.disk = Some(Disk { total: 8_352 * MB, builds: vec![target] });
+            w.disk = Some(Disk { total: 8_352 * MB, builds: vec![target], repos: vec![] });
         }
     }
 
@@ -463,7 +463,7 @@ impl Maker {
             commits: Vec::new(),
             local_files: Vec::new(),
             touched: self.world.now - 5 * HOUR,
-            disk: Some(Disk { total: source_mb * MB, builds: Vec::new() }),
+            disk: Some(Disk { total: source_mb * MB, builds: Vec::new(), repos: vec![] }),
             midway: None,
             trouble: None,
         });
@@ -492,7 +492,7 @@ impl Maker {
             commits: Vec::new(),
             local_files: Vec::new(),
             touched: self.world.now - age,
-            disk: Some(Disk { total: disk_mb * MB, builds }),
+            disk: Some(Disk { total: disk_mb * MB, builds, repos: vec![] }),
             midway: None,
             trouble: None,
         });

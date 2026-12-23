@@ -502,7 +502,7 @@ fn nothing_is_claimed_before_all_repos_are_known() {
     s.update(Update::Looked);
     let names = |s: &Stage| s.app.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
     let before = names(&s);
-    s.update(Update::Disk(mine[1].path.clone(), Disk { total: 9 << 30, builds: Vec::new() }));
+    s.update(Update::Disk(mine[1].path.clone(), Disk { total: 9 << 30, builds: Vec::new(), repos: vec![] }));
     assert_eq!(names(&s), before);
 }
 

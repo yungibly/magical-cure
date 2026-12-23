@@ -1,6 +1,7 @@
 //! Runs git so that it reads and nothing else: no lock files, no network, no
-//! prompts, no pager, no programs from the repo's settings, and never for
-//! longer than we are willing to wait.
+//! prompts, no pager, no programs from the repo's settings except filters (it
+//! cannot compare files without), and never for longer than we are willing to
+//! wait.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;

@@ -87,7 +87,7 @@ fn machine() -> World {
         w.path = "/code/billing/.claude/worktrees/fix-cart".into();
         w.repo = "/code/billing/.git".into();
         w.landed = Landed::Open { ahead: 2 };
-        w.disk = Some(Disk { total: 5 << 20, builds: vec![] });
+        w.disk = Some(Disk { total: 5 << 20, builds: vec![], repos: vec![] });
     });
     other.branch = Some("fix-cart".into());
     let at = |name: &str| format!("/code/shop/.claude/worktrees/{name}");

@@ -3,8 +3,8 @@
 //! What one run of a plan removes is a batch: a folder in cure's state
 //! directory with a record in it. Commits and unsaved files stay in their
 //! repository, held by refs under `refs/cure/<batch>/`. Files that git ignores
-//! are copied into the batch folder instead: they tend to be secrets, which
-//! have no business in a repository.
+//! or sends through a filter (git-crypt) are copied into the batch folder
+//! instead: they tend to be secrets, which have no business in a repository.
 
 use super::folder;
 use super::git::{self, Git};
@@ -79,7 +79,7 @@ struct KeptWorktree {
     local: Vec<Local>,
 }
 
-/// An ignored file. The copy is in the batch folder under the same path.
+/// A file whose content is not in the repo. The copy is in the batch folder under the same path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Local {
     path: Place,
@@ -189,13 +189,16 @@ impl Keeping {
         let mut room = LIMIT;
         let mut local = local_files(repo, worktree, &builds, &mut room)?;
         let subject = Subject { path: &worktree.path, admin, exists: worktree.exists, room };
-        let snapshot = Snapshot::take(&subject, &self.dir, self.record.when)?;
+        let (snapshot, filtered) = Snapshot::take(&subject, &self.dir, self.record.when)?;
         if snapshot.head.as_deref().unwrap_or_default() != worktree.head {
             return Err("its last commit is a new one since you looked".into());
         }
         // Changes that were hidden from git count as local files, but we have
         // looked behind that.
         local.retain(|l| !snapshot.has(&l.path));
+        local.extend(files_in(&worktree.path, filtered, &[], &mut room)?);
+        local.sort_by(|a, b| a.path.0.cmp(&b.path.0));
+        local.dedup();
         // Submodules come back empty. With a file in it, one could not be filled again.
         let inside = |l: &&Local| snapshot.submodules.iter().any(|s| l.path.0.starts_with(&s.0));
         if let Some(l) = local.iter().find(inside) {
@@ -787,7 +790,7 @@ impl Back<'_> {
         if !w.snapshot.submodules.is_empty() {
             let list: Vec<_> = w.snapshot.submodules.iter().map(|p| p.0.display().to_string()).collect();
             notes.push(format!(
-                "Submodules of {name} are empty: {}. git submodule update --init fills them.",
+                "Submodules of {name} are empty: {}. git submodule update --init --recursive fills them.",
                 list.join(", ")
             ));
         }
@@ -807,18 +810,21 @@ impl Back<'_> {
             return false;
         }
         let subject = Subject { path: &w.path.0, admin: &link.admin, exists, room: LIMIT };
-        Snapshot::take(&subject, self.dir, self.when).is_ok_and(|now| now == w.snapshot)
+        Snapshot::take(&subject, self.dir, self.when).is_ok_and(|(now, _)| now == w.snapshot)
             && same_files(&w.local, &w.path.0, &self.copies().join("files"))
     }
 
     fn fill(&self, w: &KeptWorktree, place: &Path, branch: Option<&str>) -> Result<(), String> {
         let repo = &self.kept.repo.0;
-        w.snapshot.put_back(repo, place, branch)?;
-        for local in &w.local {
-            let from = self.copies().join("files").join(&local.path.0);
-            copy(&from, &place.join(&local.path.0), local.mode.unwrap_or_default(), 0o777)
-                .map_err(|e| format!("{}: {e}", local.path.0.display()))?;
-        }
+        w.snapshot.put_back(repo, place, branch, || {
+            w.local.iter().try_for_each(|local| {
+                let (from, to) = (self.copies().join("files").join(&local.path.0), place.join(&local.path.0));
+                // What a checkout made of a file with a filter.
+                let _ = fs::remove_file(&to);
+                copy(&from, &to, local.mode.unwrap_or_default(), 0o777)
+                    .map_err(|e| format!("{}: {e}", local.path.0.display()))
+            })
+        })?;
         let admin = Git::at(place).args(["rev-parse", "--absolute-git-dir"]).path()?;
         for file in SETUP {
             let from = self.copies().join("setup").join(file);

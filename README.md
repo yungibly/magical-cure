@@ -86,9 +86,10 @@ worktree with somebody in it, another agent.
 ## How it decides
 
 A worktree can go if all of this is true: its changes are in the base branch (local
-or remote), nothing is unsaved, no hand-made file that git ignores is only here,
-git is not in the middle of anything, nobody is in it, and you have not pinned it. If
-cure cannot tell, it says so and leaves it.
+or remote), nothing is unsaved, no hand-made file that git ignores is only here, nor
+the output of a notebook that a filter like nbstripout hides from git, there is no
+other repo inside, git is not in the middle of anything, nobody is in it, and you have
+not pinned it. If cure cannot tell, it says so and leaves it.
 
 Looking writes nothing to your repos and uses no network. So "merged" means merged
 as far as your last `git fetch` knows.

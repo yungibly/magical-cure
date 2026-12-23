@@ -86,7 +86,7 @@ impl Eyes for Arc<Made> {
             gate.pass();
         }
         let build = BuildDir { path: checkout.join("target"), name: "target".into(), bytes: 30, touched: 1 };
-        Disk { total: 100 + nested.len() as u64, builds: vec![build] }
+        Disk { total: 100 + nested.len() as u64, builds: vec![build], repos: vec![] }
     }
     fn run(&self, plan: &Plan, send: &mut dyn FnMut(Update)) {
         for step in &plan.steps {
