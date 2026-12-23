@@ -6,7 +6,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
@@ -157,9 +157,8 @@ impl Git {
 
 /// Read both outputs to their end and wait for the exit. None if time ran out.
 fn listen(child: &mut Child, until: Instant) -> Option<(i32, Vec<u8>, Vec<u8>)> {
-    let stdout: Option<Box<dyn Pipe>> = child.stdout.take().map(|p| Box::new(p) as _);
-    let stderr: Option<Box<dyn Pipe>> = child.stderr.take().map(|p| Box::new(p) as _);
-    let mut pipes = [(stdout, vec![]), (stderr, vec![])];
+    let pipes = [child.stdout.take().map(OwnedFd::from), child.stderr.take().map(OwnedFd::from)];
+    let mut pipes = pipes.map(|pipe| (pipe.map(File::from), vec![]));
     let mut buffer = vec![0u8; 64 * 1024];
     while pipes.iter().any(|(pipe, _)| pipe.is_some()) {
         let left = until.saturating_duration_since(Instant::now());
@@ -198,9 +197,6 @@ fn listen(child: &mut Child, until: Instant) -> Option<(i32, Vec<u8>, Vec<u8>)> 
         nap = (nap * 2).min(Duration::from_millis(5));
     }
 }
-
-trait Pipe: Read + AsRawFd {}
-impl<T: Read + AsRawFd> Pipe for T {}
 
 /// A file that exists only in memory. Unlike a pipe it takes any amount before
 /// git starts to read.

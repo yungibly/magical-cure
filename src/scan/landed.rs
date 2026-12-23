@@ -18,7 +18,7 @@ use super::command::Answer;
 use super::each;
 use super::past::{forget, Seams, SINGLE};
 use crate::model::Commit;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,7 @@ pub enum Fate {
 
 /// Answers from before. They depend on nothing but the commits asked about, so
 /// they hold for good, and looking again costs next to nothing.
-static KNOWN: Mutex<Option<HashMap<(String, String), Fate>>> = Mutex::new(None);
+static KNOWN: Mutex<BTreeMap<(String, String), Fate>> = Mutex::new(BTreeMap::new());
 
 /// The fate of each head, seen from `bases`. In one of them is enough. Heads
 /// that there was no time for until `enough` are left out.
@@ -51,8 +51,7 @@ pub fn fates(bench: &Bench, bases: &[String], heads: &[String], enough: Instant)
     let mut fates: HashMap<String, Answer<Fate>> = HashMap::new();
     let mut asked: Vec<String> = vec![];
     {
-        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-        let known = known.get_or_insert_with(HashMap::new);
+        let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
         for head in heads {
             match known.get(&(seen_from.clone(), head.clone())) {
                 Some(fate) => drop(fates.insert(head.clone(), Ok(fate.clone()))),
@@ -100,7 +99,6 @@ pub fn fates(bench: &Bench, bases: &[String], heads: &[String], enough: Instant)
     }
 
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let known = known.get_or_insert_with(HashMap::new);
     if known.len() > 20_000 {
         known.clear();
     }
@@ -170,7 +168,7 @@ fn look_at_all(bench: &Bench, bases: &[String], heads: &[String]) -> Vec<Group> 
     };
     match look() {
         // One bad commit must not cost the others their answer.
-        Err(_) if heads.len() > 1 && !bench.is_late() => {
+        Err(_) if heads.len() > 1 && !bench.git.is_late() => {
             let (a, b) = heads.split_at(heads.len() / 2);
             let mut groups = look_at_all(bench, bases, a);
             groups.extend(look_at_all(bench, bases, b));
@@ -353,6 +351,9 @@ fn look_at(bench: &Bench, base: &State, points: &[Point]) -> Answer<Vec<Look>> {
 
 /// What of each branch is still to do in a state of the base.
 fn rests(bench: &Bench, questions: &[(&State, &Look)]) -> Answer<Vec<Rest>> {
+    if questions.is_empty() {
+        return Ok(vec![]);
+    }
     if !bench.merges || (!bench.picks && questions.iter().any(|(_, l)| l.parent.is_some())) {
         // This git is too old to try a merge. All there is to see is which files
         // are not what they are in the branch.

@@ -47,11 +47,9 @@ impl Bench {
             std::fs::create_dir_all(dir.join("refs"))?;
             std::fs::write(dir.join("HEAD"), "ref: refs/heads/none\n")?;
             // What merges produce is thrown away soon: packing it would take longer than merging.
-            let settings = match sample.len() {
-                64 => "[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tquotePath = false\n\tlooseCompression = 0\n[extensions]\n\tobjectFormat = sha256\n",
-                _ => "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tquotePath = false\n\tlooseCompression = 0\n",
-            };
-            std::fs::write(dir.join("config"), settings)?;
+            let core = "[core]\n\tbare = true\n\tquotePath = false\n\tlooseCompression = 0\n\trepositoryformatversion = ";
+            let format = if sample.len() == 64 { "1\n[extensions]\n\tobjectFormat = sha256\n" } else { "0\n" };
+            std::fs::write(dir.join("config"), [core, format].concat())?;
             let objects = common.join("objects");
             std::fs::write(dir.join("objects/info/alternates"), quoted(objects.as_os_str().as_bytes()))?;
             // Where the history of a shallow clone ends.
@@ -69,10 +67,6 @@ impl Bench {
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_LITERAL_PATHSPECS", "1");
         Ok(Bench { git, merges: version() >= (2, 38), picks: version() >= (2, 40) })
-    }
-
-    pub fn is_late(&self) -> bool {
-        self.git.is_late()
     }
 
     /// How many commits the bases have that `head` has not.
@@ -100,11 +94,8 @@ impl Bench {
 
     /// The bases without those that are part of another one.
     pub fn independent(&self, bases: &[String]) -> Answer<Vec<String>> {
-        let mut bases = bases.to_vec();
-        bases.sort();
-        bases.dedup();
         if bases.len() < 2 {
-            return Ok(bases);
+            return Ok(bases.to_vec());
         }
         let args = ["merge-base", "--independent"].into_iter().chain(bases.iter().map(|b| b.as_str()));
         Ok(text(&self.git.read(args)?).lines().map(String::from).collect())
@@ -153,9 +144,6 @@ impl Bench {
     }
 
     pub fn trees(&self, commits: &[&str]) -> Answer<Vec<String>> {
-        if commits.is_empty() {
-            return Ok(vec![]);
-        }
         let input: String = commits.iter().map(|c| format!("{c}^{{tree}}\n")).collect();
         let out = self.git.ask(["cat-file", "--batch-check=%(objectname) %(objecttype)"], input.as_bytes())?;
         let trees: Vec<String> =
@@ -168,9 +156,6 @@ impl Bench {
 
     /// Merge each pair. With `parent`, only the one commit after it is merged.
     pub fn merge(&self, pairs: &[(&str, &str, Option<&str>)]) -> Answer<Vec<Merged>> {
-        if pairs.is_empty() {
-            return Ok(vec![]);
-        }
         if !self.picks {
             return pairs.iter().map(|(into, head, _)| self.merge_one(into, head)).collect();
         }
@@ -204,9 +189,6 @@ impl Bench {
 
     /// What leads from one tree to the other, for each pair.
     pub fn differences(&self, trees: &[(&str, &str)]) -> Answer<Vec<Change>> {
-        if trees.is_empty() {
-            return Ok(vec![]);
-        }
         let input: String = trees.iter().map(|(a, b)| format!("{a} {b}\n")).collect();
         let args = ["diff-tree", "--stdin", "-r", "-z", "--raw", "--numstat", "--no-renames"];
         let changes = changes(&self.git.ask(args, input.as_bytes())?);
@@ -466,11 +448,8 @@ pub(super) fn range(fork: &str, base: &str, files: &[&[u8]]) -> Vec<u8> {
     input
 }
 
-/// A path as `info/alternates` wants it.
+/// A path as `info/alternates` wants it, whatever is in it.
 fn quoted(path: &[u8]) -> Vec<u8> {
-    if !path.contains(&b'\n') && !path.starts_with(b"\"") && !path.starts_with(b"#") {
-        return [path, b"\n"].concat();
-    }
     let inner: Vec<u8> = path.iter().flat_map(|b| format!("\\{b:03o}").into_bytes()).collect();
     [b"\"", &inner[..], b"\"\n"].concat()
 }
