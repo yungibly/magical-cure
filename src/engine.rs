@@ -44,10 +44,11 @@ const READERS: usize = 3;
 const BEATS: (Duration, Duration, Duration) =
     (Duration::from_millis(500), Duration::from_secs(2), Duration::from_secs(4));
 /// Between two looks for changes in the repos.
-const GLANCE: Duration = Duration::from_secs(30);
+const GLANCE: Duration = Duration::from_secs(10);
 /// Edited files leave no trace that is cheap to find, so every repo is read
-/// again after this long even if it seems unchanged.
-const FRESH_FOR: Duration = Duration::from_secs(600);
+/// again after this long even if it seems unchanged: with somebody at work in it,
+/// and without.
+const FRESH_FOR: (Duration, Duration) = (Duration::from_secs(30), Duration::from_secs(600));
 /// A checkout that is being worked in is not measured again before this.
 const SIZE_GOOD_FOR: Duration = Duration::from_secs(300);
 /// If quitting takes longer than this, the user is told why.
@@ -590,7 +591,8 @@ impl Shared {
                 // only something may have changed, 5% if it has.
                 (known.traces, lively, known.read.elapsed(), known.took * 20)
             };
-            let due = (lively || age > FRESH_FOR) && (now || age > rest * 5);
+            let old_after = if lively { FRESH_FOR.0 } else { FRESH_FOR.1 };
+            let due = if now { lively } else { age > old_after.max(rest * 5) };
             if due || ((now || age > rest) && traces(&id) != old) {
                 self.read(&id, false);
             }
