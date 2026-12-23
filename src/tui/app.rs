@@ -145,8 +145,9 @@ pub struct App {
     cleared_here: bool,
     stopped_here: bool,
     pub failures: BTreeMap<Key, String>,
-    /// Cleared rows that are turning into light.
+    /// Cleared rows that are turning into light, and what was stopped for them.
     leaving: Vec<Key>,
+    stopped: Vec<ProcId>,
     /// When the last of them began, and when their gaps close. All at once: a
     /// list that jumps at every step cannot be looked at.
     last_start: f64,
@@ -337,6 +338,9 @@ impl App {
         }
         if !self.leaving.is_empty() && time >= self.closes {
             self.gone.extend(std::mem::take(&mut self.leaving));
+            // It can take a moment until what runs is read again.
+            let stopped = std::mem::take(&mut self.stopped);
+            self.world.units.retain(|u| !stopped.contains(&u.root));
             for u in std::mem::take(&mut self.held) {
                 self.update(u);
             }
@@ -413,6 +417,8 @@ impl App {
                 if self.run.as_ref().is_none_or(|r| r.removes(&key)) {
                     self.opened.remove(&key);
                     self.dissolve(&key);
+                    let steps = self.run.iter().flat_map(|r| &r.plan.steps).filter(|s| s.key == key);
+                    self.stopped.extend(steps.flat_map(|s| &s.stops).map(|s| s.root));
                     self.leaving.push(key);
                 }
             }

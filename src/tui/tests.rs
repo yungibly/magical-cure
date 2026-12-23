@@ -313,6 +313,23 @@ fn a_failure_stays_on_its_row_with_the_reason() {
 }
 
 #[test]
+fn what_was_stopped_does_not_come_up_again() {
+    let mut s = Stage::new(Demo::settled(Scene::Usual), (100, 24));
+    s.go_to("fix-cart-rounding");
+    s.press("x");
+    let Some(Effect::Start(plan)) = s.press("enter").pop() else { panic!() };
+    // Out of sight, so nothing keeps the row.
+    s.press("G");
+    s.end(&plan.steps[0], true);
+    let mut world = s.app.world.clone();
+    world.worktrees.retain(|w| w.name != "fix-cart-rounding");
+    s.update(repo_update(&world, "storefront"));
+    s.wait(0.1);
+    // What runs has not been read again yet.
+    assert!(!s.names().contains(&"vite :5174"), "{}", s.screen());
+}
+
+#[test]
 fn a_cleared_row_leaves_a_gap_that_closes_once() {
     let mut s = Stage::usual();
     s.go_to("fix-cart-rounding");
