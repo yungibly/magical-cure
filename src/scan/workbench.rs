@@ -204,7 +204,7 @@ impl Bench {
         let out = self.git.read(args)?;
         // R100, old name, new name.
         let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
-        Ok(fields.chunks_exact(3).map(|f| f[1].to_vec()).collect())
+        Ok(fields.as_chunks::<3>().0.iter().map(|f| f[1].to_vec()).collect())
     }
 
     /// Those of `files` that the base has had since it was at one of `forks`.
@@ -268,7 +268,7 @@ impl Bench {
         let out = self.git.ask(["cat-file", "--batch-check=there"], &input)?;
         let there: Vec<bool> = out.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| l == b"there").collect();
         match there.len() == 2 * files.len() {
-            true => Ok(there.chunks_exact(2).any(|t| t[0] && !t[1])),
+            true => Ok(there.as_chunks::<2>().0.iter().any(|t| t[0] && !t[1])),
             false => Err(surprise("cat-file")),
         }
     }
@@ -279,7 +279,7 @@ impl Bench {
         let args = ["log", "--first-parent", "-m", "--reverse", "-M", "--diff-filter=R", "--name-status", "--format=", "-z", &range];
         let out = self.git.read(args)?;
         let fields: Vec<&[u8]> = out.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
-        Ok(fields.chunks_exact(3).map(|f| (f[1].to_vec(), f[2].to_vec())).collect())
+        Ok(fields.as_chunks::<3>().0.iter().map(|f| (f[1].to_vec(), f[2].to_vec())).collect())
     }
 }
 

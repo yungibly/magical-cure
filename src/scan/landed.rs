@@ -314,7 +314,7 @@ fn look_at(bench: &Bench, base: &State, points: &[Point]) -> Answer<Vec<Look>> {
         [parent.or(fork.as_deref()).unwrap_or(head), head]
     });
     let trees = bench.trees(&ends.collect::<Vec<_>>())?;
-    let pairs: Vec<(&str, &str)> = trees.chunks_exact(2).map(|t| (t[0].as_str(), t[1].as_str())).collect();
+    let pairs: Vec<(&str, &str)> = trees.as_chunks::<2>().0.iter().map(|t| (t[0].as_str(), t[1].as_str())).collect();
     let changes = bench.differences(&pairs)?;
     let mut looks: Vec<Look> = points
         .iter()
