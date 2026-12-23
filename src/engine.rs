@@ -729,15 +729,16 @@ fn traces(id: &Path) -> u64 {
     hash.finish()
 }
 
-/// Let everything else on the machine go first: the processor and the disk.
+/// Let everything else on the machine go first: the processor and the disk. Not
+/// all the way back: with three agents building, that would mean never.
 fn step_back() {
     const WHO_PROCESS: libc::c_int = 1;
-    const CLASS_IDLE: libc::c_int = 3 << 13;
+    const LAST_IN_LINE: libc::c_int = 2 << 13 | 7;
     // On Linux both mean this thread only, and those it starts.
     unsafe {
         let me = libc::syscall(libc::SYS_gettid) as libc::id_t;
-        libc::setpriority(libc::PRIO_PROCESS, me, 19);
-        libc::syscall(libc::SYS_ioprio_set, WHO_PROCESS, 0, CLASS_IDLE);
+        libc::setpriority(libc::PRIO_PROCESS, me, 10);
+        libc::syscall(libc::SYS_ioprio_set, WHO_PROCESS, 0, LAST_IN_LINE);
     }
 }
 
