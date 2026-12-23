@@ -8,7 +8,7 @@ use crate::act;
 use crate::act::plan::Choices;
 use crate::engine::{Backend, Engine};
 use crate::model::{Freed, Group, Item, Key, Kind, Landed, Plan, Policy, Repo, Unit, Update, What, World};
-use crate::scan::{self, repos::Scope};
+use crate::scan::repos::Scope;
 use crate::triage::{self, ago, amount, bytes, count, tilde};
 use crate::tui;
 use crate::tui::surface::{fit, width};
@@ -16,6 +16,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const HELP: &str = "\
 cure - clears up what coding agents leave behind: finished git worktrees,
@@ -107,7 +108,7 @@ fn run(args: Vec<String>) -> Result<i32, Fail> {
     }
     // Without git, nothing to be found would look like nothing to clear.
     let is_pretend = args.demo || matches!(args.command, "help" | "version" | "stop");
-    if !is_pretend && scan::git_version() == (0, 0) {
+    if !is_pretend && crate::scan::git_version() == (0, 0) {
         return Err((1, "git does not run here, and cure asks it about everything.".into()));
     }
     match args.command {
@@ -773,7 +774,12 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
 
     let mut done: Vec<Freed> = Vec::new();
     let mut failed = false;
+    finish_the_step_first();
     act::run::run(&plan, &mut |update| {
+        if matches!(update, Update::Clearing(_)) && ENDING.load(Ordering::Relaxed) {
+            print(&format!("{} The rest was not begun.\n", summary(&plan, &done)));
+            std::process::exit(1);
+        }
         let Update::Cleared(outcome) = update else { return };
         let name = clean(&outcome.name);
         match outcome.result {
@@ -795,6 +801,22 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
     }
     print(&format!("{}\n", summary(&plan, &done)));
     Ok(i32::from(failed))
+}
+
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// ctrl+c, or an agent whose patience is over, must not cut a removal in the
+/// middle. Whoever insists gets it the second time.
+fn finish_the_step_first() {
+    extern "C" fn on_signal(signal: libc::c_int) {
+        ENDING.store(true, Ordering::Relaxed);
+        // SAFETY: may be called in here.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only stores to an atomic and changes itself.
+        unsafe { libc::signal(signal, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    }
 }
 
 fn is_stop(plan: &Plan) -> bool {

@@ -185,6 +185,38 @@ fn a_pinned_worktree_is_left_alone() {
 }
 
 #[test]
+fn a_removal_is_not_cut_in_the_middle() {
+    let home = Home::new("cut");
+    let folder = home.0.join("shop/.claude/worktrees");
+    std::fs::write(home.0.join("shop/.git/info/exclude"), "node_modules\n").unwrap();
+    for name in ["one", "two", "three"] {
+        home.git(&home.0.join("shop"), &["worktree", "add", "-b", name, home.worktree(name).to_str().unwrap()]);
+        home.commit(&home.worktree(name), name);
+        home.git(&home.0.join("shop"), &["merge", "--no-ff", "-m", "merge", name]);
+        std::fs::create_dir(home.worktree(name).join("node_modules")).unwrap();
+        for i in 0..3000 {
+            std::fs::write(home.worktree(name).join(format!("node_modules/{i}")), "x").unwrap();
+        }
+    }
+    let mut cure = Command::new(env!("CARGO_BIN_EXE_cure"));
+    home.env(cure.current_dir(&home.0).args(["sweep", "-y", "shop"]).stdout(std::process::Stdio::null()));
+    let mut cure = cure.spawn().unwrap();
+    let names = || -> Vec<String> {
+        std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+    };
+    let is_half_way = || names().iter().any(|n| n.starts_with(".cure-trash") && folder.join(n).join("node_modules").exists());
+    while !is_half_way() && cure.try_wait().unwrap().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // SAFETY: a program of ours that has not been waited for.
+    unsafe { libc::kill(cure.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(cure.wait().unwrap().code(), Some(1));
+    let left = names();
+    assert!(!left.iter().any(|n| n.starts_with(".cure-trash")), "{left:?}");
+    assert!(left.len() > 2, "{left:?}");
+}
+
+#[test]
 fn closing_the_terminal_ends_it() {
     use std::io::{Read, Write};
     use std::os::fd::{FromRawFd, OwnedFd};
