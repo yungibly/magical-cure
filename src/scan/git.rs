@@ -1,6 +1,6 @@
 //! What git knows about a repo, its worktrees and its branches.
 
-use super::bench::Bench;
+use super::workbench::Bench;
 use super::command::{version, Answer, Git, Scratch, Trouble};
 use super::landed::{fates, Fate};
 use super::nested::{has_own_commits, is_download};

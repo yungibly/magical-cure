@@ -5,7 +5,7 @@
 //! was in, merging into each would take minutes. So we read once what every
 //! commit did, and merge only where that can have changed the answer.
 
-use super::bench::{range, surprise, text, Bench, Lines, Names, State};
+use super::workbench::{range, surprise, text, Bench, Lines, Names, State};
 use super::command::Answer;
 use super::each;
 use std::collections::{BTreeMap, HashMap, HashSet};

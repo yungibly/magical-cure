@@ -13,7 +13,7 @@
 //! Saying "landed" of something that has not is the worst mistake cure can make.
 //! Whatever is not proven is open.
 
-use super::bench::{Bench, Change, Changed, History, Lines, Names, Own, State};
+use super::workbench::{Bench, Change, Changed, History, Lines, Names, Own, State};
 use super::command::Answer;
 use super::each;
 use super::past::{forget, Seams, SINGLE};

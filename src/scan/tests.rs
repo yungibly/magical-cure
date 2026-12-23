@@ -600,7 +600,7 @@ fn a_shallow_clone() {
 
 #[test]
 fn an_older_git() {
-    use super::bench::Bench;
+    use super::workbench::Bench;
     use super::command::Scratch;
     use super::landed::{fates, Fate};
     use std::time::{Duration, Instant};

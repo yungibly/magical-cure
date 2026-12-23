@@ -3,7 +3,6 @@
 //! All paths that leave this module are canonical, so that they can be compared
 //! with each other and with the folders processes run in.
 
-mod bench;
 mod command;
 pub mod disk;
 mod filters;
@@ -16,6 +15,7 @@ pub mod procs;
 pub mod repos;
 #[cfg(test)]
 mod tests;
+mod workbench;
 
 pub use command::{forget_caller, version as git_version};
 use std::path::{Path, PathBuf};
