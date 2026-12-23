@@ -261,7 +261,7 @@ struct State {
     newest: HashMap<PathBuf, u64>,
     sizes: HashMap<PathBuf, Size>,
     measuring: HashSet<PathBuf>,
-    /// Folders of programs whose repo has been looked for.
+    /// Folders with a `.git` in which programs run, whose repo has been looked for.
     tried: HashSet<PathBuf>,
 }
 
@@ -451,12 +451,11 @@ impl Shared {
         // Whoever is in a worktree must be known before the worktree is shown:
         // without that it might look as if it can go.
         let hints = loop {
-            let Some(mut state) = self.wait(GLANCE, |s| s.units.is_some()) else { return };
+            let Some(state) = self.wait(GLANCE, |s| s.units.is_some()) else { return };
             let Some((units, _)) = &state.units else { continue };
             let mut folders: Vec<PathBuf> = units.iter().filter_map(|u| u.cwd.clone()).collect();
             folders.sort();
             folders.dedup();
-            state.tried.extend(folders.iter().cloned());
             break folders;
         };
         let is_over = || {
@@ -599,30 +598,28 @@ impl Shared {
         }
     }
 
-    /// A program that has started in a folder we have not seen may have brought
-    /// a repo with it.
+    /// A program may have brought a repo with it, or have made one where it is.
     fn look_for_new_repos(&self) {
         if !matches!(self.scope, Scope::Everywhere) {
             return;
         }
-        let fresh: Vec<PathBuf> = {
-            let mut state = self.lock();
+        let folders: HashSet<PathBuf> = {
+            let state = self.lock();
             let units = state.units.as_ref().map_or(&[][..], |(units, _)| units);
-            let fresh: HashSet<PathBuf> = units
-                .iter()
-                .filter_map(|u| u.cwd.clone())
-                .filter(|cwd| !state.tried.contains(cwd))
-                .filter(|cwd| !state.worktrees().any(|w| cwd.starts_with(&w.path)))
-                .collect();
-            state.tried.extend(fresh.iter().cloned());
-            fresh.into_iter().collect()
+            units.iter().filter_map(|u| u.cwd.clone()).collect()
         };
-        for folder in fresh {
+        for folder in folders {
             let Some(root) = folder.ancestors().find(|a| a.join(".git").exists()) else { continue };
-            let mut found = Vec::new();
-            self.eyes.discover(&Scope::Only(vec![root.into()]), &[], &mut |id| found.push(id));
-            for id in found {
-                self.read(&id, false);
+            let is_new = {
+                let mut state = self.lock();
+                !state.worktrees().any(|w| w.path == root) && state.tried.insert(root.into())
+            };
+            if is_new {
+                let mut found = Vec::new();
+                self.eyes.discover(&Scope::Only(vec![root.into()]), &[], &mut |id| found.push(id));
+                for id in found {
+                    self.read(&id, false);
+                }
             }
         }
     }

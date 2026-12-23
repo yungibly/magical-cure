@@ -426,6 +426,35 @@ fn a_glance_reads_only_what_has_changed() {
 }
 
 #[test]
+fn a_repo_that_a_program_has_made() {
+    let folder = std::env::temp_dir().join(format!("cure-engine-new-{}", std::process::id()));
+    // Inside of a checkout that is known, as with a home folder that is a repo.
+    let (outer, inner) = (folder.join("outer"), folder.join("outer/inner"));
+    std::fs::create_dir_all(outer.join(".git")).unwrap();
+    std::fs::create_dir_all(inner.join("src")).unwrap();
+    let made = shop();
+    let repo_in = |path: &Path| {
+        let mut repo = repo(path.file_name().unwrap().to_str().unwrap());
+        repo.id = path.join(".git");
+        let mut checkout = main_checkout("x");
+        checkout.path = path.into();
+        (repo, vec![checkout])
+    };
+    *made.repos.lock().unwrap() = vec![repo_in(&outer), repo_in(&inner)];
+    let (shared, updates) = bare(&made);
+    shared.read(&outer.join(".git"), false);
+    let agent = unit(7, "claude", Kind::Agent, inner.join("src").to_str().unwrap(), 0);
+    shared.lock().units = Some((vec![agent], Machine::default()));
+    shared.glance(false);
+    assert_eq!(all(&updates), ["repo outer: x"]);
+    std::fs::create_dir_all(inner.join(".git")).unwrap();
+    shared.glance(false);
+    shared.glance(false);
+    assert_eq!(all(&updates), ["repo inner: x"]);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn programs_outside_of_the_scope_are_left_out() {
     let made = shop();
     let mut elsewhere = worktree("elsewhere");
