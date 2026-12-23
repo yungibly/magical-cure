@@ -314,6 +314,51 @@ fn reverted_with_the_line_next_to_it_changed() {
     assert_eq!(kit.landed("more"), Landed::Squashed);
 }
 
+/// Many commits on `main`, each to another line of the same file.
+fn busy_file(kit: &Kit, commits: usize) {
+    let head = kit.git(&kit.shop, &["rev-parse", "HEAD"]);
+    let text = fs::read_to_string(kit.shop.join("cart.txt")).unwrap();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut input = String::new();
+    for i in 0..commits {
+        lines[14 + i % 16] = format!("busy {i}");
+        let text = lines.join("\n") + "\n";
+        input += &format!("commit refs/heads/main\ncommitter a <a@x> {} +0000\ndata 4\nbusy\n", kit.now());
+        if i == 0 {
+            input += &format!("from {head}\n");
+        }
+        input += &format!("M 100644 inline cart.txt\ndata {}\n{text}\n", text.len());
+    }
+    write(&kit.dir, "busy", &input);
+    let mut import = Command::new("git");
+    import.args(["fast-import", "--quiet"]).current_dir(&kit.shop).stdin(fs::File::open(kit.dir.join("busy")).unwrap());
+    assert!(import.status().unwrap().success());
+    kit.git(&kit.shop, &["reset", "-q", "--hard"]);
+}
+
+#[test]
+fn a_file_that_everybody_edits() {
+    let kit = Kit::new();
+    kit.worktree_with_change("landed");
+    let path = kit.worktree_with_change("open");
+    change(&path, "cart.txt", 11, "also here");
+    kit.commit(&path, "more");
+    busy_file(&kit, 40);
+    let squash = kit.squash("landed");
+    busy_file(&kit, 600);
+    // Now merging any of them would be a conflict.
+    change(&kit.shop, "cart.txt", 10, "rounded and more");
+    kit.commit(&kit.shop, "same line");
+    assert_eq!(kit.landed("landed"), Landed::Squashed);
+    assert_eq!(kit.look("open").commits[0].subject, "more");
+    kit.git(&kit.shop, &["revert", "--no-edit", "HEAD"]);
+    kit.git(&kit.shop, &["revert", "--no-edit", &squash]);
+    busy_file(&kit, 100);
+    change(&kit.shop, "cart.txt", 9, "next to it");
+    kit.commit(&kit.shop, "same place");
+    assert_eq!(kit.landed("landed"), open(1));
+}
+
 #[test]
 fn landed_files_that_moved_are_not_gone() {
     let kit = Kit::new();

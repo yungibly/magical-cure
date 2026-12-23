@@ -9,6 +9,7 @@ pub mod disk;
 pub mod git;
 mod landed;
 mod local;
+mod past;
 pub mod procs;
 pub mod repos;
 #[cfg(test)]

@@ -13,13 +13,21 @@
 //! Saying "landed" of something that has not is the worst mistake cure can make.
 //! Whatever is not proven is open.
 
-use super::bench::{Bench, Change, Changed, History, Own, State};
+use super::bench::{Bench, Change, Changed, History, Lines, Own, State};
 use super::command::Answer;
 use super::each;
+use super::past::Seams;
 use crate::model::Commit;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How many states of the base branch we are willing to try.
+const STATES: usize = 500;
+/// Time for disputed heads once the past has been read.
+const AT_LEAST: Duration = Duration::from_secs(1);
+/// A branch that changes more files than this is looked at alone.
+const MANY_FILES: usize = 200;
 
 /// What became of a commit and everything before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,22 +80,27 @@ pub fn fates(bench: &Bench, bases: &[String], heads: &[String], enough: Instant)
         false => vec![],
     });
     let groups: Vec<Group> = groups.into_iter().flatten().collect();
-    let single: Vec<(&Group, usize)> = groups.iter().flat_map(|g| (0..g.heads.len()).map(move |i| (g, i))).collect();
-    let answers = each(&single, |(group, i)| {
-        let fate = match &group.seen {
-            Err(trouble) => Err(trouble.clone()),
-            Ok(_) if Instant::now() >= enough => return None,
-            Ok(seen) => judge(bench, seen, &group.heads[*i], *i),
-        };
-        Some((group.heads[*i].clone(), fate))
-    });
+    let all = groups.iter().flat_map(|g| (0..g.heads.len()).map(move |i| (g, i)));
+    let answer = |(group, i): &(&Group, usize)| {
+        let fate = group.seen.as_ref().map_err(Clone::clone).and_then(|seen| judge(bench, seen, &group.heads[*i], *i));
+        (group.heads[*i].clone(), fate)
+    };
+    // Most are clear at a glance. For the others we have to go through the past,
+    // and that must get somewhere every time, however slow the machine is.
+    let (clear, disputed): (Vec<_>, Vec<_>) = all.partition(|(group, i)| group.is_clear(*i));
+    let mut answers = each(&clear, answer);
+    if !disputed.is_empty() && Instant::now() < enough {
+        read_ahead(bench, &groups);
+        let enough = enough.max(Instant::now() + AT_LEAST);
+        answers.extend(each(&disputed, |one| (Instant::now() < enough).then(|| answer(one))).into_iter().flatten());
+    }
 
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let known = known.get_or_insert_with(HashMap::new);
     if known.len() > 20_000 {
         known.clear();
     }
-    for (head, fate) in answers.into_iter().flatten() {
+    for (head, fate) in answers {
         if let Ok(fate) = &fate {
             known.insert((seen_from.clone(), head.clone()), fate.clone());
         }
@@ -96,10 +109,39 @@ pub fn fates(bench: &Bench, bases: &[String], heads: &[String], enough: Instant)
     fates
 }
 
+/// For all branches that are in dispute with a base, read what that base has been through.
+fn read_ahead(bench: &Bench, groups: &[Group]) {
+    let views = groups.iter().filter_map(|g| g.seen.as_ref().ok()).flat_map(|s| &s.views);
+    let mut wanted: HashMap<&State, (HashSet<&str>, HashSet<&[u8]>)> = HashMap::new();
+    for (base, looks) in views {
+        let (forks, files) = wanted.entry(base).or_default();
+        for look in looks.iter().flatten().filter(|l| !l.now.is_nothing() && l.change.files.len() <= MANY_FILES) {
+            // One name to a line is how git is asked.
+            if look.now.files().chain(look.change.paths()).all(|f| !f.contains(&b'\n')) {
+                forks.extend(look.fork.as_deref());
+                files.extend(look.now.files().chain(look.change.paths()));
+            }
+        }
+    }
+    for (base, (forks, files)) in wanted.into_iter().filter(|(_, (forks, _))| !forks.is_empty()) {
+        // Whatever goes wrong here goes wrong again when it matters.
+        let _ = bench.read_ahead(base, &forks, &files);
+    }
+}
+
 /// Some heads that are looked at together, which is a lot faster than one by one.
 struct Group {
     heads: Vec<String>,
     seen: Answer<Seen>,
+}
+
+impl Group {
+    /// Landed for sure, or nothing to be had.
+    fn is_clear(&self, place: usize) -> bool {
+        let Ok(seen) = &self.seen else { return true };
+        let mut looks = seen.views.iter().map(|(_, looks)| &looks[place]);
+        looks.clone().all(|l| l.is_none()) || looks.any(|l| l.as_ref().is_some_and(|l| l.now.is_nothing()))
+    }
 }
 
 struct Seen {
@@ -359,32 +401,44 @@ fn has_landed(bench: &Bench, base: &State, look: &Look) -> Answer<bool> {
     // name, which older states do not know, and only the whole counts.
     let known = |rest: &Rest| rest.files().all(|f| look.change.has(f));
     let by_name = known(&look.now);
-    let files: Vec<&[u8]> = if by_name { look.now.files().collect() } else { look.change.paths().chain(look.now.files()).collect() };
 
+    let start = look.parent.as_deref().unwrap_or(fork);
+    let Some(ours) = bench.moment(start, &look.head)? else {
+        return Ok(false);
+    };
+    let all: Vec<&[u8]> = look.change.paths().collect();
+    let files: Vec<&[u8]> = all.iter().copied().chain(look.now.files().filter(|f| !look.change.has(f))).collect();
+    let past = bench.past(base, fork, &files)?;
+    // The newest state gives the answer that we have already, and so does the one
+    // before it, unless what came in between met with what the branch does. If names
+    // have changed, that cannot be told.
+    let seams = Seams::of(&ours);
+    let telling = (1..past.len()).filter(|i| !by_name || seams.meet(&past[i - 1], &files));
+    let telling: Vec<usize> = telling.take(STATES).collect();
     // Where the lines around it have changed as well, a revert looks like any other
     // dispute, and we have walked past it.
-    let start = look.parent.as_deref().unwrap_or(fork);
-    let all: Vec<&[u8]> = look.change.paths().collect();
-    let was_kept = |state: &State| Ok(!bench.was_undone(base, state, fork, (start, &look.head), &all)?);
+    let was_kept = |i: usize| {
+        let later: Vec<Lines> = past[..i].iter().map(|m| m.lines(&all)).collect();
+        Ok(!bench.was_undone(base, &past[i].state, fork, (&ours.lines(&all), &look.head), &later, &all)?)
+    };
 
-    let states = bench.states(base, fork, &files)?;
-    let mut rest = &states[..];
+    let mut rest = &telling[..];
     let mut stride = 6;
     while !rest.is_empty() {
         let (some, more) = rest.split_at(stride.min(rest.len()));
-        let questions: Vec<(&State, &Look)> = some.iter().map(|s| (s, look)).collect();
-        for (state, then) in some.iter().zip(rests(bench, &questions)?) {
+        let questions: Vec<(&State, &Look)> = some.iter().map(|i| (&past[*i].state, look)).collect();
+        for (i, then) in some.iter().zip(rests(bench, &questions)?) {
             if then.is_nothing() {
-                return was_kept(state);
+                return was_kept(*i);
             }
-            if is_missing(bench, state, look, &then)? {
+            if is_missing(bench, &past[*i].state, look, &then)? {
                 return Ok(false);
             }
             if by_name && known(&then) {
                 unclear.retain(|f| then.files().any(|t| t == f));
             }
             if unclear.is_empty() {
-                return was_kept(state);
+                return was_kept(*i);
             }
         }
         (rest, stride) = (more, stride * 3);

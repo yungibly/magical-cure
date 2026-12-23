@@ -2,14 +2,16 @@
 //! It does so on our own bench, and the real repo stays as it is.
 
 use super::command::{version, Answer, Git, Scratch, Trouble};
+use super::past::Ahead;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-/// How many states of the base branch we are willing to look at.
-const STATES: usize = 500;
+/// How many commits of the base branch we are willing to compare with one.
+const PATCHES: usize = 500;
 /// A binary file counts as much as this many lines.
 const BINARY: usize = 50;
 
@@ -19,15 +21,17 @@ const BINARY: usize = 50;
 /// setting, attribute or merge driver of the repo can bend the answer: with
 /// `merge=ours` in .gitattributes any change would look as if it was there already.
 pub struct Bench {
-    git: Git,
+    pub(super) git: Git,
     /// Git can tell what a merge would produce (2.38 and later).
     pub merges: bool,
     /// And do so for a single commit without those before it (2.40 and later).
     pub picks: bool,
+    /// What was read ahead about each base, by its commit.
+    ahead: Mutex<HashMap<String, Arc<Ahead>>>,
 }
 
 /// One state of the base branch.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct State {
     pub commit: String,
     pub tree: String,
@@ -48,9 +52,10 @@ impl Bench {
             std::fs::create_dir_all(dir.join("objects/info"))?;
             std::fs::create_dir_all(dir.join("refs"))?;
             std::fs::write(dir.join("HEAD"), "ref: refs/heads/none\n")?;
+            // What merges produce is thrown away soon: packing it would take longer than merging.
             let settings = match sample.len() {
-                64 => "[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tquotePath = false\n[extensions]\n\tobjectFormat = sha256\n",
-                _ => "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tquotePath = false\n",
+                64 => "[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tquotePath = false\n\tlooseCompression = 0\n[extensions]\n\tobjectFormat = sha256\n",
+                _ => "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tquotePath = false\n\tlooseCompression = 0\n",
             };
             std::fs::write(dir.join("config"), settings)?;
             let objects = common.join("objects");
@@ -69,7 +74,11 @@ impl Bench {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_LITERAL_PATHSPECS", "1");
-        Ok(Bench { git, merges: version() >= (2, 38), picks: version() >= (2, 40) })
+        Ok(Bench { git, merges: version() >= (2, 38), picks: version() >= (2, 40), ahead: Mutex::default() })
+    }
+
+    pub(super) fn ahead(&self) -> MutexGuard<'_, HashMap<String, Arc<Ahead>>> {
+        self.ahead.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn is_late(&self) -> bool {
@@ -228,18 +237,6 @@ impl Bench {
         Ok(fields.chunks_exact(3).map(|f| f[1].to_vec()).collect())
     }
 
-    /// The states in which the base changed any of these files, newest first.
-    pub fn states(&self, base: &State, fork: &str, files: &[&[u8]]) -> Answer<Vec<State>> {
-        let count = format!("--max-count={STATES}");
-        let args = ["log", "--first-parent", "--format=%H %T", &count, "--stdin"];
-        let out = self.git.ask(args, &range(fork, &base.commit, files))?;
-        Ok(text(&out)
-            .lines()
-            .filter_map(|l| l.split_once(' '))
-            .map(|(commit, tree)| State { commit: commit.into(), tree: tree.into() })
-            .collect())
-    }
-
     /// Those of `files` that the base has had since it was at one of `forks`.
     pub fn added_since(&self, base: &State, forks: &HashSet<&str>, files: &[&[u8]]) -> Answer<HashSet<Vec<u8>>> {
         if files.is_empty() || forks.contains(base.commit.as_str()) {
@@ -253,7 +250,7 @@ impl Bench {
 
     /// What each commit since `fork` that touches any of these files does, newest first.
     pub fn patches(&self, base: &State, fork: &str, files: &[&[u8]]) -> Answer<Vec<Patch>> {
-        let count = format!("--max-count={STATES}");
+        let count = format!("--max-count={PATCHES}");
         let args = [
             "log", "--full-history", "--no-merges", "-p", "--full-index", "--no-renames", "--format=tformat:commit",
             &count, "--stdin",
@@ -261,32 +258,22 @@ impl Bench {
         Ok(patches(&self.git.ask(args, &range(fork, &base.commit, files))?))
     }
 
-    /// True if what came after `state` undid most of what leads from `from` to
-    /// `to`. `fork` is where that branch left the base.
+    /// True if what came after `state` undid most of what a branch did (`ours`), which
+    /// led from `fork` to `to`. `later`: all commits since that touch its files.
     pub fn was_undone(
         &self,
         base: &State,
         state: &State,
         fork: &str,
-        (from, to): (&str, &str),
+        (ours, to): (&Lines, &str),
+        later: &[Lines],
         files: &[&[u8]],
     ) -> Answer<bool> {
-        if base.commit == state.commit {
-            return Ok(false);
-        }
-        let how = ["-p", "-U0", "--full-index", "--no-renames"];
-        let mut names = Names::new();
-        let ours = lines(&self.git.read(["diff-tree", "-r"].into_iter().chain(how).chain([from, to]))?, &names);
-        let Some(ours) = ours.first() else {
-            return Ok(false);
-        };
-        let args = ["log", "--first-parent", "-m", "--format=tformat:commit", "--stdin"].into_iter().chain(how);
         let was_undone = |later: &[Lines]| {
             // It may also have gone bit by bit, so look at all of it together as well.
             later.iter().any(|l| l.undo(ours)) || Lines::together(later).undo(ours)
         };
-        let later = lines(&self.git.ask(args.clone(), &range(&state.commit, &base.commit, files))?, &names);
-        if was_undone(&later) {
+        if was_undone(later) {
             return Ok(true);
         }
         // A file that is gone may have had another name for a while. What happened
@@ -294,6 +281,7 @@ impl Bench {
         if !self.is_any_gone(to, &base.commit, files)? {
             return Ok(false);
         }
+        let mut names = Names::new();
         for (old, new) in self.renames(fork, &base.commit)? {
             let first = names.get(&old).unwrap_or(&old).clone();
             if files.contains(&first.as_slice()) && !files.contains(&new.as_slice()) {
@@ -304,9 +292,9 @@ impl Bench {
             return Ok(false);
         }
         let files: Vec<&[u8]> = files.iter().copied().chain(names.keys().map(|n| n.as_slice())).collect();
-        let mut later = lines(&self.git.ask(args, &range(&state.commit, &base.commit, &files))?, &names);
+        let later = self.moments(&state.commit, &base.commit, &files, usize::MAX, &names)?;
         // The renaming itself takes everything out and puts it in again.
-        later = later.iter().map(|l| Lines::together(std::slice::from_ref(l))).collect();
+        let later: Vec<Lines> = later.iter().map(|m| Lines::together(&[m.lines(&files)])).collect();
         Ok(was_undone(&later))
     }
 
@@ -348,9 +336,22 @@ pub struct Lines {
 }
 
 /// Later names of files, each with the name it had at first.
-type Names = HashMap<Vec<u8>, Vec<u8>>;
+pub type Names = HashMap<Vec<u8>, Vec<u8>>;
 
 impl Lines {
+    pub fn take_out(&mut self, line: u64) {
+        *self.removed.entry(line).or_default() += 1;
+    }
+
+    pub fn put_in(&mut self, line: u64) {
+        *self.added.entry(line).or_default() += 1;
+    }
+
+    pub fn add(&mut self, other: &Lines) {
+        other.removed.iter().for_each(|(line, n)| *self.removed.entry(*line).or_default() += n);
+        other.added.iter().for_each(|(line, n)| *self.added.entry(*line).or_default() += n);
+    }
+
     /// What several commits do as a whole. Lines that come and go do not count.
     fn together(all: &[Lines]) -> Lines {
         let mut sum: HashMap<u64, isize> = HashMap::new();
@@ -377,47 +378,6 @@ impl Lines {
             _ => back * 2 >= removed && gone * 2 >= added,
         }
     }
-}
-
-/// Reads `log -p -U0 --format=tformat:commit --full-index` or a bare diff.
-fn lines(out: &[u8], first_names: &Names) -> Vec<Lines> {
-    let mut found: Vec<Lines> = vec![];
-    let (mut is_new, mut in_hunk) = (true, false);
-    let (mut names, mut index): (&[u8], &[u8]) = (b"", b"");
-    let key = |names: &[u8], line: &[u8]| {
-        let mut hasher = DefaultHasher::new();
-        (names, line).hash(&mut hasher);
-        hasher.finish()
-    };
-    for line in out.split(|b| *b == b'\n') {
-        if line == b"commit" {
-            is_new = true;
-        } else if let Some(of) = line.strip_prefix(b"diff --git ") {
-            if is_new {
-                found.push(Lines::default());
-            }
-            // `a/NAME b/NAME`
-            let name = of.get(2..of.len().saturating_sub(1) / 2).unwrap_or(of);
-            (is_new, in_hunk, names) = (false, false, first_names.get(name).map_or(name, |n| n.as_slice()));
-        } else if let Some(now) = found.last_mut() {
-            match line.first() {
-                Some(b'@') => in_hunk = true,
-                Some(b'-') if in_hunk => *now.removed.entry(key(names, &line[1..])).or_default() += 1,
-                Some(b'+') if in_hunk => *now.added.entry(key(names, &line[1..])).or_default() += 1,
-                Some(b'i') if !in_hunk => index = line.strip_prefix(b"index ").unwrap_or(index),
-                // No text to compare, but the hashes of the whole content.
-                Some(b'B') if !in_hunk => {
-                    let both = index.split(|b| *b == b' ').next().unwrap_or_default();
-                    if let Some(middle) = both.windows(2).position(|w| w == b"..") {
-                        *now.removed.entry(key(names, &both[..middle])).or_default() += 1;
-                        *now.added.entry(key(names, &both[middle + 2..])).or_default() += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    found
 }
 
 /// The commits that no base has, newest first.
@@ -596,7 +556,7 @@ fn patches(out: &[u8]) -> Vec<Patch> {
 }
 
 /// The input for `log --stdin`: from `fork` to `base`, only what touches `files`.
-fn range(fork: &str, base: &str, files: &[&[u8]]) -> Vec<u8> {
+pub(super) fn range(fork: &str, base: &str, files: &[&[u8]]) -> Vec<u8> {
     let mut input = format!("{base}\n^{fork}\n").into_bytes();
     // One name to a line. If a name has a line break in it, look at all commits.
     if !files.iter().any(|f| f.contains(&b'\n')) {
@@ -618,10 +578,10 @@ fn quoted(path: &[u8]) -> Vec<u8> {
     [b"\"", &inner[..], b"\"\n"].concat()
 }
 
-fn text(bytes: &[u8]) -> String {
+pub(super) fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn surprise(command: &str) -> Trouble {
+pub(super) fn surprise(command: &str) -> Trouble {
     Trouble(format!("git {command} gave an answer that makes no sense"))
 }
