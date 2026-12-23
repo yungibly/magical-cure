@@ -163,6 +163,9 @@ impl Run<'_> {
         if inside || repo.starts_with(&dir.path) {
             return Err(format!("there is a worktree in {name}"));
         }
+        if dir.path.join(".git").exists() || !folder::nested_git(&dir.path)?.is_empty() {
+            return Err(format!("there is a git repository in {name}"));
+        }
         if let Some(who) = (self.around.somebody)(&dir.path, &[]) {
             return Err(format!("{who} is in {name}"));
         }
@@ -231,21 +234,22 @@ impl Removal<'_> {
         run.stop_all(self.step)?;
         // A server may write on its way out, and somebody may have been busy
         // while we made our copy. Go on when the copy is what is there.
-        let mut tries = 0;
-        loop {
+        for _ in 0..3 {
+            // The clock that files are dated by is a little behind this one.
+            let since = SystemTime::now() - Duration::from_millis(20);
             let now = self.look(run.around)?;
             let keeping = run.keeping()?;
-            if keeping.is_current(self.repo, &now, self.branch)? {
-                break;
+            if !keeping.is_current(self.repo, &now, self.branch)? {
+                keeping.worktree(self.repo, &now, self.branch)?;
+                continue;
             }
-            tries += 1;
-            if tries == 3 {
-                return Err("something keeps writing to it".into());
+            self.meet(run.around)?;
+            let trash = run.keeping()?.trash().filter(|_| self.known.exists);
+            if self.take_away(trash.as_deref(), since)? {
+                return Ok(trash);
             }
-            keeping.worktree(self.repo, &now, self.branch)?;
         }
-        self.meet(run.around)?;
-        self.take_away(run.keeping()?.trash())
+        Err("something keeps writing to it".into())
     }
 
     /// Is it still what it was when the plan was made? Returns it as it is now.
@@ -285,6 +289,9 @@ impl Removal<'_> {
         if now.head != known.head {
             return Err("its last commit is a new one since you looked".into());
         }
+        if known.landed.is_safe() && !now.landed.is_safe() {
+            return Err("its commits are not in the base branch any more".into());
+        }
         if now.pinned.is_some() && now.pinned != known.pinned {
             return Err(match now.locked_by() {
                 Some(_) => "an agent has locked it since you looked".into(),
@@ -315,32 +322,50 @@ impl Removal<'_> {
         }
     }
 
-    /// Everything here can be taken back until the last thing is done.
-    fn take_away(&self, trash: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    /// Everything here can be taken back until the last thing is done. False if it
+    /// was, because somebody has written to it since we looked.
+    fn take_away(&self, trash: Option<&Path>, since: SystemTime) -> Result<bool, String> {
         let (path, repo) = (&self.known.path, &self.repo.id);
-        let trash = trash.filter(|_| self.known.exists);
-        if let Some(trash) = &trash {
+        if let Some(trash) = trash {
             // Takes no time, and leaves no half-deleted worktree behind.
             rename_new(path, trash).map_err(|e| format!("its folder cannot be moved: {e}"))?;
         }
-        let back = |why: String| {
-            match trash.as_ref().map(|trash| fs::rename(trash, path)) {
-                Some(Err(e)) => format!("{why}. Its folder is in {}: {e}", trash.as_ref().unwrap().display()),
-                _ => why,
-            }
+        let back = || match trash.map(|trash| (trash, fs::rename(trash, path))) {
+            Some((trash, Err(e))) => Err(format!("its folder is in {} now: {e}", trash.display())),
+            _ => Ok(()),
         };
+        let back_because = |why: String| match back() {
+            Ok(()) => why,
+            Err(e) => format!("{why}. And {e}"),
+        };
+        if let Some(trash) = trash {
+            // Nobody finds it here, so this is the last word.
+            if self.is_written_since(trash, since).map_err(back_because)? {
+                return back().map(|()| false);
+            }
+        }
         let branch = self.branch.map(|b| [(b.to_owned(), self.known.head.clone())]);
         let settings = self.branch.map(|b| git::branch_settings(repo, b));
         if let Some(branch) = &branch {
-            git::delete_branches(repo, branch).map_err(&back)?;
+            git::delete_branches(repo, branch).map_err(back_because)?;
         }
         if let Err(why) = undo::forget_worktree(repo, path) {
             if let (Some([(name, sha)]), Some(settings)) = (&branch, &settings) {
                 let _ = git::make_branch(repo, name, sha, settings);
             }
-            return Err(back(why));
+            return Err(back_because(why));
         }
-        Ok(trash)
+        Ok(true)
+    }
+
+    /// The folder, which is in the trash by now, or what git has on record.
+    fn is_written_since(&self, trash: &Path, since: SystemTime) -> Result<bool, String> {
+        let builds = self.known.disk.iter().flat_map(|d| &d.builds);
+        let builds: Vec<PathBuf> =
+            builds.filter_map(|b| Some(trash.join(b.path.strip_prefix(&self.known.path).ok()?))).collect();
+        let admin = undo::admin_of(self.repo, &self.known.path)?;
+        let record = ["HEAD", "index", "logs/HEAD", "locked"].map(|file| admin.join(file));
+        Ok(record.iter().any(|file| folder::is_written(file, since)) || folder::is_any_written(trash, since, &builds)?)
     }
 }
 

@@ -94,8 +94,11 @@ struct KeptBranch {
     settings: Vec<(String, String)>,
 }
 
-/// Files in the git folder of a worktree that are part of how it was set up.
-const SETUP: [&str; 2] = ["config.worktree", "info/sparse-checkout"];
+/// Files in the git folder of a worktree that have to come back: how it was set
+/// up, and the log of where its HEAD has been.
+const SETUP: [&str; 3] = ["config.worktree", "info/sparse-checkout", "logs/HEAD"];
+/// Up to this size, all that git ignores is kept.
+const LITTLE: u64 = 16 << 20;
 
 // -------------------------------------------------------------------- keeping
 
@@ -133,9 +136,10 @@ impl Keeping {
     pub fn worktree(&mut self, repo: &Repo, worktree: &Worktree, branch: Option<&str>) -> Result<(), String> {
         self.forget(&worktree.path);
         let n = self.next();
-        let kept = self.keep_worktree(n, repo, worktree, branch).and_then(|thing| {
+        let kept = self.keep_worktree(n, repo, worktree, branch).and_then(|(thing, commits)| {
             let what = Thing::Worktree(Box::new(thing));
-            self.add(Kept { n, name: worktree.name.clone(), repo: Place(repo.id.clone()), what, removed: false, back: false })
+            let kept = Kept { n, name: worktree.name.clone(), repo: Place(repo.id.clone()), what, removed: false, back: false };
+            self.add(kept, &commits)
         });
         if kept.is_err() {
             self.discard(n, &repo.id);
@@ -149,7 +153,7 @@ impl Keeping {
         repo: &Repo,
         worktree: &Worktree,
         branch: Option<&str>,
-    ) -> Result<KeptWorktree, String> {
+    ) -> Result<(KeptWorktree, Vec<String>), String> {
         let admin = admin_of(repo, &worktree.path)?;
         let kept = self.look(&admin, repo, worktree, branch)?;
         let copies = self.dir.join(n.to_string());
@@ -166,8 +170,9 @@ impl Keeping {
                 _ => {}
             }
         }
-        self.hold(&repo.id, n, "worktree", &kept.snapshot.files)?;
-        Ok(kept)
+        let mut commits = vec![kept.snapshot.files.clone()];
+        commits.extend(forgotten(&repo.id, &admin, &kept.snapshot.files));
+        Ok((kept, commits))
     }
 
     /// Everything there is to know about a worktree. Changes nothing but the
@@ -182,26 +187,8 @@ impl Keeping {
         let builds = worktree.disk.as_ref().map(|d| d.builds.as_slice()).unwrap_or_default();
         let builds: Vec<PathBuf> = builds.iter().map(|b| b.path.clone()).collect();
         let mut room = LIMIT;
-        let mut local = Vec::new();
-        for path in local_files(repo, worktree, &builds)? {
-            let about = fs::symlink_metadata(worktree.path.join(&path))
-                .map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
-            let mode = match about.file_type() {
-                t if t.is_symlink() => None,
-                t if t.is_file() => Some(about.permissions().mode() & 0o777),
-                // A socket or a pipe holds nothing.
-                _ => continue,
-            };
-            room = room.checked_sub(about.len()).ok_or(TOO_LARGE)?;
-            local.push(Local { path: Place(path), mode });
-        }
-        let subject = Subject {
-            path: &worktree.path,
-            admin,
-            exists: worktree.exists,
-            builds: &builds,
-            room,
-        };
+        let mut local = local_files(repo, worktree, &builds, &mut room)?;
+        let subject = Subject { path: &worktree.path, admin, exists: worktree.exists, room };
         let snapshot = Snapshot::take(&subject, &self.dir, self.record.when)?;
         if snapshot.head.as_deref().unwrap_or_default() != worktree.head {
             return Err("its last commit is a new one since you looked".into());
@@ -209,6 +196,11 @@ impl Keeping {
         // Changes that were hidden from git count as local files, but we have
         // looked behind that.
         local.retain(|l| !snapshot.has(&l.path));
+        // Submodules come back empty. With a file in it, one could not be filled again.
+        let inside = |l: &&Local| snapshot.submodules.iter().any(|s| l.path.0.starts_with(&s.0));
+        if let Some(l) = local.iter().find(inside) {
+            return Err(format!("{} is in a submodule, where it cannot be kept", l.path.0.display()));
+        }
         Ok(KeptWorktree {
             path: Place(worktree.path.clone()),
             existed: worktree.exists,
@@ -238,29 +230,18 @@ impl Keeping {
             [(name, _)] => name.clone(),
             many => format!("{} branches of {}", many.len(), repo.name),
         };
-        let kept = self.keep_branches(n, repo, branches).and_then(|list| {
-            let what = Thing::Branches(list);
-            self.add(Kept { n, name, repo: Place(repo.id.clone()), what, removed: false, back: false })
-        });
+        let keep = |(name, sha): &(String, String)| KeptBranch {
+            name: name.clone(),
+            sha: sha.clone(),
+            settings: git::branch_settings(&repo.id, name),
+        };
+        let what = Thing::Branches(branches.iter().map(keep).collect());
+        let commits: Vec<String> = branches.iter().map(|(_, sha)| sha.clone()).collect();
+        let kept = self.add(Kept { n, name, repo: Place(repo.id.clone()), what, removed: false, back: false }, &commits);
         if kept.is_err() {
             self.discard(n, &repo.id);
         }
         kept
-    }
-
-    fn keep_branches(
-        &self,
-        n: usize,
-        repo: &Repo,
-        branches: &[(String, String)],
-    ) -> Result<Vec<KeptBranch>, String> {
-        let mut kept = Vec::new();
-        for (i, (name, sha)) in branches.iter().enumerate() {
-            self.hold(&repo.id, n, &format!("branch-{i}"), sha)?;
-            let settings = git::branch_settings(&repo.id, name);
-            kept.push(KeptBranch { name: name.clone(), sha: sha.clone(), settings });
-        }
-        Ok(kept)
     }
 
     /// What was kept last is gone now.
@@ -303,25 +284,23 @@ impl Keeping {
         self.dir.join(n.to_string()).join("files")
     }
 
-    /// Have a ref point to a commit, so that git does not collect it.
-    fn hold(&self, repo: &Path, n: usize, what: &str, commit: &str) -> Result<(), String> {
-        Git::inside(repo)
-            .args(["update-ref", "--no-deref"])
-            .arg(format!("{}{n}/{what}", refs_of(&self.dir)))
-            .arg(commit)
-            .run()
-            .map(drop)
-    }
-
-    /// Put it on record. From here on it counts as kept.
-    fn add(&mut self, kept: Kept) -> Result<(), String> {
+    /// Put it on record, and have refs point to its commits, so that git does not
+    /// collect them. From here on it counts as kept. The record comes first:
+    /// without it, nobody would ever remove the refs after a crash.
+    fn add(&mut self, kept: Kept, commits: &[String]) -> Result<(), String> {
+        let refs = format!("{}{}", refs_of(&self.dir), kept.n);
+        let hold = commits.iter().enumerate().flat_map(|(i, sha)| format!("create {refs}/{i}\0{sha}\0").into_bytes());
+        let hold = Git::inside(&kept.repo.0).args(["update-ref", "--no-deref", "-z", "--stdin"]).input(hold.collect());
         let repo = kept.repo.0.clone();
         self.record.kept.push(kept);
-        let safe = folder::flush(&repo).and_then(|()| folder::flush(&self.dir)).and_then(|()| self.write());
-        safe.map_err(|e| {
+        let failed = |e: io::Error| format!("a copy of it could not be written: {e}");
+        let safe = self.write().map_err(failed).and_then(|()| hold.run());
+        let safe = safe.and_then(|_| folder::flush(&repo).and_then(|()| folder::flush(&self.dir)).map_err(failed));
+        if safe.is_err() {
             self.record.kept.pop();
-            format!("a copy of it could not be written: {e}")
-        })
+            let _ = self.write();
+        }
+        safe
     }
 
     fn write(&self) -> io::Result<()> {
@@ -343,41 +322,86 @@ impl Drop for Keeping {
     }
 }
 
-/// The ignored files to copy, one by one.
-fn local_files(repo: &Repo, worktree: &Worktree, builds: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+/// Commits that nothing but the log of a worktree remembers: amended, reset away
+/// or made on no branch. As one commit that has all of them before it. The log
+/// comes back with the worktree, and would be of little use without them.
+fn forgotten(repo: &Path, admin: &Path, tree: &str) -> Option<String> {
+    let log = fs::read(admin.join("logs/HEAD")).ok()?;
+    // OLD NEW NAME ...
+    let been = log.split(|b| *b == b'\n').filter_map(|line| line.split(|b| *b == b' ').nth(1));
+    let been = been.flat_map(|sha| [sha, b"\n"].concat()).collect();
+    let list = Git::inside(repo).args(["rev-list", "--ignore-missing", "--stdin", "--not", "--all"]).input(been).line().ok()?;
+    if list.is_empty() {
+        return None;
+    }
+    let parents = list.lines().take(1000).flat_map(|sha| ["-p", sha]);
+    let commit = Git::inside(repo).arg("commit-tree").arg(format!("{tree}^{{tree}}")).args(parents);
+    commit.input(b"cure: commits that were left behind\n".to_vec()).line().ok()
+}
+
+/// The ignored files to copy. Takes their size out of `room`.
+fn local_files(
+    repo: &Repo,
+    worktree: &Worktree,
+    builds: &[PathBuf],
+    room: &mut u64,
+) -> Result<Vec<Local>, String> {
     if !worktree.exists {
         return Ok(Vec::new());
     }
     let root = &worktree.path;
-    let mut paths = worktree.local_files.clone();
     let ignored = Git::at(root)
         .args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])
         .paths()?;
+    // What was made by a tool is told by its name, and a name can be wrong. If it
+    // is little, nobody has to judge. And if we could not find out what is only
+    // here, everything might be.
+    let all = worktree.trouble.is_some() || files_in(root, ignored.clone(), builds, &mut LITTLE.clone()).is_ok();
     // What the main checkout has too is not lost, nor is a link to it. But
-    // without its `.env`, what comes back would not run. And if we could not find
-    // out what is only here, everything might be.
+    // without its `.env`, what comes back would not run.
     let is_link = |path: &Path| fs::symlink_metadata(root.join(path)).is_ok_and(|a| a.is_symlink());
     let is_small = |p: PathBuf| fs::symlink_metadata(p).is_ok_and(|a| a.is_file() && a.len() <= 1 << 20);
     let is_in_both = |path: &Path| is_small(root.join(path)) && is_small(repo.main.join(path));
-    paths.extend(ignored.into_iter().filter(|p| worktree.trouble.is_some() || is_link(p) || is_in_both(p)));
+    let mut places = worktree.local_files.clone();
+    places.extend(ignored.into_iter().filter(|p| all || is_link(p) || is_in_both(p)));
+    places.sort();
+    places.dedup();
+    files_in(root, places, builds, room)
+}
 
+/// These files, and those in these folders, one by one. Takes their size out of
+/// `room`, and fails if there is not enough of it.
+fn files_in(
+    root: &Path,
+    places: Vec<PathBuf>,
+    builds: &[PathBuf],
+    room: &mut u64,
+) -> Result<Vec<Local>, String> {
     let mut files = Vec::new();
-    let mut todo: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_relative()).collect();
+    let mut todo: Vec<PathBuf> = places.into_iter().filter(|p| p.is_relative()).collect();
     while let Some(path) = todo.pop() {
         let full = root.join(&path);
         if builds.iter().any(|b| full.starts_with(b)) {
             continue;
         }
-        if !fs::symlink_metadata(&full).is_ok_and(|about| about.is_dir()) {
-            files.push(path);
-            continue;
-        }
         let failed = |e: io::Error| format!("{} cannot be read: {e}", path.display());
-        for entry in fs::read_dir(&full).map_err(failed)? {
-            todo.push(path.join(entry.map_err(failed)?.file_name()));
-        }
+        let about = fs::symlink_metadata(&full).map_err(failed)?;
+        let mode = match about.file_type() {
+            t if t.is_symlink() => None,
+            t if t.is_file() => Some(about.permissions().mode() & 0o777),
+            t if t.is_dir() => {
+                for entry in fs::read_dir(&full).map_err(failed)? {
+                    todo.push(path.join(entry.map_err(failed)?.file_name()));
+                }
+                continue;
+            }
+            // A socket or a pipe holds nothing.
+            _ => continue,
+        };
+        *room = room.checked_sub(about.len()).ok_or(TOO_LARGE)?;
+        files.push(Local { path: Place(path), mode });
     }
-    files.sort();
+    files.sort_by(|a, b| a.path.0.cmp(&b.path.0));
     files.dedup();
     Ok(files)
 }
@@ -734,8 +758,11 @@ impl Back<'_> {
         }
         let made = self.fill(w, &place, branch.as_ref().map(|b| b.name.as_str()));
         if let Err(why) = made {
-            // Leave nothing half done, so that it can be tried again.
-            let _ = folder::delete(&place);
+            // Leave nothing half done, so that it can be tried again. If git has not
+            // made the folder, somebody else has, just now.
+            if place.join(".git").is_file() {
+                let _ = folder::delete(&place);
+            }
             let _ = forget_worktree(repo, &place);
             if let (Some(Branch { name, new: true }), Some(sha)) = (branch, &w.snapshot.head) {
                 let _ = git::delete_branches(repo, &[(name, sha.clone())]);
@@ -773,7 +800,7 @@ impl Back<'_> {
         if exists != w.existed {
             return false;
         }
-        let subject = Subject { path: &w.path.0, admin: &link.admin, exists, builds: &[], room: LIMIT };
+        let subject = Subject { path: &w.path.0, admin: &link.admin, exists, room: LIMIT };
         Snapshot::take(&subject, self.dir, self.when).is_ok_and(|now| now == w.snapshot)
             && same_files(&w.local, &w.path.0, &self.copies().join("files"))
     }

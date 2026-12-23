@@ -6,6 +6,7 @@ use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Why `folder` could not be deleted completely, if we can tell. Half a folder
 /// is worse than a whole one, so ask before starting.
@@ -39,14 +40,11 @@ pub fn obstacle(folder: &Path) -> Option<String> {
     Some(format!("{} cannot be read: {e}", within(folder, &dir)))
 }
 
-/// Every `.git` below `folder` except its own, leaving out the folders in `skip`.
-/// Fails if there is a folder it cannot look into.
-pub fn nested_git(folder: &Path, skip: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+/// Every `.git` below `folder` except its own. Fails if there is a folder it
+/// cannot look into.
+pub fn nested_git(folder: &Path) -> Result<Vec<PathBuf>, String> {
     let mut found = Vec::new();
     each_folder(folder, &mut |dir| {
-        if skip.iter().any(|s| s == dir) {
-            return Ok(false);
-        }
         let git = dir.join(".git");
         if dir != folder && fs::symlink_metadata(&git).is_ok() {
             found.push(git);
@@ -55,6 +53,29 @@ pub fn nested_git(folder: &Path, skip: &[PathBuf]) -> Result<Vec<PathBuf>, Strin
     })
     .map_err(|(dir, e)| format!("{} cannot be read: {e}", within(folder, &dir)))?;
     Ok(found)
+}
+
+/// Has anything in `folder` been written, made or renamed since? Leaves out the
+/// folders in `skip`.
+pub fn is_any_written(folder: &Path, since: SystemTime, skip: &[PathBuf]) -> Result<bool, String> {
+    let mut any = false;
+    each_folder(folder, &mut |dir| {
+        if any || skip.iter().any(|s| s == dir) {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(dir)? {
+            any |= is_written(&entry?.path(), since);
+        }
+        Ok(true)
+    })
+    .map_err(|(dir, e)| format!("{} cannot be read: {e}", within(folder, &dir)))?;
+    Ok(any)
+}
+
+pub fn is_written(file: &Path, since: SystemTime) -> bool {
+    // Unlike the time of the last change, nobody can set this one back.
+    let when = |about: fs::Metadata| UNIX_EPOCH + Duration::new(about.ctime().max(0) as u64, about.ctime_nsec() as u32);
+    fs::symlink_metadata(file).is_ok_and(|about| when(about) >= since)
 }
 
 /// Delete a folder and all that is in it. Never follows a link. Read-only

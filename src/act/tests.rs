@@ -652,6 +652,42 @@ fn a_clean_worktree_comes_back_without_its_build_folders() {
 }
 
 #[test]
+fn what_only_sounds_generated_comes_back_if_it_is_little() {
+    let lab = Lab::new();
+    let w = lab.worktree("w");
+    // A plain reader of names takes none of these for work.
+    write(&w.join("node_modules/notes.md"), "written by hand");
+    write(&w.join("web/node_modules/run.sh"), "too");
+    there_and_back(&lab, &w);
+    write(&w.join("vendored/big"), &"x".repeat(17 << 20));
+    lab.clear(&[&w]);
+    lab.restore();
+    assert!(!w.join("vendored").exists() && !w.join("node_modules").exists());
+}
+
+#[test]
+fn commits_that_only_the_log_remembers_come_back() {
+    let lab = Lab::new();
+    let w = lab.worktree("w");
+    commit(&w, "one.rs");
+    commit(&w, "two.rs");
+    let two = git_at(&w, &["rev-parse", "HEAD"]);
+    git_at(&w, &["reset", "-q", "--hard", "main"]);
+    git_at(&w, &["checkout", "-q", "--detach"]);
+    commit(&w, "three.rs");
+    git_at(&w, &["checkout", "-q", "wip/w"]);
+    let log = git_at(&w, &["reflog"]);
+    lab.clear(&[&w]);
+    lab.git(&["gc", "-q", "--prune=now"]);
+    lab.restore();
+    assert_eq!(git_at(&w, &["reflog"]), log);
+    assert_eq!(git_at(&w, &["show", &format!("{two}:one.rs")]), "one.rs");
+    lab.git(&["gc", "-q", "--prune=now"]);
+    git_at(&w, &["reset", "-q", "--hard", &two]);
+    lab.assert_no_traces();
+}
+
+#[test]
 fn a_detached_head_comes_back() {
     let lab = Lab::new();
     let w = lab.dir.join("w");
@@ -945,7 +981,8 @@ fn a_worktree_inside_another_goes_first_and_comes_back_last() {
 
 #[test]
 fn a_repository_inside_is_never_removed() {
-    for place in ["clone", "vendored/deep/clone"] {
+    // Build folders are measured long before: somebody may have been there since.
+    for place in ["clone", "vendored/deep/clone", "target/clone"] {
         let lab = Lab::new();
         let w = lab.worktree("w");
         write(&w.join(place).join("x"), "work of its own");
@@ -953,10 +990,6 @@ fn a_repository_inside_is_never_removed() {
         let before = state(&w);
         let results = lab.run(&lab.plan_for(&[&w]));
         assert_left_alone(&lab, &w, &before, &results, &format!("{place} is a git repository of its own"));
-        // In a build folder it was fetched by the build.
-        fs::remove_dir_all(w.join(place)).unwrap();
-        git_at(&w, &["init", "-q", "target/dep"]);
-        lab.clear(&[&w]);
     }
 }
 
@@ -965,6 +998,7 @@ fn submodules_go_only_if_nothing_is_only_there() {
     let lab = Lab::new();
     let library = lab.dir.join("library");
     git_at(&lab.dir, &["init", "-q", "-b", "main", "library"]);
+    write(&library.join(".gitignore"), ".env\n");
     commit(&library, "lib.rs");
     lab.git(&["submodule", "--quiet", "add", library.to_str().unwrap(), "lib"]);
     lab.git(&["commit", "-q", "-m", "submodule"]);
@@ -977,6 +1011,24 @@ fn submodules_go_only_if_nothing_is_only_there() {
     let before = state(&w);
     let results = lab.run(&lab.plan_for(&[&w]));
     assert_left_alone(&lab, &w, &before, &results, "the submodule lib has changes of its own");
+
+    // Ignored there, which only somebody who asks the submodule can know.
+    git_at(&lib, &["checkout", "-q", "lib.rs"]);
+    write(&lib.join(".env"), "KEY=1");
+    let before = state(&w);
+    let mut plan = lab.plan_for(&[&w]);
+    let What::RemoveWorktree { worktree, .. } = &mut plan.steps[0].what else { panic!() };
+    worktree.local_files.push("lib/.env".into());
+    let asks = |repo: &Repo, path: &Path| {
+        let mut worktree = inspect(repo, path)?;
+        worktree.local_files.push("lib/.env".into());
+        Some(worktree)
+    };
+    let around = Around { inspect: &asks, somebody: &|_, _| None, stop: &|_| Ok(()), undo: Ok(lab.undo.clone()) };
+    let results = run_around(&around, &plan);
+    assert_left_alone(&lab, &w, &before, &results, "lib/.env is in a submodule");
+    fs::remove_file(lib.join(".env")).unwrap();
+    write(&lib.join("lib.rs"), "edited");
 
     // Committed on both sides: `git status` has nothing to say.
     git_at(&lib, &["commit", "-q", "-am", "only here"]);
@@ -1122,6 +1174,19 @@ fn new_commits_stop_the_step() {
     meanwhile("its last commit is a new one since you looked", |_, w| {
         git_at(w, &["commit", "-q", "--allow-empty", "-m", "more"]);
     });
+}
+
+#[test]
+fn a_merge_that_was_taken_back_stops_the_step() {
+    let lab = Lab::new();
+    let w = lab.worktree("w");
+    commit(&w, "own.rs");
+    lab.git(&["merge", "-q", "--ff-only", "wip/w"]);
+    let plan = lab.plan_for(&[&w]);
+    lab.git(&["reset", "-q", "--hard", "HEAD~"]);
+    let before = state(&w);
+    let results = lab.run(&plan);
+    assert_left_alone(&lab, &w, &before, &results, "its commits are not in the base branch any more");
 }
 
 #[test]
@@ -1333,6 +1398,36 @@ fn a_file_that_is_still_being_written_stops_the_step() {
     assert_eq!(run_around(&around, &plan), [Err("something keeps writing to it".into())]);
     assert_eq!(fs::read_to_string(w.join("log.txt")).unwrap(), *lines.borrow());
     lab.assert_no_traces();
+}
+
+/// Nobody can be kept from writing between the last look and the removal.
+#[test]
+fn what_is_written_at_the_very_last_moment_is_not_lost() {
+    let at_last = |file: &str, times: usize| {
+        let lab = Lab::new();
+        let w = lab.worktree("w");
+        write(&w.join("log.txt"), "0");
+        let plan = lab.plan_for(&[&w]);
+        // Who is in there is asked once at the start, and then right before removing.
+        let asked = Cell::new(0);
+        let somebody = |_: &Path, _: &[ProcId]| {
+            asked.set(asked.get() + 1);
+            if (2..2 + times).contains(&asked.get()) {
+                write(&w.join(file), &asked.get().to_string());
+            }
+            None
+        };
+        let results = lab.run_with(&plan, &somebody, &|_| Ok(()));
+        let result = results[0].clone().map(drop);
+        if result.is_ok() {
+            lab.restore();
+        }
+        lab.assert_no_traces();
+        (result, fs::read_to_string(w.join(file)).unwrap())
+    };
+    assert_eq!(at_last("log.txt", 1), (Ok(()), "2".into()));
+    assert_eq!(at_last("log.txt", 9), (Err("something keeps writing to it".into()), "3".into()));
+    assert_eq!(at_last("src/new.rs", 1), (Err("1 new file since you looked".into()), "2".into()));
 }
 
 #[test]
@@ -1883,6 +1978,11 @@ fn a_build_folder_has_to_be_one() {
     fails(&lab.main.join("vendored"), "there is a worktree in vendored");
     let results = lab.run_with(&delete_builds(&lab, &[&target]), &|_, _| Some("zsh".into()), &|_| Ok(()));
     assert_eq!(results, [Err("zsh is in target".into())]);
+    for clone in ["build", "out/clone"] {
+        lab.git(&["init", "-q", clone]);
+        let top = clone.split('/').next().unwrap();
+        fails(&lab.main.join(top), &format!("there is a git repository in {top}"));
+    }
 }
 
 // --------------------------------------------------------------- bringing back
