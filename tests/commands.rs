@@ -159,7 +159,7 @@ fn a_pinned_worktree_is_left_alone() {
     let done = home.worktree("done");
     let path = done.to_str().unwrap();
     assert_eq!(home.cure(&["pin", path]).0, 0);
-    assert!(home.list().contains(&"kept: done, pinned".into()));
+    assert!(home.list().contains(&"kept: done, merged".into()));
     let (code, said) = home.cure(&["clear", path, "--force"]);
     assert_eq!((code, done.exists()), (2, true), "{said}");
     assert_eq!(home.cure(&["unpin", path]).0, 0);
