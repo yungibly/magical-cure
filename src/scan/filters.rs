@@ -6,6 +6,7 @@
 //! is: there, a checkout gives the very same bytes.
 
 use super::command::{Answer, Git, Trouble};
+use super::git::Indexed;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
@@ -35,20 +36,14 @@ pub fn names(git: &Git) -> Answer<HashSet<Vec<u8>>> {
     Ok(names.filter(|name| !COMPLETE.contains(&name.as_slice())).collect())
 }
 
-/// Files in `root` that a checkout would give other contents, line endings
-/// aside. `index` is what `ls-files -s -v -z` says.
-pub fn altered(root: &Path, git: &Git, index: &[u8], filters: &HashSet<Vec<u8>>) -> Answer<Vec<PathBuf>> {
+/// Files in `root` that a checkout would give other contents, line endings aside.
+pub fn altered(root: &Path, git: &Git, index: &[Indexed], filters: &HashSet<Vec<u8>>) -> Answer<Vec<PathBuf>> {
     if filters.is_empty() {
         return Ok(vec![]);
     }
-    // `H 100644 HASH 0<tab>PATH`, and no links or submodules.
-    let entries = index.split(|b| *b == 0).filter(|e| e.get(2..).is_some_and(|e| e.starts_with(b"100")));
-    let files: Vec<(&[u8], &[u8])> = entries
-        .filter_map(|e| {
-            let tab = e.iter().position(|b| *b == b'\t')?;
-            Some((&e[tab + 1..], e[9..tab].split(|b| *b == b' ').next()?))
-        })
-        .collect();
+    // No links and no submodules.
+    let files = index.iter().filter(|f| f.mode.starts_with(b"100"));
+    let files: Vec<(&[u8], &[u8])> = files.map(|f| (f.path.as_os_str().as_bytes(), f.sha)).collect();
     let paths: Vec<&[u8]> = files.iter().map(|(path, _)| *path).collect();
     // PATH, `filter`, NAME, and so on, in the same order.
     let answer = git.ask(["check-attr", "-z", "--stdin", "filter"], &paths.join(&0))?;

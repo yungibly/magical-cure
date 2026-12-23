@@ -418,28 +418,28 @@ pub(super) fn unsaved(
         // Git looks into every folder, except into other checkouts.
         !(change.path.ends_with('/') && (worktrees.contains(&path) || is_download(&path, root)))
     });
-    let listed = git.read(["ls-files", "-s", "-v", "-z"])?;
-    let index = Index::parse(&listed);
-    let mut found = local::hand_made(root, &ignored, main, worktrees, &index.folders);
+    let index = git.read(["ls-files", "-s", "-v", "-z"])?;
+    let index = indexed(&index);
+    let mut found = local::hand_made(root, &ignored, main, worktrees, &folders_of(&index));
     let mut trouble = None;
     // A worktree has the settings of its repo, and rarely some of its own. Any
     // other repo in it has all of its own.
     let has_own = |dir: PathBuf| dir.join("config.worktree").exists() || dir.join("config").exists();
     let own = read_link_file(&root.join(".git")).is_none_or(has_own).then(|| filters::names(git)).transpose()?;
-    let mut altered = filters::altered(root, git, &listed, own.as_ref().unwrap_or(filters))?;
+    let mut altered = filters::altered(root, git, &index, own.as_ref().unwrap_or(filters))?;
     altered.retain(|path| !changes.iter().any(|c| Path::new(&c.path) == path) && !local::is_same_in(main, root, path));
     found.extend(altered);
     // Files git was told to stop looking at: it would never mention a change in them.
-    let hidden = index.hidden.into_iter().filter(|(path, _)| root.join(path).is_file()).collect::<Vec<_>>();
-    for (path, sha) in hidden {
+    let (repos, files): (Vec<_>, Vec<_>) = index.iter().partition(|f| f.mode == b"160000");
+    for Indexed { path, sha, .. } in files.into_iter().filter(|f| f.hidden && root.join(f.path).is_file()) {
         let now = git.read([OsStr::new("hash-object"), OsStr::new("--"), path.as_os_str()])?;
-        if now.trim_ascii() != sha.as_bytes() && !local::is_same_in(main, root, &path) && !found.contains(&path) {
-            found.push(path);
+        if now.trim_ascii() != *sha && !local::is_same_in(main, root, path) && !found.iter().any(|f| f == path) {
+            found.push(path.to_path_buf());
         }
     }
     // Submodules keep their own commits, and git only compares where they are with
     // where they should be. Nor does it say what they ignore.
-    for path in index.repos.iter().filter(|p| root.join(p).join(".git").exists()) {
+    for path in repos.into_iter().map(|f| f.path).filter(|p| root.join(p).join(".git").exists()) {
         let there = root.join(path);
         let link = there.join(".git");
         if has_own_commits(&read_link_file(&link).unwrap_or(link)) {
@@ -656,47 +656,38 @@ pub(super) fn midway(git_dir: &Path) -> Option<(String, Option<String>)> {
     Some((what.to_string(), Some(branch.to_string()).filter(|b| !b.is_empty() && b != "detached HEAD")))
 }
 
-/// What the index has to say that `git status` does not.
-struct Index<'a> {
-    /// Files git was told not to look at (`skip-worktree`, `assume-unchanged`), with their hash.
-    hidden: Vec<(PathBuf, String)>,
-    /// Submodules, and clones that were added by accident.
-    repos: Vec<PathBuf>,
-    /// All folders that something is in, `.gitkeep` and the like aside.
-    folders: HashSet<&'a Path>,
+/// A file as the index has it.
+pub(super) struct Indexed<'a> {
+    pub path: &'a Path,
+    pub mode: &'a [u8],
+    pub sha: &'a [u8],
+    /// Git was told not to look at it: `skip-worktree`, `assume-unchanged`.
+    hidden: bool,
 }
 
-impl<'a> Index<'a> {
-    /// Reads `ls-files -s -v -z`: `H 100644 HASH 0<tab>PATH`.
-    fn parse(out: &'a [u8]) -> Self {
-        let mut index = Index { hidden: vec![], repos: vec![], folders: HashSet::new() };
-        for entry in out.split(|b| *b == 0).filter(|e| e.len() > 9) {
-            let is_hidden = entry[0] == b'S' || entry[0].is_ascii_lowercase();
-            let is_repo = entry[2..].starts_with(b"160000 ");
-            let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
-                continue;
-            };
-            let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
-            if path.file_name().is_some_and(|name| !name.as_bytes().starts_with(b".")) {
-                for folder in path.ancestors().skip(1) {
-                    if !index.folders.insert(folder) {
-                        break;
-                    }
-                }
-            }
-            if !is_hidden && !is_repo {
-                continue;
-            }
-            let path = path.to_path_buf();
-            if is_repo {
-                index.repos.push(path);
-            } else {
-                let sha = entry[9..tab].split(|b| *b == b' ').next().unwrap_or_default();
-                index.hidden.push((path, String::from_utf8_lossy(sha).into_owned()));
+/// Reads `ls-files -s -v -z`: `H 100644 HASH 0<tab>PATH`.
+fn indexed(out: &[u8]) -> Vec<Indexed<'_>> {
+    let files = out.split(|b| *b == 0).filter_map(|line| {
+        let tab = line.iter().position(|b| *b == b'\t')?;
+        let mut parts = line[..tab].split(|b| *b == b' ');
+        let (tag, mode, sha) = (parts.next()?, parts.next()?, parts.next()?);
+        let path = Path::new(OsStr::from_bytes(&line[tab + 1..]));
+        Some(Indexed { path, mode, sha, hidden: matches!(tag, b"S" | [b'a'..=b'z']) })
+    });
+    files.collect()
+}
+
+/// All folders that something is in, `.gitkeep` and the like aside.
+fn folders_of<'a>(index: &[Indexed<'a>]) -> HashSet<&'a Path> {
+    let mut folders = HashSet::new();
+    for file in index.iter().filter(|f| f.path.file_name().is_some_and(|name| !name.as_bytes().starts_with(b"."))) {
+        for folder in file.path.ancestors().skip(1) {
+            if !folders.insert(folder) {
+                break;
             }
         }
-        index
     }
+    folders
 }
 
 // ----------------------------------------------------------------- when, what
