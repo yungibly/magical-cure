@@ -402,3 +402,29 @@ fn dump() {
         shot(&s);
     }
 }
+
+#[test]
+fn the_wheel_and_the_sheet_leave_the_list_where_it_was() {
+    let mut s = Stage::new(Demo::settled(Scene::Usual), (80, 20));
+    let wheel = |s: &mut Stage, kind| {
+        s.app.mouse(MouseEvent { kind, column: 5, row: 9, modifiers: KeyModifiers::NONE });
+        s.draw();
+    };
+    wheel(&mut s, MouseEventKind::ScrollDown);
+    let there = s.screen();
+    assert!(!there.contains("fix-cart-rounding"));
+    let again = repo_update(&s.app.world.clone(), "notes");
+    s.update(again);
+    assert_eq!(s.screen(), there);
+    s.press("s");
+    s.press("esc");
+    assert_eq!(s.screen(), there);
+    for _ in 0..9 {
+        wheel(&mut s, MouseEventKind::ScrollDown);
+    }
+    assert!(s.screen().contains("storybook"));
+    for _ in 0..9 {
+        wheel(&mut s, MouseEventKind::ScrollUp);
+    }
+    assert!(s.screen().contains("fix-cart-rounding"));
+}

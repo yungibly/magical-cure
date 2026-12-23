@@ -60,6 +60,8 @@ pub struct Sheet {
     keys: Vec<Key>,
     pub choices: Choices,
     pub top: usize,
+    /// Where the list was before the sheet took some of its room.
+    list_top: usize,
 }
 
 pub struct Search {
@@ -452,6 +454,8 @@ impl App {
     fn refresh(&mut self) {
         self.dirty = true;
         let before: Vec<Spot> = self.stops().map(|(_, s)| s).collect();
+        let line = |app: &App| app.spot.as_ref().and_then(|s| app.line_of(s));
+        let height_on_screen = line(self).map(|n| n as isize - self.top as isize);
         let all = triage::items(&self.world, &self.policy);
         // Once the world agrees that it is gone, it may come back as something new.
         self.gone.retain(|k| all.iter().any(|i| &i.key == k));
@@ -478,7 +482,11 @@ impl App {
         }
         self.lay_out();
         self.find_spot(&before);
-        self.scroll_to_spot();
+        // Rows that come and go above the cursor do not move it.
+        if let (Some(line), Some(from_top), true) = (line(self), height_on_screen, self.settled) {
+            self.top = line.saturating_add_signed(-from_top);
+        }
+        self.keep_in_sight();
     }
 
     fn programs(&self) -> Vec<Item> {
@@ -601,6 +609,14 @@ impl App {
         if line < self.top + room {
             self.top = line.saturating_sub(room);
         }
+        self.clamp_top(height);
+    }
+
+    /// The same, but moves as little as possible.
+    fn keep_in_sight(&mut self) {
+        let height = view::list_height(self).saturating_sub(1).max(1);
+        let line = self.spot.as_ref().and_then(|s| self.line_of(s)).unwrap_or(0);
+        self.top = self.top.clamp((line + 1).saturating_sub(height), line);
         self.clamp_top(height);
     }
 
@@ -749,6 +765,7 @@ impl App {
             self.settled = true;
             self.opened.insert(k);
             self.refresh();
+            self.scroll_to_spot();
         }
     }
 
@@ -823,14 +840,26 @@ impl App {
         if self.is_running() {
             return;
         }
-        let choices = Choices::default();
-        let plan = self.plan(&keys, choices);
+        let plan = self.plan(&keys, Choices::default());
         if plan.steps.is_empty() {
             self.say_stays(&plan);
             return;
         }
-        self.sheet = Some(Sheet { plan, keys, choices, top: 0 });
+        self.open_sheet(plan, keys);
+    }
+
+    fn open_sheet(&mut self, plan: Plan, keys: Vec<Key>) {
+        self.sheet = Some(Sheet { plan, keys, choices: Choices::default(), top: 0, list_top: self.top });
         self.refresh();
+        self.scroll_to_spot();
+    }
+
+    fn close_sheet(&mut self) -> Plan {
+        let Some(sheet) = self.sheet.take() else { return Plan::default() };
+        self.refresh();
+        self.top = sheet.list_top;
+        self.keep_in_sight();
+        sheet.plan
     }
 
     /// Nothing of a plan can be done; this is why.
@@ -863,8 +892,7 @@ impl App {
             self.say_stays(&plan);
             return;
         }
-        self.sheet = Some(Sheet { plan, keys: Vec::new(), choices: Choices::default(), top: 0 });
-        self.refresh();
+        self.open_sheet(plan, Vec::new());
     }
 
     fn is_running(&mut self) -> bool {
@@ -878,7 +906,7 @@ impl App {
         let Some(sheet) = &mut self.sheet else { return Vec::new() };
         match code {
             KeyCode::Enter => {
-                let plan = self.sheet.take().map(|s| s.plan).unwrap_or_default();
+                let plan = self.close_sheet();
                 let waiting: BTreeSet<Key> = plan.steps.iter().map(|s| s.key.clone()).collect();
                 self.failures.retain(|k, _| !waiting.contains(k));
                 self.marks.retain(|k| !waiting.contains(k));
@@ -902,8 +930,7 @@ impl App {
             KeyCode::PageDown => sheet.top += 5,
             KeyCode::PageUp => sheet.top = sheet.top.saturating_sub(5),
             KeyCode::Esc | KeyCode::Char('q' | 'n') | KeyCode::Left => {
-                self.sheet = None;
-                self.refresh();
+                self.close_sheet();
             }
             _ => {}
         }
@@ -1074,7 +1101,7 @@ impl App {
         let old = self.top;
         self.top = self.top.saturating_add_signed(by);
         self.clamp_top(height);
-        if self.top == old || self.top <= 1 && by < 0 && old <= 1 {
+        if self.top == old {
             return;
         }
         self.settled = true;
