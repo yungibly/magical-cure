@@ -1,0 +1,13 @@
+[package]
+name = "cure"
+version = "0.1.0"
+edition = "2021"
+description = "Pretty Cure-inspired TUI for purifying git worktrees and RAM-bloating dev processes"
+
+[dependencies]
+crossterm = "0.29"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
