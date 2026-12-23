@@ -20,7 +20,7 @@ fn command_lines() {
     assert_eq!((args.command, args.dry_run, args.yes, args.words), ("sweep", true, false, vec![".".into()]));
     let args = parse("clear a b --yes --keep-branch").unwrap();
     assert_eq!((args.command, args.yes, args.force, args.words.len()), ("clear", true, false, 2));
-    assert!(!args.choices().branches);
+    assert!(args.keep_branch);
     assert_eq!(parse("clear -- --odd-name").unwrap().words, ["--odd-name"]);
     for (line, command) in [
         ("", "screen"), ("/", "screen"), ("--calm", "screen"), ("--demo", "screen"),

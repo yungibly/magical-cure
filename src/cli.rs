@@ -246,10 +246,6 @@ impl Args {
         }
     }
 
-    fn choices(&self) -> Choices {
-        Choices { branches: !self.keep_branch }
-    }
-
     /// The folders to look in. Fails if one is not there: a typo must not turn
     /// into "nothing to clear".
     fn scope(&self) -> Result<Scope, Fail> {
@@ -645,15 +641,14 @@ fn sweep(args: &Args) -> Result<i32, Fail> {
         items
     };
     let items = go(&world);
-    measure(&mut world, &items.iter().collect::<Vec<_>>());
+    measure(&mut world, &items);
     // While measuring, another repo may turn up in one of them.
     let items = go(&world);
     if items.is_empty() {
         print(&format!("{}\n", triage::sentence(&world, &triage::items(&world, &args.policy))));
         return Ok(0);
     }
-    let plan = act::plan::clear(&world, &items.iter().collect::<Vec<_>>(), args.choices());
-    carry_out(plan, args, &[])
+    carry_out(&world, &items, args, &[])
 }
 
 fn clear(args: &Args) -> Result<i32, Fail> {
@@ -680,10 +675,11 @@ fn clear(args: &Args) -> Result<i32, Fail> {
         return Err((2, refusal));
     }
     let doubts: Vec<String> = chosen.iter().flat_map(|i| doubts(&world, i, args.keep_branch)).collect();
-    measure(&mut world, &chosen);
+    measure(&mut world, chosen.iter().copied());
     let measured = triage::everything(&world, &args.policy);
-    let items: Vec<&Item> = chosen.iter().filter_map(|c| measured.iter().find(|r| r.key == c.key)).collect();
-    carry_out(act::plan::clear(&world, &items, args.choices()), args, &doubts)
+    let items: Vec<Item> =
+        chosen.iter().filter_map(|c| measured.iter().find(|r| r.key == c.key).cloned()).collect();
+    carry_out(&world, &items, args, &doubts)
 }
 
 fn stop(args: &Args) -> Result<i32, Fail> {
@@ -716,12 +712,13 @@ fn stop(args: &Args) -> Result<i32, Fail> {
     }
     let items: Vec<Item> = units.iter().map(|u| triage::item_of(&world, u)).collect();
     let doubts: Vec<String> = items.iter().flat_map(|i| doubts(&world, i, false)).collect();
-    let plan = act::plan::clear(&world, &items.iter().collect::<Vec<_>>(), args.choices());
-    carry_out(plan, args, &doubts)
+    carry_out(&world, &items, args, &doubts)
 }
 
 /// Show, ask, do, report. `doubts` are what `-y` does not cover.
-fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
+fn carry_out(world: &World, items: &[Item], args: &Args, doubts: &[String]) -> Result<i32, Fail> {
+    let choices = Choices { branches: !args.keep_branch };
+    let plan = act::plan::clear(world, &items.iter().collect::<Vec<_>>(), choices);
     let paint = Paint::here();
     let own = ancestors();
     let mut stops = plan.steps.iter().flat_map(|s| &s.stops);
@@ -893,9 +890,9 @@ fn disturbs(unit: &Unit) -> Option<String> {
     Some(format!("{} is {why}.", unit.title()))
 }
 
-fn measure(world: &mut World, items: &[&Item]) {
+fn measure<'a>(world: &mut World, items: impl IntoIterator<Item = &'a Item>) {
     let paths: Vec<PathBuf> = items
-        .iter()
+        .into_iter()
         .filter_map(|i| match &i.key {
             Key::Worktree(path) | Key::Builds(path) => Some(path.clone()),
             _ => None,
