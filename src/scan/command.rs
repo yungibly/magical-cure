@@ -54,6 +54,11 @@ impl Git {
         git
     }
 
+    /// In another checkout, with the same patience.
+    pub fn elsewhere(&self, dir: &Path, scratch: &Scratch) -> Self {
+        Git::checkout(dir, scratch, self.until)
+    }
+
     /// In a git dir, for questions about refs and the list of worktrees.
     pub fn git_dir(dir: &Path, until: Instant) -> Self {
         let mut git = Git::plain(dir, until);

@@ -8,6 +8,7 @@ use super::folder;
 use super::git::{self, Git};
 use super::undo::{self, Keeping};
 use crate::model::{BuildDir, Freed, Outcome, Plan, ProcId, Repo, Step, Stop, Update, What, Worktree};
+use crate::scan::nested::is_download;
 use crate::triage::count;
 use std::collections::HashSet;
 use std::fs;
@@ -158,9 +159,14 @@ impl Run<'_> {
         }
         // Relative to where we ask.
         let repo = root.join(Git::at(root).args(["rev-parse", "--git-common-dir"]).path()?);
-        let is_repo = repo.starts_with(&dir.path) || dir.path.join(".git").exists();
-        if is_repo || !folder::nested_git(&dir.path)?.is_empty() {
+        if repo.starts_with(&dir.path) || dir.path.join(".git").exists() {
             return Err(format!("there is a git repository in {name}"));
+        }
+        for git in folder::nested_git(&dir.path)? {
+            let inner = git.parent().unwrap_or(&git);
+            if !is_download(inner, root) {
+                return Err(folder::has_work(inner.strip_prefix(root).unwrap_or(inner)));
+            }
         }
         if let Some(who) = (self.around.somebody)(&dir.path, &[]) {
             return Err(format!("{who} is in {name}"));
@@ -357,8 +363,10 @@ impl Removal<'_> {
     /// The folder, which is in the trash by now, or what git has on record.
     fn is_written_since(&self, trash: &Path, since: Duration) -> Result<bool, String> {
         let builds = self.known.disk.iter().flat_map(|d| &d.builds);
-        let builds: Vec<PathBuf> =
+        let mut builds: Vec<PathBuf> =
             builds.filter_map(|b| Some(trash.join(b.path.strip_prefix(&self.known.path).ok()?))).collect();
+        // In a repo that a tool has downloaded, somebody may have begun to work.
+        builds.retain(|build| folder::nested_git(build).is_ok_and(|inner| inner.is_empty()));
         let admin = undo::admin_of(self.repo, &self.known.path)?;
         let record = ["HEAD", "index", "logs/HEAD", "locked"].map(|file| admin.join(file));
         Ok(record.iter().any(|file| folder::is_written(file, since)) || folder::is_any_written(trash, since, &builds)?)

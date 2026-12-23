@@ -34,13 +34,14 @@ These are the product. A change that breaks one is a bug, however nice it looks.
   (merged, squashed or cherry-picked), nothing is uncommitted, no hand-made
   ignored files (`.env`, a database) differ from the main checkout, no filter
   hides a change from git (nbstripout: the output of a notebook), no other repo
-  is inside, and nobody is using it. In doubt, it is not in this group, and the
-  row says what the doubt is. If git fails, that is a doubt.
+  with work in it is inside, and nobody is using it. In doubt, it is not in this
+  group, and the row says what the doubt is. If git fails, that is a doubt.
 - **Clearing a worktree or a branch can be undone.** Before removing, cure
   keeps the commits, the uncommitted files and the hand-made ignored files. What
   git ignores or filters may be secret, so it is kept outside of the repo.
   `u` brings back the last clearing. If the copy cannot be made, nothing is
-  removed.
+  removed. Another repo inside cannot be copied, so it has to be a download, like
+  those in CMake's `_deps`: clean, and with nothing that its remote does not have.
 - **A worktree with somebody in it is never swept.** A live agent, an editor, or
   the shell cure was started from.
 - **Only what was shown is touched.** The confirmation, `--dry-run` and the

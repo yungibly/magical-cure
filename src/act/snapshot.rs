@@ -11,6 +11,7 @@
 use super::folder;
 use super::git::{self, Git};
 use crate::model::Epoch;
+use crate::scan::nested::{has_own_commits, is_download};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
@@ -314,7 +315,8 @@ fn submodules(git: &dyn Fn() -> Git) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Other repositories in a worktree are deleted with it, and we cannot keep
-/// them. Only submodules that hold nothing of their own pass. Returns those.
+/// them. Only downloads pass, and submodules that hold nothing of their own.
+/// Returns the submodules.
 fn check_repositories(of: &Subject, mut links: Vec<PathBuf>) -> Result<Vec<Place>, String> {
     let mut filled = Vec::new();
     let mut stores = Vec::new();
@@ -322,7 +324,10 @@ fn check_repositories(of: &Subject, mut links: Vec<PathBuf>) -> Result<Vec<Place
         let home = git.parent().unwrap_or(&git);
         let name = home.strip_prefix(of.path).unwrap_or(home).to_owned();
         if !links.contains(&name) {
-            return Err(format!("{} is a git repository of its own", name.display()));
+            if !is_download(home, of.path) {
+                return Err(folder::has_work(&name));
+            }
+            continue;
         }
         // It may have submodules as well.
         links.extend(submodules(&|| Git::at(home))?.into_iter().map(|inner| name.join(inner)));
@@ -348,12 +353,7 @@ fn check_repositories(of: &Subject, mut links: Vec<PathBuf>) -> Result<Vec<Place
         todo.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
     }
     for (store, name) in stores {
-        // Commits and stashes that no remote is known to have.
-        let own = Git::inside(&store)
-            .args(["rev-list", "--count", "HEAD", "--branches", "--glob=refs/stash"])
-            .args(["--not", "--remotes"])
-            .line();
-        if own.as_deref() != Ok("0") {
+        if has_own_commits(&store) {
             return Err(format!("the submodule {name} has commits of its own"));
         }
     }
@@ -378,6 +378,8 @@ fn status(git: &dyn Fn() -> Git) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String>
     for entry in all.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         match entry[0] {
             b'#' => {}
+            // A folder is a repository, and a download: the others are refused.
+            b'?' if entry.ends_with(b"/") => {}
             b'?' => different.push(git::path(&entry[2..])),
             // 1 XY sub mH mI mW hH hI path
             b'1' if entry.len() > 9 => {

@@ -1,6 +1,7 @@
 //! How much room a checkout takes, and how much of it can be built again.
 
 use super::command::{complaint, Answer, Git, Scratch};
+use super::{each, nested::is_download};
 use crate::model::{BuildDir, Disk, Epoch, Machine};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
@@ -88,6 +89,9 @@ pub fn measure(checkout: &Path, nested: &[PathBuf]) -> Disk {
         .collect();
     let mut repos = walk.repos.into_inner().unwrap_or_default();
     keep_certain(checkout, &mut builds, &mut repos);
+    let mut downloads = each(&repos, |repo| is_download(repo, checkout)).into_iter();
+    repos.retain(|_| downloads.next() == Some(false));
+    builds.retain(|(build, ..)| !repos.iter().any(|repo| repo.starts_with(&build.path)));
     repos.sort();
     // One in another one goes without saying.
     repos.dedup_by(|inner, outer| inner.starts_with(outer));
@@ -160,7 +164,7 @@ struct Folder {
 struct Build {
     path: PathBuf,
     certain: bool,
-    /// There is a repo or a worktree in it, so it must not be deleted.
+    /// There is a worktree in it, so it must not be deleted.
     spoiled: bool,
 }
 
@@ -226,9 +230,6 @@ impl Walk<'_> {
                     *entry = (meta.blocks() * 512, meta.mtime());
                 }
             }
-        }
-        if let (Some((build, _)), true) = (build, is_repo) {
-            self.builds.lock().unwrap()[build].spoiled = true;
         }
         // What git keeps for itself is left to git.
         let in_git = || folder.path.strip_prefix(self.root).is_ok_and(|p| p.iter().any(|name| name == ".git"));
@@ -348,6 +349,10 @@ mod tests {
         kit.git(root, &["init", "-q", "out/clone"]);
         kit.git(root, &["init", "-q", "clone"]);
         blob(root, "clone/node_modules/x.js", 2 * MB);
+        // What a tool has cloned is part of the build, but not what is made in it.
+        kit.git(root, &["clone", "-q", ".", "dist/download"]);
+        kit.git(root, &["clone", "-q", ".", "download"]);
+        kit.git(root, &["init", "-q", "download/node_modules/work"]);
 
         let disk = measure(root, &[]);
         assert_eq!(names(&disk), ["node_modules", "engine/target", "dist", "py/.venv"]);
@@ -355,7 +360,7 @@ mod tests {
         assert!(disk.total > disk.builds_total() + 10 * MB as u64);
         assert_eq!(disk.builds[1].path, root.join("engine/target"));
         assert!(disk.builds[1].touched > 0);
-        assert_eq!(disk.repos, ["clone", "out/clone"]);
+        assert_eq!(disk.repos, ["clone", "download/node_modules/work", "out/clone"]);
     }
 
     #[test]

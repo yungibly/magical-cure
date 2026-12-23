@@ -55,6 +55,11 @@ pub fn nested_git(folder: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(found)
 }
 
+/// Why the repository `name` cannot go, and what to do about it.
+pub fn has_work(name: &Path) -> String {
+    format!("{} is a git repository with work that may be only there. Push it or move it elsewhere", name.display())
+}
+
 /// The time as the kernel writes it down for files, which is some milliseconds
 /// behind that of `SystemTime::now`.
 pub fn clock() -> Duration {

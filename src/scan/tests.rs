@@ -650,9 +650,15 @@ fn hand_made_files_that_git_ignores() {
     write(&path, "data/import.csv", "1;2");
     write(&path, "data/__pycache__/x.db", "noise");
     write(&path, "data/run", "\u{7f}ELF....");
+    // A download is not.
+    for place in ["data/download", "download"] {
+        kit.git(&kit.dir, &["clone", "-q", "shop", path.join(place).to_str().unwrap()]);
+    }
     let clone = path.join("data/clone");
     kit.git(&path, &["init", "-q", clone.to_str().unwrap()]);
-    let found = kit.look("feature").local_files;
+    let feature = kit.look("feature");
+    assert_eq!(feature.changes, []);
+    let found = feature.local_files;
     let expected = [".env.local", "data/clone", "data/import.csv", "dev.db"].map(PathBuf::from);
     assert_eq!(found, expected);
     for i in 0..2500 {
@@ -1032,6 +1038,9 @@ fn looking_changes_nothing() {
     set_time(&kit.shop.join("cart.txt"), START);
 
     write(&path, "target/CACHEDIR.TAG", &"x".repeat(2 << 20));
+    let inner = path.join("target/inner");
+    kit.git(&kit.dir, &["clone", "-q", "shop", inner.to_str().unwrap()]);
+    set_time(&inner.join("cart.txt"), START);
     write(&kit.shop, ".git/info/attributes", "notes.nb filter=strip\n");
     kit.git(&kit.shop, &["config", "filter.strip.clean", "sed -e /output/d"]);
     write(&path, "notes.nb", "code\n");

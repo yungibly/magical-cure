@@ -1,5 +1,6 @@
 //! Items -> Plan. Decides everything; `run` only carries it out.
 
+use super::folder;
 use crate::model::{
     BuildDir, Item, Key, Kind, Landed, Outcome, Plan, ProcId, Repo, Stays, Step, Stop, Unit, What, World, Worktree,
 };
@@ -155,7 +156,7 @@ impl Making<'_> {
             return Err(format!("git is {} there", triage::in_the_middle(operation)));
         }
         if let Some(repo) = w.disk.as_ref().and_then(|d| d.repos.first()) {
-            return Err(format!("{repo} is a git repository of its own"));
+            return Err(folder::has_work(repo.as_ref()));
         }
         let asked = |path: &Path| self.items.iter().any(|i| i.key == Key::Worktree(path.to_owned()));
         let inside = self.world.worktrees.iter().find(|other| {

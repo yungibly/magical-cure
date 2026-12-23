@@ -87,9 +87,9 @@ worktree with somebody in it, another agent.
 
 A worktree can go if all of this is true: its changes are in the base branch (local
 or remote), nothing is unsaved, no hand-made file that git ignores is only here, nor
-the output of a notebook that a filter like nbstripout hides from git, there is no
-other repo inside, git is not in the middle of anything, nobody is in it, and you have
-not pinned it. If cure cannot tell, it says so and leaves it.
+the output of a notebook that a filter like nbstripout hides from git, no other repo
+inside has work in it, git is not in the middle of anything, nobody is in it, and you
+have not pinned it. If cure cannot tell, it says so and leaves it.
 
 Looking writes nothing to your repos and uses no network. So "merged" means merged
 as far as your last `git fetch` knows.
@@ -97,7 +97,8 @@ as far as your last `git fetch` knows.
 ## Limits
 
 - Linux only. It reads `/proc`.
-- Undo does not start stopped programs again and does not bring back build folders.
+- Undo does not start stopped programs again. It does not bring back build folders, nor
+  clean clones inside a worktree, such as CMake's `_deps`.
 - The kept copies are refs in the repo itself, under `refs/cure`. They are not
   pushed, unless you use `git push --mirror`.
 - An agent cure has never heard of does not protect its worktree. The list is in

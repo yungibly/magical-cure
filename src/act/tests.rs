@@ -1032,13 +1032,37 @@ fn a_repository_inside_is_never_removed() {
         git_at(&w.join(place), &["init", "-q"]);
         let before = state(&w);
         let results = lab.run(&lab.plan_for(&[&w]));
-        let why = format!("{place} is a git repository of its own");
+        let why = format!("{place} is a git repository with work that may be only there. Push it or move it elsewhere");
         assert_left_alone(&lab, &w, &before, &results, &why);
         // Once it is measured, it is known before.
         let mut world = lab.world();
         world.worktrees[1].disk.as_mut().unwrap().repos = vec![place.into()];
         assert_eq!(lab.plan(&world, &[Key::Worktree(w)]).stays[0].why, why);
     }
+}
+
+#[test]
+fn what_a_tool_has_cloned_goes_with_its_folder() {
+    let lab = Lab::new();
+    let w = lab.worktree("w");
+    write(&w.join("new.rs"), "x");
+    let before = state(&w);
+    // One that git ignores, one that it does not, and one in a build folder.
+    for place in ["vendored/lib", "clone", "target/_deps/lib"] {
+        lab.git(&["clone", "-q", ".", w.join(place).to_str().unwrap()]);
+    }
+    lab.clear(&[&w]);
+    assert!(!w.exists());
+    let restored = lab.restore();
+    assert_eq!(restored.problems, Vec::<String>::new());
+    let _ = fs::remove_dir_all(w.join("vendored"));
+    assert_same(&state(&w), &before);
+
+    // The build folder alone.
+    let target = lab.main.join("target");
+    lab.git(&["clone", "-q", ".", "target/_deps/lib"]);
+    lab.run(&delete_builds(&lab, &[&target])).remove(0).unwrap();
+    assert!(!target.exists());
 }
 
 #[test]
@@ -1106,7 +1130,7 @@ fn submodules_go_only_if_nothing_is_only_there() {
     fs::write(lab.main.join(".git/worktrees/w/modules/lib/modules/deep/lib/info/exclude"), "vendored\n").unwrap();
     let before = state(&w);
     let results = lab.run(&lab.plan_for(&[&w]));
-    assert_left_alone(&lab, &w, &before, &results, "lib/deep/lib/vendored is a git repository of its own");
+    assert_left_alone(&lab, &w, &before, &results, "lib/deep/lib/vendored is a git repository with work");
     fs::remove_dir_all(lib.join("deep/lib/vendored")).unwrap();
     lab.clear(&[&w]);
     lab.restore();
@@ -1470,6 +1494,7 @@ fn what_is_written_at_the_very_last_moment_is_not_lost() {
         let lab = Lab::new();
         let w = lab.worktree("w");
         write(&w.join("log.txt"), "0");
+        lab.git(&["clone", "-q", ".", w.join("target/lib").to_str().unwrap()]);
         let plan = lab.plan_for(&[&w]);
         // Who is in there is asked once at the start, and then right before removing.
         let asked = Cell::new(0);
@@ -1491,6 +1516,9 @@ fn what_is_written_at_the_very_last_moment_is_not_lost() {
     assert_eq!(at_last("log.txt", 1), (Ok(()), "2".into()));
     assert_eq!(at_last("log.txt", 9), (Err("something keeps writing to it".into()), "3".into()));
     assert_eq!(at_last("src/new.rs", 1), (Err("1 new file since you looked".into()), "2".into()));
+    // Build folders are left out, but not what somebody begins to change in a clone there.
+    let (result, written) = at_last("target/lib/src/a.rs", 1);
+    assert!(result.unwrap_err().starts_with("target/lib is a git repository with work") && written == "2");
 }
 
 #[test]
@@ -2038,14 +2066,13 @@ fn a_build_folder_has_to_be_one() {
     fails(&lab.main.join(".git"), "there is a git repository in .git");
     let inner = lab.main.join("vendored/w");
     lab.git(&["worktree", "add", "-q", inner.to_str().unwrap()]);
-    fails(&lab.main.join("vendored"), "there is a git repository in vendored");
+    fails(&lab.main.join("vendored"), "vendored/w is a git repository with work");
     let results = lab.run_with(&delete_builds(&lab, &[&target]), &|_, _| Some("zsh".into()), &|_| Ok(()));
     assert_eq!(results, [Err("zsh is in target".into())]);
-    for clone in ["build", "out/clone"] {
-        lab.git(&["init", "-q", clone]);
-        let top = clone.split('/').next().unwrap();
-        fails(&lab.main.join(top), &format!("there is a git repository in {top}"));
-    }
+    lab.git(&["init", "-q", "build"]);
+    fails(&lab.main.join("build"), "there is a git repository in build");
+    lab.git(&["init", "-q", "out/clone"]);
+    fails(&lab.main.join("out"), "out/clone is a git repository with work");
 }
 
 // --------------------------------------------------------------- bringing back

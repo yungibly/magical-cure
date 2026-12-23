@@ -10,6 +10,7 @@ mod filters;
 pub mod git;
 mod landed;
 mod local;
+pub mod nested;
 pub mod procs;
 pub mod repos;
 #[cfg(test)]

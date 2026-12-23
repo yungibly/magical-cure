@@ -156,8 +156,8 @@ pub struct Disk {
     pub total: u64,
     /// Folders that can be built again, largest first.
     pub builds: Vec<BuildDir>,
-    /// Other repos in it that are no submodules, relative to the checkout:
-    /// `vendor/foo`. They would go with it, and cannot be kept.
+    /// Other repos in it that may hold work, submodules aside, relative to the
+    /// checkout: `vendor/foo`. They would go with it, and cannot be kept.
     pub repos: Vec<String>,
 }
 

@@ -5,6 +5,7 @@
 //! what is known to be generated is left out by name, and everything else
 //! counts. A file we do not know is a reason to ask, not a reason to be quiet.
 
+use super::nested::is_download;
 use std::collections::HashSet;
 use std::fs::{self, Metadata};
 use std::io::Read;
@@ -123,7 +124,7 @@ impl Look<'_> {
         }
         if full.join(".git").symlink_metadata().is_ok() {
             // Somebody's clone. Its commits may be nowhere else.
-            found.push(folder.to_path_buf());
+            found.extend((!is_download(&full, self.root)).then(|| folder.to_path_buf()));
             return true;
         }
         let Ok(entries) = fs::read_dir(&full) else {
