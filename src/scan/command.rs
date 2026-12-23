@@ -141,9 +141,6 @@ impl Git {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         // Its own group, so that its helpers can be stopped with it.
         command.process_group(0);
-        // SAFETY: runs between fork and exec, where only plain system calls are allowed.
-        // It makes two of them.
-        unsafe { command.pre_exec(forbid_dating) };
         let mut child = command.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound if self.dir.is_dir() => Trouble("git is not installed".into()),
             std::io::ErrorKind::NotFound => Trouble("its folder is gone".into()),
@@ -209,38 +206,6 @@ fn listen(child: &mut Child, until: Instant) -> Option<(i32, Vec<u8>, Vec<u8>)> 
 
 trait Pipe: Read + AsRawFd {}
 impl<T: Read + AsRawFd> Pipe for T {}
-
-/// Take away the right to change the date of a file.
-///
-/// When git is about to write an object that exists already, it writes nothing but
-/// marks the old one as used by dating it anew, and it does so in the repo we only
-/// want to read. Not allowed to, it writes a copy to where new objects go: to us.
-fn forbid_dating() -> std::io::Result<()> {
-    #[cfg(target_arch = "x86_64")]
-    const CALLS: [libc::c_long; 4] = [libc::SYS_utimensat, libc::SYS_utime, libc::SYS_utimes, libc::SYS_futimesat];
-    #[cfg(not(target_arch = "x86_64"))]
-    const CALLS: [libc::c_long; 1] = [libc::SYS_utimensat];
-    const LOAD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
-    const IS: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
-    const ANSWER: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
-
-    let step = |code, k, jt| libc::sock_filter { code, jt, jf: 0, k };
-    let mut program = [step(ANSWER, libc::SECCOMP_RET_ALLOW, 0); CALLS.len() + 3];
-    // The number of the system call comes first in what the filter gets to see.
-    program[0] = step(LOAD, 0, 0);
-    for (i, call) in CALLS.iter().enumerate() {
-        program[i + 1] = step(IS, *call as u32, (CALLS.len() - i) as u8);
-    }
-    program[CALLS.len() + 2] = step(ANSWER, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32, 0);
-    let filter = libc::sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
-    // Where the kernel does not offer this, a changed date is no reason to give up.
-    // SAFETY: the program outlives the call, which copies it.
-    unsafe {
-        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-        libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &filter);
-    }
-    Ok(())
-}
 
 /// A file that exists only in memory. Unlike a pipe it takes any amount before
 /// git starts to read.

@@ -669,7 +669,6 @@ pub struct Row {
     /// `goes with its worktree`, `left running`, `idle 2h`. Often empty.
     pub remark: String,
     pub memory: u64,
-    pub cpu: f32,
     pub since: Epoch,
 }
 
@@ -727,7 +726,6 @@ pub fn running(world: &World, items: &[Item]) -> Vec<Row> {
                 place,
                 remark,
                 memory: u.memory,
-                cpu: u.cpu,
                 since: u.started,
             }
         })

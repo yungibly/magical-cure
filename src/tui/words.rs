@@ -8,7 +8,6 @@ use crate::model::{
 /// How strongly a piece of text is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
-    Text,
     Soft,
     Faint,
     Amber,
@@ -217,7 +216,7 @@ pub fn deeds(plan: &Plan, world: &World) -> Vec<Fact> {
             trees.push(&step.name);
             own = branch.clone().or(worktree.branch.clone()).unwrap_or_default();
             with += usize::from(branch.is_some());
-            without += usize::from(branch.is_none() && worktree.branch.is_some());
+            without += usize::from(step.branch_that_stays().is_some());
         }
     }
     let removes = match (one, with, without) {
@@ -227,7 +226,7 @@ pub fn deeds(plan: &Plan, world: &World) -> Vec<Fact> {
         (true, ..) => format!("the worktree and its branch {own}"),
         (false, 0, 0) => count(trees.len(), "worktree"),
         (false, 0, _) => format!("{}; the branches stay", count(trees.len(), "worktree")),
-        (false, 1, _) => format!("{} and its branch", count(trees.len(), "worktree")),
+        (false, 1.., 1..) => format!("{} and {with} of their branches", count(trees.len(), "worktree")),
         (false, ..) => format!("{} and their branches", count(trees.len(), "worktree")),
     };
     say("removes", removes, Tone::Soft);
@@ -287,6 +286,12 @@ pub fn deeds(plan: &Plan, world: &World) -> Vec<Fact> {
         }
     }
     let mut label = "stays";
+    if with > 0 && without > 0 {
+        for branch in plan.steps.iter().filter_map(Step::branch_that_stays) {
+            say(label, format!("the branch {branch}, for its commits"), Tone::Soft);
+            label = "";
+        }
+    }
     for stays in &plan.stays {
         say(label, format!("{}: {}", stays.name, stays.why), Tone::Soft);
         label = "";

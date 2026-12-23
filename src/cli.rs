@@ -750,7 +750,7 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
             };
             return Err((2, format!("Nothing was done. Add {option} to {effect}.")));
         }
-        print(&format!("{}\n{warnings}{}{} [y/N] ", describe(&plan, paint), question(&plan), frees("frees")));
+        print(&format!("{}\n{warnings}{}{} [y/N] ", describe(&plan, paint), clean(&plan.headline()), frees("frees")));
         let mut answer = String::new();
         let _ = std::io::stdin().lock().read_line(&mut answer);
         if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
@@ -786,14 +786,6 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
 
 fn is_stop(plan: &Plan) -> bool {
     plan.steps.iter().all(|s| matches!(s.what, What::Stop))
-}
-
-fn question(plan: &Plan) -> String {
-    let verb = if is_stop(plan) { "Stop" } else { "Clear" };
-    match plan.steps.as_slice() {
-        [step] => format!("{verb} {}?", clean(&step.name)),
-        steps => format!("{verb} these {}?", steps.len()),
-    }
 }
 
 /// `Cleared 3 things, which frees 1.2 GB of disk. cure undo brings them back.`

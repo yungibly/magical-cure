@@ -93,7 +93,6 @@ impl Drop for Home {
 }
 
 #[test]
-#[ignore = "needs scan and act"]
 fn sweep_takes_what_can_go_and_undo_brings_it_back() {
     let home = Home::new("sweep");
     let before = home.list();
@@ -132,7 +131,6 @@ fn sweep_takes_what_can_go_and_undo_brings_it_back() {
 }
 
 #[test]
-#[ignore = "needs scan and act"]
 fn work_that_is_only_here_needs_force() {
     let home = Home::new("force");
     let draft = home.worktree("draft");
@@ -156,7 +154,6 @@ fn work_that_is_only_here_needs_force() {
 }
 
 #[test]
-#[ignore = "needs scan and act"]
 fn a_pinned_worktree_is_left_alone() {
     let home = Home::new("pin");
     let done = home.worktree("done");

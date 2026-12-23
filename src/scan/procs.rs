@@ -484,13 +484,6 @@ pub fn own_line() -> Vec<u32> {
     line
 }
 
-/// Is this what cure was started from? Such a unit is shown, but `act::stop`
-/// refuses it.
-pub fn started_us(unit: &Unit) -> bool {
-    let line = own_line();
-    unit.members.iter().any(|m| line.contains(&m.id.pid))
-}
-
 /// Who is in a folder right now, or below it: the [`Unit::label`] of an agent,
 /// an editor or a shell, in this order. A fresh look, for right before acting.
 ///
@@ -516,14 +509,6 @@ pub fn somebody_in(folder: &Path, known_already: &[ProcId]) -> Option<String> {
     };
     let who = of(Kind::Agent).or_else(|| of(Kind::Editor)).or_else(|| of(Kind::Shell))?;
     Some(known(who.lead).class.label.to_string())
-}
-
-/// What runs in this folder or below it, right now.
-pub fn units_in(path: &Path) -> Vec<Unit> {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let (mut units, _) = Sampler::new().sample();
-    units.retain(|u| u.cwd.as_deref().is_some_and(|c| c.starts_with(&path)));
-    units
 }
 
 /// Processes that `members` have started and that belong with them, but are not
@@ -618,8 +603,6 @@ mod tests {
         assert_eq!(unit.memory, unit.members.iter().map(|m| m.memory).sum::<u64>());
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as Epoch;
         assert!((now - 15..=now + 1).contains(&unit.started), "{} at {now}", unit.started);
-        assert!(units_in(&stage.dir).iter().any(|u| u.root == id));
-        assert!(units_in(&stage.folder("other")).is_empty());
         assert!(is_alive(id) && !is_alive(ProcId { start: id.start + 1, ..id }));
     }
 
@@ -765,7 +748,6 @@ time.sleep(100)\"";
             for member in unit.members.iter().filter(|m| own.contains(&m.id.pid)) {
                 assert!(unit.is_somebody() && member.id.pid != me, "{unit:?}");
             }
-            assert_eq!(started_us(unit), unit.members.iter().any(|m| own.contains(&m.id.pid)));
         }
         assert!(machine.mem_total > machine.mem_used && machine.mem_used > 0);
     }

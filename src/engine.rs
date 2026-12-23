@@ -475,10 +475,14 @@ impl Shared {
             }
         }
         if !is_over() {
-            let mut state = self.lock();
-            state.looked = true;
-            state.tell(Update::Looked);
-            self.changed.notify_all();
+            let ids: Vec<PathBuf> = {
+                let mut state = self.lock();
+                state.looked = true;
+                state.tell(Update::Looked);
+                self.changed.notify_all();
+                state.repos.keys().cloned().collect()
+            };
+            self.eyes.remember(&ids);
         }
     }
 
@@ -756,6 +760,8 @@ trait Eyes: Send + Sync {
     fn sampler(&self) -> Sample;
     fn free_space(&self, path: &Path, machine: &mut Machine);
     fn discover(&self, scope: &Scope, hints: &[PathBuf], found: &mut dyn FnMut(PathBuf));
+    /// Repos to find right away next time.
+    fn remember(&self, _ids: &[PathBuf]) {}
     fn inspect(&self, id: &Path, now: Epoch) -> Option<(Repo, Vec<Worktree>)>;
     fn measure(&self, checkout: &Path, nested: &[PathBuf]) -> Disk;
     fn run(&self, plan: &Plan, send: &mut dyn FnMut(Update));
@@ -773,6 +779,9 @@ impl Eyes for ThisMachine {
     }
     fn discover(&self, scope: &Scope, hints: &[PathBuf], found: &mut dyn FnMut(PathBuf)) {
         scan::repos::discover(scope, hints, found)
+    }
+    fn remember(&self, ids: &[PathBuf]) {
+        scan::repos::remember(ids)
     }
     fn inspect(&self, id: &Path, now: Epoch) -> Option<(Repo, Vec<Worktree>)> {
         scan::git::inspect(id, now)

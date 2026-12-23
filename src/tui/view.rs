@@ -102,7 +102,6 @@ struct Canvas<'a> {
 impl Canvas<'_> {
     fn tone(&self, tone: Tone) -> Style {
         match tone {
-            Tone::Text => self.t.text,
             Tone::Soft => self.t.soft,
             Tone::Faint => self.t.faint,
             Tone::Amber => self.t.amber,

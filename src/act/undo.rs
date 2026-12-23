@@ -33,7 +33,6 @@ pub struct Keeping {
 #[derive(Clone, Debug)]
 pub struct Last {
     pub names: Vec<String>,
-    pub when: Epoch,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -102,10 +101,6 @@ const SETUP: [&str; 2] = ["config.worktree", "info/sparse-checkout"];
 
 impl Keeping {
     /// Start a new batch.
-    pub fn begin() -> Result<Self, String> {
-        Keeping::begin_in(&state_dir()?)
-    }
-
     pub(super) fn begin_in(root: &Path) -> Result<Self, String> {
         Keeping::start(root).map_err(|e| format!("nothing can be kept in {}: {e}", root.display()))
     }
@@ -647,7 +642,7 @@ pub(super) fn last_in(root: &Path) -> Option<Last> {
     batches(root).iter().find_map(|dir| {
         let record = Record::read(dir).ok()?;
         let names: Vec<String> = record.open(dir).map(|k| k.name.clone()).collect();
-        (!names.is_empty()).then_some(Last { names, when: record.when })
+        (!names.is_empty()).then_some(Last { names })
     })
 }
 

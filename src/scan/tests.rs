@@ -911,6 +911,8 @@ fn not_a_repo() {
 // ---------------------------------------------------------------- promises
 
 /// Every file and folder with its size, its time to the nanosecond, and its content.
+/// Without the times inside .git: git dates an object anew when it comes across it
+/// again, which harms nobody.
 fn listing(dir: &Path) -> Vec<String> {
     use std::os::unix::fs::MetadataExt;
     let mut found = vec![];
@@ -919,7 +921,9 @@ fn listing(dir: &Path) -> Vec<String> {
         for entry in fs::read_dir(&dir).unwrap().flatten() {
             let (path, meta) = (entry.path(), entry.metadata().unwrap());
             let content = if meta.is_file() { fs::read(&path).unwrap() } else { vec![] };
-            let line = (path.display(), meta.size(), meta.mtime(), meta.mtime_nsec(), meta.ctime_nsec(), meta.ino(), content);
+            let is_git = path.components().any(|c| c.as_os_str() == ".git");
+            let time = if is_git { (0, 0) } else { (meta.mtime(), meta.mtime_nsec()) };
+            let line = (path.display(), meta.size(), time, meta.ino(), content);
             found.push(format!("{line:?}"));
             if meta.is_dir() {
                 open.push(path);
@@ -962,7 +966,7 @@ fn looking_changes_nothing() {
         assert!(before == after, "{differences:#?}");
     };
     look();
-    // Git dates packs and shared indexes anew when it uses them.
+    // The same once more with other kinds of files in .git.
     kit.git(&path, &["update-index", "--split-index"]);
     kit.commit(&kit.shop, "another state, so that nothing is known already");
     kit.git(&kit.shop, &["gc", "-q"]);

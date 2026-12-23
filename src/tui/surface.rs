@@ -70,10 +70,6 @@ impl Surface {
         Surface { cols, rows, cells: vec![Cell::default(); cols * rows] }
     }
 
-    pub fn clear(&mut self) {
-        self.cells.fill(Cell::default());
-    }
-
     pub fn get(&self, x: usize, y: usize) -> Option<&Cell> {
         (x < self.cols && y < self.rows).then(|| &self.cells[y * self.cols + x])
     }
@@ -150,7 +146,8 @@ impl Surface {
         }
     }
 
-    /// The text of a row, for tests.
+    /// The text of a row.
+    #[cfg(test)]
     pub fn row_text(&self, y: usize) -> String {
         (0..self.cols)
             .filter_map(|x| self.get(x, y).map(|c| c.ch))
