@@ -155,6 +155,10 @@ fn base(path: &str) -> String {
 /// front is what people call the program. Without that, each name in the line
 /// is the one people use.
 fn find(table: &'static str, name: &str) -> Option<&'static str> {
+    // Most names are in no table, and to see that is much quicker this way.
+    if !table.contains(name) {
+        return None;
+    }
     table.lines().find_map(|line| match line.split_once(": ") {
         Some((label, names)) => names.split(' ').any(|n| n == name).then(|| label.trim_start()),
         None => line.split_whitespace().find(|n| *n == name),
