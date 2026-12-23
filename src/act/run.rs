@@ -111,8 +111,9 @@ impl Run<'_> {
         }
         self.keeping()?.branches(repo, branches)?;
         let done = self.stop_all(step).and_then(|()| git::delete_branches(&repo.id, branches));
-        if done.is_err() {
-            self.keeping()?.forget_last();
+        match done {
+            Ok(()) => self.keeping()?.removed_last(),
+            Err(_) => self.keeping()?.forget_last(),
         }
         done
     }
@@ -219,8 +220,9 @@ impl Removal<'_> {
         let keeping = run.keeping()?;
         keeping.worktree(self.repo, &now, self.branch)?;
         let done = self.stop_and_take_away(run);
-        if done.is_err() {
-            run.keeping()?.forget_last();
+        match done {
+            Ok(_) => run.keeping()?.removed_last(),
+            Err(_) => run.keeping()?.forget_last(),
         }
         done
     }
@@ -283,8 +285,11 @@ impl Removal<'_> {
         if now.head != known.head {
             return Err("its last commit is a new one since you looked".into());
         }
-        if now.pinned.is_some() && known.pinned.is_none() {
-            return Err("it was pinned since you looked".into());
+        if now.pinned.is_some() && now.pinned != known.pinned {
+            return Err(match now.locked_by() {
+                Some(_) => "an agent has locked it since you looked".into(),
+                None => "it was pinned since you looked".into(),
+            });
         }
         let before: HashSet<&str> = known.changes.iter().map(|c| c.path.as_str()).collect();
         let new = now.changes.iter().filter(|c| !before.contains(c.path.as_str())).count()

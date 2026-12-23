@@ -479,6 +479,28 @@ fn a_main_checkout_is_never_removed() {
     assert!(plan_of(&world, &[at("/base")]).steps.is_empty());
 }
 
+/// A deleted folder below a main checkout was a worktree. What still runs there
+/// is not in the row of the main checkout.
+#[test]
+fn a_main_checkout_does_not_answer_for_worktrees_that_are_gone() {
+    let mut world = pretend(&[]);
+    world.worktrees[0].disk = Some(Disk { total: 100, builds: vec![build("/shop/target")] });
+    let mut orphan = unit(1, "vite", Kind::Server, Path::new("/shop/.claude/worktrees/old"));
+    orphan.cwd_gone = true;
+    world.units = vec![orphan, unit(2, "next", Kind::Server, Path::new("/shop/web"))];
+    let plan = plan_of(&world, &[at("/shop")]);
+    assert_eq!(plan.steps[0].stops.iter().map(|s| s.root.pid).collect::<Vec<_>>(), [2]);
+    assert_eq!(plan.steps[0].memory, 10);
+
+    let row = Key::Unit(ProcId { pid: 1, start: 1 });
+    let plan = plan_of(&world, &[at("/shop"), row.clone()]);
+    assert_eq!((plan.steps[1].key.clone(), plan.steps[1].stops[0].root.pid), (row, 1));
+
+    // Nor does it need the build folders.
+    world.units.pop();
+    assert_eq!(plan::trim(&world, Path::new("/shop")).steps.len(), 1);
+}
+
 #[test]
 fn build_folders_that_are_in_use_stay() {
     let mut world = pretend(&[]);
@@ -1117,6 +1139,33 @@ fn a_new_pin_stops_the_step() {
     meanwhile("it was pinned since you looked", |lab, w| pin(&lab.main, w, true).unwrap());
 }
 
+/// Claude Code locks the worktrees its agents are in, and may leave the lock.
+#[test]
+fn a_lock_of_an_agent_is_not_a_pin() {
+    let lab = Lab::new();
+    let w = lab.worktree("w");
+    let lock = |pid: u32| {
+        let _ = try_git(&lab.main, &["worktree", "unlock", w.to_str().unwrap()]);
+        lab.git(&["worktree", "lock", "--reason", &format!("claude agent a1 (pid {pid})"), w.to_str().unwrap()]);
+    };
+    lock(1);
+    // The agent runs in the main checkout.
+    let mut world = lab.world();
+    world.units = vec![unit(1, "claude", Kind::Agent, &lab.main)];
+    let plan = lab.plan(&world, &[Key::Worktree(w.clone())]);
+    assert!(plan.steps[0].stops.is_empty());
+    assert_eq!(plan.steps[0].somebody, [(ProcId { pid: 1, start: 1 }, "claude".into())]);
+
+    let before = state(&w);
+    lock(2);
+    let results = lab.run(&plan);
+    assert_left_alone(&lab, &w, &before, &results, "an agent has locked it since you looked");
+
+    lab.clear(&[&w]);
+    lab.restore();
+    assert_eq!(inspect(&lab.repo(), &w).unwrap().pinned, None);
+}
+
 #[test]
 fn a_branch_used_somewhere_else_stops_the_step() {
     meanwhile("the branch wip/w is in use in", |lab, _| {
@@ -1487,6 +1536,146 @@ fn a_crash_before_removing_leaves_everything_as_it_was() {
 // ------------------------------------------------------------------- branches
 
 /// The row counts and names them. What is deleted is exactly that.
+/// Whatever is offered comes back, and nothing else does.
+fn assert_offers(lab: &Lab, names: &[&str]) {
+    let offered = last_in(&lab.undo).map(|l| l.names).unwrap_or_default();
+    assert_eq!(offered, names);
+    match restore_in(&lab.undo) {
+        Ok(restored) => assert_eq!((restored.names, restored.problems), (offered, vec![])),
+        Err(why) => assert_eq!((names.len(), why.as_str()), (0, "There is nothing to bring back.")),
+    }
+}
+
+#[test]
+fn after_a_crash_undo_offers_what_was_removed() {
+    let lab = Lab::new();
+    let (a, b) = (lab.worktree("a"), lab.worktree("b"));
+    write(&a.join("new"), "x");
+    write(&b.join("new"), "x");
+    let (state_a, state_b) = (state(&a), state(&b));
+    let mut world = lab.world();
+    world.units = vec![unit(1, "vite", Kind::Server, &b)];
+    let plan = lab.plan(&world, &[Key::Worktree(a.clone()), Key::Worktree(b.clone())]);
+    let crash = || lab.run_with(&plan, &|_, _| None, &|_| panic!("crash, on purpose"));
+    std::panic::catch_unwind(AssertUnwindSafe(crash)).unwrap_err();
+    assert!(!a.exists() && b.exists());
+
+    assert_offers(&lab, &["a"]);
+    assert_same(&state(&a), &state_a);
+    assert_same(&state(&b), &state_b);
+    assert_offers(&lab, &[]);
+    lab.assert_no_traces();
+}
+
+/// What was not removed is not brought back a second time, even if it is not as
+/// it was any more.
+#[test]
+fn work_goes_on_after_a_crash() {
+    let lab = Lab::new();
+    let (a, b) = (lab.worktree("a"), lab.worktree("b"));
+    lab.clear(&[&a]);
+    let mut world = lab.world();
+    world.units = vec![unit(1, "vite", Kind::Server, &b)];
+    let plan = lab.plan(&world, &[Key::Worktree(b.clone())]);
+    let crash = || lab.run_with(&plan, &|_, _| None, &|_| panic!("crash, on purpose"));
+    std::panic::catch_unwind(AssertUnwindSafe(crash)).unwrap_err();
+    commit(&b, "more");
+    write(&b.join("new"), "x");
+    let before = state(&b);
+
+    assert_offers(&lab, &["a"]);
+    assert_same(&state(&b), &before);
+    assert_eq!(entries(b.parent().unwrap()).iter().filter(|n| n.starts_with('b')).count(), 1);
+    assert_offers(&lab, &[]);
+}
+
+/// The end can come between any two of the things that removing a worktree takes.
+#[test]
+fn a_crash_while_removing_can_be_undone() {
+    for done in 0..=3 {
+        let lab = Lab::new();
+        let w = lab.worktree("w");
+        write(&w.join("new"), "x");
+        let (before, sha) = (state(&w), lab.sha("wip/w").unwrap());
+        let repo = lab.repo();
+        let mut keeping = Keeping::begin_in(&lab.undo).unwrap();
+        keeping.worktree(&repo, &inspect(&repo, &w).unwrap(), Some("wip/w")).unwrap();
+        if done > 0 {
+            fs::rename(&w, keeping.trash().unwrap()).unwrap();
+        }
+        if done > 1 {
+            super::git::delete_branches(&repo.id, &[("wip/w".into(), sha.clone())]).unwrap();
+        }
+        if done > 2 {
+            undo::forget_worktree(&repo.id, &w).unwrap();
+        }
+        drop(keeping);
+
+        assert_offers(&lab, if done > 0 { &["w"] } else { &[] });
+        assert_same(&state(&w), &before);
+        assert_eq!(lab.sha("wip/w"), Some(sha));
+        assert_offers(&lab, &[]);
+    }
+}
+
+#[test]
+fn a_crash_before_deleting_branches_offers_nothing() {
+    let lab = Lab::new();
+    lab.git(&["branch", "one"]);
+    lab.git(&["branch", "two"]);
+    let sha = lab.sha("one").unwrap();
+    let branches = [("one".to_owned(), sha.clone()), ("two".to_owned(), sha.clone())];
+    let keep = || Keeping::begin_in(&lab.undo).unwrap().branches(&lab.repo(), &branches).unwrap();
+    keep();
+    commit(&lab.main, "more");
+    lab.git(&["branch", "-f", "two"]);
+    let moved = lab.sha("two");
+    assert_offers(&lab, &[]);
+    assert_eq!((lab.sha("one"), lab.sha("two"), lab.sha("two-restored")), (Some(sha.clone()), moved, None));
+
+    // Git deletes them together, but not at the same moment.
+    lab.git(&["branch", "-f", "two", &sha]);
+    keep();
+    lab.git(&["branch", "-D", "one"]);
+    assert_offers(&lab, &["2 branches of shop"]);
+    assert_eq!((lab.sha("one"), lab.sha("two")), (Some(sha.clone()), Some(sha)));
+}
+
+/// Cleaning up takes the folder away that shows how far the run got.
+#[test]
+fn what_a_crash_left_is_offered_after_cleaning_up_too() {
+    let lab = Lab::new();
+    let (w, v) = (lab.worktree("w"), lab.worktree("v"));
+    write(&w.join("new"), "x");
+    let repo = lab.repo();
+    let mut keeping = Keeping::begin_in(&lab.undo).unwrap();
+    keeping.worktree(&repo, &inspect(&repo, &w).unwrap(), Some("wip/w")).unwrap();
+    fs::rename(&w, keeping.trash().unwrap()).unwrap();
+    drop(keeping);
+    undo::forget_worktree(&repo.id, &w).unwrap();
+    lab.git(&["worktree", "add", "-q", w.to_str().unwrap(), "wip/w"]);
+    lab.clear(&[&v]);
+    lab.assert_no_trash();
+    assert_offers(&lab, &["v"]);
+    assert_eq!(last_in(&lab.undo).unwrap().names, ["w"]);
+    lab.restore();
+    assert!(w.with_file_name("w-restored").join("new").exists());
+}
+
+/// An agent likes to use the same name again.
+#[test]
+fn a_new_worktree_in_the_old_place_does_not_hide_what_was_cleared() {
+    let lab = Lab::new();
+    let w = lab.worktree("w");
+    write(&w.join("new"), "x");
+    lab.clear(&[&w]);
+    lab.worktree("w");
+    assert_eq!(last_in(&lab.undo).unwrap().names, ["w"]);
+    let restored = lab.restore();
+    assert_eq!((restored.names, restored.problems.len()), (vec!["w".to_owned()], 2));
+    assert!(w.with_file_name("w-restored").join("new").exists() && !w.join("new").exists());
+}
+
 #[test]
 fn only_the_branches_of_the_row_are_deleted() {
     let old = |name: &str, landed: Landed, days: i64| Branch {
