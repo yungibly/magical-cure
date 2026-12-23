@@ -28,9 +28,10 @@ pub struct Theme {
 }
 
 const ROSE_DARK: Rgb = (226, 139, 160);
-const ROSE_LIGHT: Rgb = (170, 58, 92);
-/// The nearest of 256 colours would be salmon. These are what the heart uses.
-const ROSE_256: [Rgb; 2] = [(255, 135, 175), (215, 95, 135)];
+const ROSE_LIGHT: Rgb = (188, 58, 102);
+/// The nearest of 256 colours would be salmon. The first is what the heart uses,
+/// the second a darker one of the same kind: keys have to be readable on white.
+const ROSE_256: [Rgb; 2] = [(255, 135, 175), (175, 0, 95)];
 const AMBER_DARK: Rgb = (214, 170, 104);
 const AMBER_LIGHT: Rgb = (142, 88, 8);
 
@@ -68,9 +69,8 @@ impl Theme {
                 // A little of the rose in the row under the cursor; just enough
                 // to be a different surface.
                 let row = snap(blend(blend(ground, fg, 0.075), rose, 0.05), depth);
-                // The row under the cursor is the hardest place to read on.
                 let ink = |c: Rgb, least: f32| {
-                    let c = readable(c, row, least, depth);
+                    let c = readable(c, ground, row, least, depth);
                     Style::fg(Ink::Rgb(c.0, c.1, c.2))
                 };
                 Theme {
@@ -92,12 +92,13 @@ pub fn blend(a: Rgb, b: Rgb, t: f32) -> Rgb {
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
-/// `c`, moved away from `ground` until its contrast is at least `least`.
-fn readable(c: Rgb, ground: Rgb, least: f32, depth: Depth) -> Rgb {
+/// `c`, moved away from `ground` until its contrast is at least `least`, and
+/// nearly that on the row under the cursor.
+fn readable(c: Rgb, ground: Rgb, row: Rgb, least: f32, depth: Depth) -> Rgb {
     let far = if luminance(ground) > 0.4 { (0, 0, 0) } else { (255, 255, 255) };
     (0..=20)
         .map(|i| snap(blend(c, far, i as f32 / 20.0), depth))
-        .find(|&c| contrast(c, ground) >= least)
+        .find(|&c| contrast(c, ground) >= least && contrast(c, row) >= least * 0.9)
         .unwrap_or(far)
 }
 
@@ -176,9 +177,8 @@ mod tests {
     fn check(t: &Theme, ground: Rgb) {
         for (style, least) in [(t.soft, 4.5), (t.rose, 4.5), (t.amber, 4.5), (t.faint, 3.0)] {
             let c = snap(rgb(style.fg), t.depth);
-            for under in [ground, rgb(t.row)] {
-                assert!(contrast(c, under) >= least, "{c:?} on {under:?}: {}", contrast(c, under));
-            }
+            assert!(contrast(c, ground) >= least, "{c:?} on {ground:?}: {}", contrast(c, ground));
+            assert!(contrast(c, rgb(t.row)) >= least * 0.9, "{c:?} on the row: {}", contrast(c, rgb(t.row)));
         }
     }
 
