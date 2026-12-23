@@ -106,7 +106,7 @@ pub fn is_same_in(main: Option<&Path>, root: &Path, path: &Path) -> bool {
         (Ok(a), Ok(b)) if a.is_file() && b.is_file() && a.len() == b.len() => {
             (a.dev(), a.ino()) == (b.dev(), b.ino())
                 || match a.len() <= COMPARED {
-                    true => same_content(&ours, &theirs),
+                    true => matches!((fs::read(&ours), fs::read(&theirs)), (Ok(a), Ok(b)) if a == b),
                     // A copy that kept its date. Otherwise assume the worst.
                     false => (a.mtime(), a.mtime_nsec()) == (b.mtime(), b.mtime_nsec()),
                 }
@@ -210,11 +210,4 @@ fn is_compiled(full: &Path) -> bool {
 
 fn is_one_of(name: &std::ffi::OsStr, list: &[&str]) -> bool {
     list.iter().any(|l| name == *l)
-}
-
-fn same_content(a: &Path, b: &Path) -> bool {
-    match (fs::read(a), fs::read(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
 }

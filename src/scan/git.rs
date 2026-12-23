@@ -522,17 +522,14 @@ fn read_refs(git: &Git) -> Answer<Refs> {
 }
 
 impl Refs {
-    fn has(&self, branch: &str) -> bool {
-        self.heads.iter().any(|(name, ..)| name == branch)
-    }
-
     /// The branch that finished work ends up in.
     fn base(&self, id: &Path) -> String {
         if let Some(name) = self.defaults.get("origin").or_else(|| self.defaults.values().min()) {
             return name.clone();
         }
+        let here = |name: &str| self.heads.iter().any(|(head, ..)| head == name);
         let at_remote = |name: &str| self.remotes.keys().any(|r| r.ends_with(&format!("/{name}")));
-        if let Some(name) = USUAL_BASES.iter().find(|b| self.has(b)).or(USUAL_BASES.iter().find(|b| at_remote(b))) {
+        if let Some(name) = USUAL_BASES.iter().find(|b| here(b)).or(USUAL_BASES.iter().find(|b| at_remote(b))) {
             return name.to_string();
         }
         // An unusual name. Then it is what the main checkout is on.

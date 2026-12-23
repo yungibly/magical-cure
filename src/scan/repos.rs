@@ -146,8 +146,7 @@ impl Places {
             }
         }
         all.truncate(MEMORY);
-        let same: HashSet<&PathBuf> = before.iter().collect();
-        if all.len() == before.len() && all.iter().all(|id| same.contains(*id)) {
+        if all.iter().all(|id| before.contains(id)) {
             return Ok(());
         }
         fs::create_dir_all(&self.state)?;
