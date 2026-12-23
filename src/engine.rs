@@ -463,6 +463,8 @@ impl Shared {
             state.quit || state.passes != number
         };
         let mut found = HashSet::new();
+        // Whose branches take longer to judge must not keep the others waiting.
+        let unfinished = Mutex::new(vec![]);
         let (send, queue) = channel::<PathBuf>();
         let queue = Mutex::new(queue);
         thread::scope(|scope| {
@@ -470,8 +472,8 @@ impl Shared {
                 scope.spawn(|| loop {
                     let next = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
                     let Ok(id) = next else { return };
-                    if !is_over() {
-                        self.read(&id, false);
+                    if !is_over() && self.read_once(&id, false).is_some_and(|unknown| unknown > 0) {
+                        unfinished.lock().unwrap_or_else(PoisonError::into_inner).push(id);
                     }
                 });
             }
@@ -486,7 +488,7 @@ impl Shared {
         // because of a program that has ended.
         let missing: Vec<PathBuf> =
             self.lock().repos.keys().filter(|id| !found.contains(*id)).cloned().collect();
-        for id in missing {
+        for id in unfinished.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().chain(missing) {
             if !is_over() {
                 self.read(&id, false);
             }

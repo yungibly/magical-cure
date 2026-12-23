@@ -371,8 +371,8 @@ fn quitting_waits_for_the_step_but_not_for_the_plan() {
     let mut both = remove(&worktree("a"));
     both.steps.extend(remove(&worktree("b")).steps);
     engine.start(both);
-    engine.start(remove(&main_checkout("shop")));
     gate.wait_for_somebody();
+    engine.start(remove(&main_checkout("shop")));
     let quitting = thread::spawn(move || drop(engine));
     thread::sleep(MOMENT * 2);
     assert!(!quitting.is_finished());
