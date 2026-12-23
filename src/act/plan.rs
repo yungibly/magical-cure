@@ -63,10 +63,10 @@ pub fn clear(world: &World, items: &[&Item], choices: Choices) -> Plan {
 pub fn trim(world: &World, checkout: &Path) -> Plan {
     let mut plan = Plan::default();
     let Some(w) = world.worktree(checkout) else { return plan };
-    let key = Key::Builds(w.path.clone());
-    match builds(world, w, &key, &w.name) {
+    let (key, name) = (Key::Builds(w.path.clone()), triage::name(world, w));
+    match builds(world, w, &key, &name) {
         Ok(step) => plan.steps.push(step),
-        Err(why) => plan.stays.push(Stays { key, name: w.name.clone(), why }),
+        Err(why) => plan.stays.push(Stays { key, name, why }),
     }
     plan
 }
@@ -152,14 +152,14 @@ impl Making<'_> {
             return Ok(());
         }
         if let Some(operation) = &w.midway {
-            return Err(format!("git is in the middle of a {operation} there"));
+            return Err(format!("git is {} there", triage::in_the_middle(operation)));
         }
         let asked = |path: &Path| self.items.iter().any(|i| i.key == Key::Worktree(path.to_owned()));
         let inside = self.world.worktrees.iter().find(|other| {
             other.exists && other.path != w.path && other.path.starts_with(&w.path) && !asked(&other.path)
         });
         match inside {
-            Some(other) => Err(format!("the worktree {} is inside it", other.name)),
+            Some(other) => Err(format!("the worktree {} is inside it", triage::name(self.world, other))),
             None => Ok(()),
         }
     }
@@ -216,7 +216,7 @@ fn builds(world: &World, w: &Worktree, key: &Key, name: &str) -> Result<Step, St
     let here = world.units.iter().filter(|u| triage::home(world, u).is_some_and(|home| home.path == w.path));
     let needs_them = |u: &&Unit| matches!(u.kind, Kind::Server | Kind::Build | Kind::Test);
     if let Some(unit) = here.clone().find(needs_them) {
-        return Err(format!("{} is running on them", unit.title()));
+        return Err(format!("{} is using its build files", unit.title()));
     }
     Ok(Step {
         key: key.clone(),

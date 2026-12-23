@@ -209,7 +209,8 @@ fn worktrees() {
             "can go: never used",
         ),
         // Pinned.
-        (about(|w| w.pinned = Some("".into()), vec![]), "kept: pinned"),
+        (about(|w| w.pinned = Some("".into()), vec![]), "kept: merged"),
+        (about(|w| (w.pinned, w.landed) = (Some("".into()), Landed::Open { ahead: 2 }), vec![]), "kept: !2 commits"),
         (about(|w| w.pinned = Some("demo for friday\n".into()), vec![]), "kept: demo for friday"),
         (
             about(|w| (w.pinned, w.changes) = (Some("demo".into()), changes(1)), vec![]),
@@ -583,22 +584,14 @@ fn branches() {
     };
     let cases: Vec<(Vec<Branch>, Option<&str>)> = vec![
         (vec![], None),
-        (vec![branch("a", Landed::Merged, 2)], Some("1 merged branch | can go: a")),
+        (vec![branch("a", Landed::Merged, 2)], Some("1 branch | can go: a, merged")),
         (
             vec![branch("a", Landed::Merged, 3), branch("b", Landed::Squashed, 2)],
-            Some("2 merged branches | can go: b, a"),
+            Some("2 branches | can go: merged"),
         ),
         (
-            vec![
-                branch("a", Landed::Merged, 3),
-                branch("b", Landed::Merged, 2),
-                branch("c", Landed::Merged, 5),
-            ],
-            Some("3 merged branches | can go: b, a, …"),
-        ),
-        (
-            vec![branch(&"a".repeat(30), Landed::Merged, 2), branch(&"b".repeat(30), Landed::Merged, 2)],
-            Some("2 merged branches | can go: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, …"),
+            vec![branch("a", Landed::Squashed, 3), branch("b", Landed::Squashed, 2)],
+            Some("2 branches | can go: squash-merged"),
         ),
         // Not worth a word, or a doubt.
         (
@@ -641,6 +634,11 @@ fn names_tell_rows_apart() {
         items(world, &Policy::default()).into_iter().map(|i| i.name).collect()
     };
     assert_eq!(names(&world), ["b2/shop", "fix-cart", "x"]);
+    // The repo stands next to it. But two rows must not have the same name.
+    let mut beside = self::world(vec![worktree("shop-refunds"), worktree("shop-x"), worktree("x"), worktree("shop-2")], vec![]);
+    assert_eq!(names(&beside), ["refunds", "shop-2", "shop-x", "x"]);
+    beside.worktrees.retain(|w| w.name != "x");
+    assert_eq!(names(&beside), ["refunds", "shop-2", "x"]);
     // Two repos with the same name.
     let mut other = repo("shop");
     (other.id, other.main) = ("/old/shop/.git".into(), "/old/shop".into());

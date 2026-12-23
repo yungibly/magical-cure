@@ -514,7 +514,7 @@ fn build_folders_that_are_in_use_stay() {
     world.units.push(unit(2, "storybook", Kind::Server, Path::new("/shop/web")));
     let plan = plan::trim(&world, Path::new("/shop"));
     assert!(plan.steps.is_empty());
-    assert_eq!(plan.stays[0].why, "storybook :5173 is running on them");
+    assert_eq!(plan.stays[0].why, "storybook :5173 is using its build files");
 }
 
 #[test]
@@ -1707,8 +1707,7 @@ fn only_the_branches_of_the_row_are_deleted() {
     let What::DeleteBranches { branches, .. } = &plan.steps[0].what else { panic!("{plan:?}") };
     let names: Vec<&str> = branches.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["fix-cart", "search"]);
-    assert_eq!(row.name, format!("{} merged branches", names.len()));
-    assert!(row.reason.contains("fix-cart"), "{}", row.reason);
+    assert_eq!(row.name, format!("{} branches", names.len()));
     assert_eq!(plan.headline(), "Delete 2 merged branches?");
 }
 

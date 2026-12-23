@@ -136,6 +136,12 @@ pub struct App {
     pub help: bool,
     notice: Option<Notice>,
     pub run: Option<Run>,
+    /// Said yes to while another one was being carried out.
+    queue: VecDeque<Plan>,
+    /// What came of the last plan: is there something to bring back, and was
+    /// something stopped that does not come back?
+    cleared_here: bool,
+    stopped_here: bool,
     pub failures: BTreeMap<Key, String>,
     /// Cleared rows that are turning into light.
     leaving: Vec<Key>,
@@ -202,6 +208,9 @@ impl App {
             help: false,
             notice: None,
             run: None,
+            queue: VecDeque::new(),
+            cleared_here: false,
+            stopped_here: false,
             failures: BTreeMap::new(),
             leaving: Vec::new(),
             last_start: 0.0,
@@ -232,7 +241,7 @@ impl App {
         } else if self.looking_again {
             "Looking again…".into()
         } else if self.view == View::Running && self.sheet.is_none() {
-            words::running_sentence(&self.rows, &self.world)
+            words::running_sentence(&self.programs(), &self.world)
         } else {
             triage::sentence(&self.world, &self.still_here())
         };
@@ -259,7 +268,20 @@ impl App {
                 is_about(&step.key, key) || matches!(key, Key::Unit(id) if step.stops.iter().any(|s| s.root == *id))
             })
         });
-        asked || self.run.as_ref().is_some_and(|r| r.waiting.iter().any(|k| is_about(k, key)))
+        asked || self.is_under_way(key)
+    }
+
+    /// Is somebody about to do something with it, or asked whether to? A mark on
+    /// what a question is not about says nothing while it is open.
+    pub fn is_lit(&self, key: &Key) -> bool {
+        self.is_chosen(key) || self.sheet.is_none() && self.marks.contains(key)
+    }
+
+    /// Is it waiting for its turn?
+    fn is_under_way(&self, key: &Key) -> bool {
+        let queued = || self.queue.iter().flat_map(|p| &p.steps).map(|s| &s.key);
+        let run = || self.run.iter().flat_map(|r| r.waiting.iter().chain(&r.now));
+        run().chain(queued()).any(|k| is_about(k, key))
     }
 
     /// Why it could not be cleared.
@@ -285,7 +307,7 @@ impl App {
     }
 
     fn swept(&self) -> Vec<Key> {
-        self.rows.iter().filter(|i| i.group == Group::CanGo && !self.is_leaving(&i.key)).map(|i| i.key.clone()).collect()
+        self.rows.iter().filter(|i| i.group == Group::CanGo && !self.is_leaving(&i.key) && !self.is_under_way(&i.key)).map(|i| i.key.clone()).collect()
     }
 
     /// The checkout the cursor is in or on.
@@ -318,6 +340,17 @@ impl App {
                 .checkout()
                 .and_then(|p| self.world.worktree(&p).and_then(|w| w.disk.as_ref()).map(|d| !d.builds.is_empty()))
                 .unwrap_or(false)
+    }
+
+    /// Does clearing it do no more than stop what runs in it?
+    pub fn only_stops(&self, key: &Key) -> bool {
+        match key {
+            Key::Unit(_) => true,
+            Key::Worktree(p) => self.world.worktree(p).is_some_and(|w| {
+                w.is_main && w.disk.as_ref().is_some_and(|d| d.builds.is_empty())
+            }),
+            _ => false,
+        }
     }
 
     /// When the screen needs to be drawn again although nothing happens, in
@@ -473,8 +506,9 @@ impl App {
                 self.magic.finish(area, self.time);
             }
         }
-        let undoable = |o: &Outcome| o.result.as_ref().is_ok_and(|f| f.undoable);
-        let hint = if run.outcomes.iter().any(undoable) { " u undoes it." } else { "" };
+        self.cleared_here = run.outcomes.iter().any(|o| o.result.as_ref().is_ok_and(|f| f.undoable));
+        self.stopped_here = run.plan.steps.iter().any(|s| !s.stops.is_empty());
+        let hint = if self.cleared_here { " u undoes it." } else { "" };
         let text = words::result(&run.plan, &run.outcomes) + hint;
         self.say(text, if failed > 0 { f64::INFINITY } else { NOTICE });
         self.refresh();
@@ -483,14 +517,22 @@ impl App {
     fn undone(&mut self, result: Result<Restored, String>) {
         // What came back may be what was just cleared.
         self.gone.clear();
+        self.cleared_here = false;
         match result {
             Ok(r) => {
                 let long = if r.problems.is_empty() { NOTICE } else { f64::INFINITY };
-                self.say(words::back_again(&r), long);
+                let but = if self.stopped_here && r.problems.is_empty() { " What was running stays off." } else { "" };
+                self.say(words::back_again(&r) + but, long);
             }
             Err(why) => self.say(format!("Nothing came back: {}.", why.trim_end_matches('.')), f64::INFINITY),
         }
         self.refresh();
+    }
+
+    /// `u` always works. The line of keys only has it when it is about something
+    /// that has just happened.
+    pub fn can_undo(&self) -> bool {
+        self.cleared_here && self.run.is_none() && self.undoable.as_ref().is_some_and(|u| !u.is_empty())
     }
 
     pub fn say(&mut self, text: impl Into<String>, seconds: f64) {
@@ -689,6 +731,15 @@ impl App {
         above.or_else(|| self.lines.iter().position(on)).unwrap_or(at)
     }
 
+    /// The lines from the first to the last thing that is asked about. None if one
+    /// of them has no row here.
+    pub fn asked_about(&self) -> Option<std::ops::Range<usize>> {
+        let plan = &self.sheet.as_ref()?.plan;
+        let line = |s: &Step| self.lines.iter().position(|l| matches!(l, Line::Row(i) if is_about(&s.key, &self.rows[*i].key)));
+        let lines: Vec<usize> = plan.steps.iter().map(line).collect::<Option<_>>()?;
+        Some(*lines.iter().min()?..lines.iter().max()? + 1)
+    }
+
     /// The lines `[top, top + height - 1)` are shown below the title line.
     fn scroll_to_spot(&mut self) {
         let height = view::list_height(self).saturating_sub(1).max(1);
@@ -715,6 +766,9 @@ impl App {
         let height = view::list_height(self).saturating_sub(1).max(1);
         let line = self.anchor();
         self.top = self.top.clamp((line + 1).saturating_sub(height), line);
+        if let Some(lines) = self.asked_about().filter(|l| l.len() <= height) {
+            self.top = self.top.clamp(lines.end.saturating_sub(height), lines.start);
+        }
         self.clamp_top(height);
     }
 
@@ -901,7 +955,7 @@ impl App {
         let Key::Worktree(p) = &item.key else { return false };
         let kept = self.world.worktree(p).is_some_and(|w| w.pin().is_some());
         if kept {
-            self.say(format!("{} is kept. p lets it go again.", item.name), NOTICE);
+            self.say(format!("{} is kept. p changes that.", item.name), NOTICE);
         }
         kept
     }
@@ -928,14 +982,15 @@ impl App {
         }
         let keys = self.swept();
         if keys.is_empty() {
-            self.say("Nothing can go right now.", NOTICE);
+            self.say(if self.run.is_some() { "All of it is on its way." } else { "Nothing can go right now." }, NOTICE);
         } else {
             self.ask(keys);
         }
     }
 
-    fn ask(&mut self, keys: Vec<Key>) {
-        if self.is_running() {
+    fn ask(&mut self, mut keys: Vec<Key>) {
+        keys.retain(|k| !self.is_under_way(k) && !self.is_leaving(k));
+        if keys.is_empty() {
             return;
         }
         let plan = self.plan(&keys, Choices::default());
@@ -950,6 +1005,7 @@ impl App {
         self.sheet = Some(Sheet { plan, keys, choices: Choices::default(), top: 0, list_top: self.top });
         self.refresh();
         self.scroll_to_spot();
+        self.keep_in_sight();
     }
 
     fn close_sheet(&mut self) -> Plan {
@@ -981,23 +1037,28 @@ impl App {
     }
 
     fn ask_trim(&mut self) {
-        let Some(path) = self.checkout() else { return };
-        if self.is_running() {
-            return;
-        }
+        let Some(path) = self.checkout().filter(|p| !self.is_under_way(&Key::Worktree(p.clone()))) else { return };
         let plan = plan::trim(&self.world, &path);
+        if let Some(s) = plan.stays.first() {
+            self.say(format!("{} stays as it is: {}.", s.name, s.why), NOTICE);
+        }
         if plan.steps.is_empty() {
-            self.say_stays(&plan);
             return;
         }
         self.open_sheet(plan, Vec::new());
     }
 
-    fn is_running(&mut self) -> bool {
+    /// The next plan to carry out, if none is under way. One at a time, so that
+    /// `u` is about the last one.
+    pub fn next_plan(&mut self) -> Option<Effect> {
         if self.run.is_some() {
-            self.say("Still clearing. One moment.", NOTICE);
+            return None;
         }
-        self.run.is_some()
+        let plan = self.queue.pop_front()?;
+        let waiting = plan.steps.iter().map(|s| s.key.clone()).collect();
+        self.run = Some(Run { plan: plan.clone(), waiting, now: None, outcomes: Vec::new() });
+        self.dirty = true;
+        Some(Effect::Start(plan))
     }
 
     fn sheet_key(&mut self, code: KeyCode) -> Vec<Effect> {
@@ -1009,10 +1070,10 @@ impl App {
                 self.failures.retain(|k, _| !waiting.contains(k));
                 self.marks.retain(|k| !waiting.contains(k));
                 self.opened.retain(|k| !waiting.contains(k));
-                self.run = Some(Run { plan: plan.clone(), waiting, now: None, outcomes: Vec::new() });
+                self.queue.push_back(plan);
                 self.settled = true;
                 self.refresh();
-                return vec![Effect::Start(plan)];
+                return self.next_plan().into_iter().collect();
             }
             KeyCode::Char('b') if sheet.has_branches() => {
                 let choices = Choices { branches: !sheet.choices.branches };
@@ -1046,6 +1107,8 @@ impl App {
         };
         if let Some(item) = self.current() {
             self.marks.remove(&item.key);
+            // It goes to another group, so say that it was meant to.
+            self.say(format!("{} is {}.", item.name, if pinned { "no longer kept" } else { "kept" }), NOTICE);
         }
         vec![Effect::Pin(path, !pinned)]
     }
@@ -1058,8 +1121,8 @@ impl App {
         };
         let base = self.world.repo(&w.repo).map(|r| r.base.clone()).unwrap_or_default();
         if !self.has_diff() {
-            let than = if base.is_empty() { "the last commit".into() } else { base };
-            self.say(format!("Nothing in {} that is not in {than}.", w.name), NOTICE);
+            let than = if base.is_empty() { "The last commit".into() } else { base };
+            self.say(format!("No diff. {than} has all of its changes already."), NOTICE);
             return Vec::new();
         }
         vec![Effect::Diff { worktree: w.path, base }]
@@ -1077,7 +1140,8 @@ impl App {
     }
 
     fn undo(&mut self) -> Vec<Effect> {
-        if self.is_running() {
+        if self.run.is_some() {
+            self.say("Still clearing. One moment.", NOTICE);
             return Vec::new();
         }
         match self.undoable.as_deref() {
@@ -1087,8 +1151,8 @@ impl App {
             }
             Some(names) => {
                 let text = match names {
-                    [one] => format!("Bringing back {one}."),
-                    many => format!("Bringing back {} things.", many.len()),
+                    [one] => format!("Bringing back {one}…"),
+                    many => format!("Bringing back {} things…", many.len()),
                 };
                 self.say(text, 60.0);
                 vec![Effect::Undo]

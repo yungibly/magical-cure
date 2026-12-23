@@ -61,6 +61,11 @@ pub fn company(world: &World, worktree: &Worktree) -> Option<String> {
     Look::at(world, &Policy::default()).company(worktree).map(|c| c.who)
 }
 
+/// What a worktree is called on its row.
+pub fn name(world: &World, worktree: &Worktree) -> String {
+    Look::at(world, &Policy::default()).name(worktree)
+}
+
 struct Verdict {
     group: Group,
     reason: String,
@@ -173,21 +178,20 @@ impl<'a> Look<'a> {
         }
         let work = work(w);
         if let Some(why) = w.pin() {
-            let reason = if why.trim().is_empty() { "pinned".into() } else { first_line(why) };
+            // That it is pinned, its group says already.
+            let done = finished(&w.landed).unwrap_or("pinned");
+            let reason = if why.trim().is_empty() { work.clone().unwrap_or(done.into()) } else { first_line(why) };
             return Verdict { group: Group::Kept, reason, careful: work.is_some() };
         }
         if let Some(work) = work {
             return not_yet(work, true);
         }
-        let done = match w.landed {
-            Landed::Merged => "merged",
-            Landed::Squashed => "squash-merged",
-            Landed::Nothing => "never used",
-            Landed::Unborn => return not_yet("no commits yet".into(), false),
-            Landed::Base | Landed::Open { .. } | Landed::Unknown => {
-                let branch = w.branch.as_deref().unwrap_or("the base branch");
-                return not_yet(format!("has {branch} checked out"), false);
-            }
+        if w.landed == Landed::Unborn {
+            return not_yet("no commits yet".into(), false);
+        }
+        let Some(done) = finished(&w.landed) else {
+            let branch = w.branch.as_deref().unwrap_or("the base branch");
+            return not_yet(format!("has {branch} checked out"), false);
         };
         if let Some(branch) = w.branch.as_deref().filter(|b| is_long_lived(b)) {
             return not_yet(format!("has {branch} checked out"), false);
@@ -402,18 +406,13 @@ impl<'a> Look<'a> {
     fn branches_row(&self, repo: &Repo) -> Option<Item> {
         let branches = merged_branches(repo, self.world.now);
         let newest = branches.first()?;
-        let reason = match branches.get(1) {
-            Some(second) if newest.name.len() + second.name.len() <= 40 => {
-                let more = if branches.len() > 2 { ", …" } else { "" };
-                format!("{}, {}{more}", newest.name, second.name)
-            }
-            Some(_) => format!("{}, …", newest.name),
-            None => newest.name.clone(),
-        };
+        // A few of many names tell nothing; they are all there once it is opened.
+        let done = if branches.iter().all(|b| b.landed == Landed::Squashed) { "squash-merged" } else { "merged" };
+        let reason = if branches.len() == 1 { format!("{}, {done}", newest.name) } else { done.into() };
         Some(Item {
             key: Key::Branches(repo.id.clone()),
             group: Group::CanGo,
-            name: count(branches.len(), "merged branch", "merged branches"),
+            name: count(branches.len(), "branch", "branches"),
             repo: self.repo_name(&repo.id),
             reason,
             careful: false,
@@ -519,13 +518,18 @@ impl<'a> Look<'a> {
         if w.is_main {
             return self.repo_name(&w.repo).unwrap_or_else(|| w.name.clone());
         }
-        let is_repo = self.world.repo(&w.repo).is_some_and(|r| r.name == w.name);
-        let is_twin = || {
+        let repo = self.world.repo(&w.repo).map_or("", |r| &r.name);
+        let is_twin = |name: &str| {
             self.world.worktrees.iter().any(|o| {
-                o.repo == w.repo && !o.is_main && o.name == w.name && o.path != w.path
+                o.repo == w.repo && !o.is_main && o.name == name && o.path != w.path
             })
         };
-        if !is_repo && !is_twin() {
+        // `shop-checkout` next to `shop`: the repo is named on the row already.
+        let own = w.name.strip_prefix(repo).and_then(|rest| rest.strip_prefix(['-', '_', '.']));
+        if let Some(own) = own.filter(|n| n.starts_with(char::is_alphabetic) && !is_twin(n)) {
+            return own.into();
+        }
+        if w.name != repo && !is_twin(&w.name) {
             return w.name.clone();
         }
         match (&w.branch, w.path.parent().and_then(Path::file_name)) {
@@ -575,16 +579,31 @@ pub fn home<'a>(world: &'a World, unit: &Unit) -> Option<&'a Worktree> {
     world.home_of(unit).filter(|w| !(unit.cwd_gone && w.is_main))
 }
 
+/// `in the middle of a rebase`, from [`Worktree::midway`].
+pub fn in_the_middle(of: &str) -> String {
+    match of {
+        "am" => "in the middle of applying patches".into(),
+        other => format!("in the middle of a {other}"),
+    }
+}
+
+/// How the work of a branch has ended. None if it has not.
+fn finished(landed: &Landed) -> Option<&'static str> {
+    match landed {
+        Landed::Merged => Some("merged"),
+        Landed::Squashed => Some("squash-merged"),
+        Landed::Nothing => Some("never used"),
+        _ => None,
+    }
+}
+
 /// What exists only in this worktree, or a doubt about that. None if it is clean.
 fn work(w: &Worktree) -> Option<String> {
     if let Some(trouble) = &w.trouble {
         return Some(format!("could not read it: {}", first_line(trouble)));
     }
     if let Some(midway) = &w.midway {
-        return Some(match midway.as_str() {
-            "am" => "in the middle of applying patches".into(),
-            other => format!("in the middle of a {other}"),
-        });
+        return Some(in_the_middle(midway));
     }
     let mut parts = Vec::new();
     match w.landed {
@@ -838,6 +857,11 @@ fn span(seconds: i64) -> String {
 /// `1 commit`, `3 commits`
 pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// `scratch is`, but `14 branches are`.
+pub fn is_or_are(name: &str) -> String {
+    format!("{name} {}", if name.ends_with(" branches") { "are" } else { "is" })
 }
 
 /// `~/code/shop`

@@ -1030,7 +1030,7 @@ fn undo() -> Result<i32, Fail> {
     let names: Vec<String> = back.names.iter().map(|n| clean(n)).collect();
     print(&match names.as_slice() {
         [] => String::new(),
-        [one] => format!("{one} is back.\n"),
+        [one] => format!("{} back.\n", triage::is_or_are(one)),
         [most @ .., last] => format!("{} and {last} are back.\n", most.join(", ")),
     });
     for problem in &back.problems {

@@ -293,7 +293,7 @@ fn a_plan_is_printed_step_by_step() {
             first,
             step("b", removal(None), vec![]),
             step(
-                "2 merged branches",
+                "2 branches",
                 What::DeleteBranches {
                     repo: repo("shop"),
                     branches: vec![("x".into(), "1".into()), ("y".into(), "2".into())],
@@ -316,7 +316,7 @@ a  shop
 b  shop
   remove  /code/shop/.claude/worktrees/a
   leave   branch claude/a
-2 merged branches  shop
+2 branches  shop
   delete  branch x
   delete  branch y
 target

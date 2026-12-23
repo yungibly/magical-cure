@@ -2,7 +2,7 @@
 
 use crate::triage::{self, ago, bytes, tilde};
 use crate::model::{
-    Group, Item, Key, Kind, Landed, Outcome, Parent, Plan, Restored, Step, Unit, What, World, Worktree,
+    Group, Item, Key, Kind, Landed, Outcome, Parent, Plan, Restored, Step, Unit, What, World,
 };
 
 /// How strongly a piece of text is written.
@@ -54,7 +54,7 @@ pub fn facts(world: &World, item: &Item, room: usize) -> Vec<Fact> {
                 say("trouble", t.clone(), Tone::Amber);
             }
             if let Some(m) = &w.midway {
-                say("trouble", format!("git is in the middle of a {m}"), Tone::Amber);
+                say("trouble", format!("git is {}", triage::in_the_middle(m)), Tone::Amber);
             }
             let mut branch = w.branch.clone().unwrap_or_else(|| "none, a commit is checked out".into());
             if w.behind > 0 && !base.is_empty() {
@@ -181,6 +181,7 @@ pub fn question(plan: &Plan) -> String {
     let n = plan.steps.len();
     if let [step] = plan.steps.as_slice() {
         return match &step.what {
+            What::Stop if matches!(step.key, Key::Worktree(_)) => format!("Stop what runs in {}?", step.name),
             What::Stop => format!("Stop {}?", step.name),
             What::DeleteBranches { branches, repo } => {
                 format!("Delete {} in {}?", count(branches.len(), "merged branch"), repo.name)
@@ -199,8 +200,9 @@ pub fn question(plan: &Plan) -> String {
     }
 }
 
-/// Exactly what a plan does. Names what it touches, once.
-pub fn deeds(plan: &Plan, world: &World) -> Vec<Fact> {
+/// Exactly what a plan does. Names what it touches, once: if all of it is
+/// `in_sight`, the list has done so.
+pub fn deeds(plan: &Plan, world: &World, in_sight: bool) -> Vec<Fact> {
     let mut out = Vec::new();
     let mut say = |label, text: String, tone| {
         if !text.is_empty() {
@@ -257,16 +259,18 @@ pub fn deeds(plan: &Plan, world: &World) -> Vec<Fact> {
     let all = || plan.steps.iter().flat_map(|s| &s.stops);
     for s in all() {
         let Some(u) = world.unit(s.root).filter(|u| u.is_somebody()) else { continue };
-        let place = home_of(world, u).map(|w| format!(" in {}", w.name)).unwrap_or_default();
-        say(label, format!("{}, {}{place}", s.title, doing(world, u)), Tone::Amber);
+        say(label, format!("{}, {}{}", s.title, doing(world, u), place(world, u)), Tone::Amber);
         label = "";
     }
     let others: Vec<_> = all().filter(|s| !world.unit(s.root).is_some_and(|u| u.is_somebody())).map(|s| s.title.as_str()).collect();
-    if !(one && matches!(plan.steps[0].what, What::Stop)) {
-        say(label, others.join(", "), Tone::Soft);
-    } else if let Some(u) = all().next().and_then(|s| world.unit(s.root)) {
-        let place = u.cwd.as_ref().map(|c| format!(" in {}", tilde(c))).unwrap_or_default();
-        say(label, format!("{}{place}", count(u.members.len(), "process")), Tone::Soft);
+    match plan.steps.as_slice() {
+        // The question has its name.
+        [Step { key: Key::Unit(id), .. }] => {
+            if let Some(u) = world.unit(*id).filter(|u| !u.is_somebody()) {
+                say(label, format!("{}{}", count(u.members.len(), "process"), place(world, u)), Tone::Soft);
+            }
+        }
+        _ => say(label, others.join(", "), Tone::Soft),
     }
     let mut label = "careful";
     for step in &plan.steps {
@@ -303,7 +307,7 @@ pub fn deeds(plan: &Plan, world: &World) -> Vec<Fact> {
         .filter(|s| s.keeps.is_none() && matches!(s.what, What::RemoveWorktree { .. }))
         .map(|s| s.name.as_str())
         .collect();
-    if !one {
+    if !one && !in_sight {
         say(if rest.len() == trees.len() { "worktrees" } else { "others" }, rest.join(", "), Tone::Faint);
     }
     out
@@ -317,19 +321,21 @@ fn doing(world: &World, unit: &Unit) -> String {
     }
 }
 
-fn home_of<'a>(world: &'a World, unit: &Unit) -> Option<&'a Worktree> {
-    world.home_of(unit).filter(|_| !unit.cwd_gone)
+/// ` in checkout-redesign`
+fn place(world: &World, unit: &Unit) -> String {
+    match (triage::home(world, unit), &unit.cwd) {
+        (Some(w), _) => format!(" in {}", triage::name(world, w)),
+        (None, Some(_)) if unit.cwd_gone => " in a folder that is gone".into(),
+        (None, Some(cwd)) => format!(" in {}", tilde(cwd)),
+        (None, None) => String::new(),
+    }
 }
 
-/// What makes saying yes easy.
+/// What makes saying yes easy. Programs and build files do not come back, but
+/// then they are no work.
 pub fn comfort(plan: &Plan) -> &'static str {
     let undoable = |s: &Step| matches!(s.what, What::RemoveWorktree { .. } | What::DeleteBranches { .. });
-    let kept = plan.steps.iter().any(|s| s.keeps.is_some());
-    match plan.steps.iter().filter(|s| undoable(s)).count() {
-        0 => "",
-        _ if kept => "What is only here is kept for 30 days. u brings it back.",
-        _ => "Kept for 30 days. u brings it back.",
-    }
+    if plan.steps.iter().any(undoable) { "All work is kept for 30 days. u brings it back." } else { "" }
 }
 
 /// `5 worktrees cleared. 460 MB of disk back.`, or what could not be done; why not is
@@ -367,7 +373,7 @@ pub fn result(plan: &Plan, outcomes: &[Outcome]) -> String {
 pub fn back_again(restored: &Restored) -> String {
     let mut out = match restored.names.as_slice() {
         [] => String::new(),
-        [one] => format!("{one} is back."),
+        [one] => format!("{} back.", triage::is_or_are(one)),
         many => format!("{} things are back.", many.len()),
     };
     if let Some(p) = restored.problems.first() {
@@ -407,5 +413,6 @@ pub fn running_sentence(rows: &[Item], world: &World) -> String {
         (a, 0) => format!("{} running", count(a, "agent")),
         (a, n) => format!("{} and {} running", count(a, "agent"), count(n, "program")),
     };
-    format!("{who}. {} of memory between them.", bytes(memory))
+    let between = if rows.len() > 1 { " between them" } else { "" };
+    format!("{who}. {} of memory{between}.", bytes(memory))
 }

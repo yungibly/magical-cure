@@ -114,6 +114,7 @@ pub fn run(mut backend: Box<dyn Backend>, options: Options) -> io::Result<()> {
                 app.undoable = backend.undoable();
             }
         }
+        effects.extend(app.next_plan());
         match terminal::signal() {
             Some(Signal::End) => return Ok(()),
             // Something else may have drawn here while we were stopped.

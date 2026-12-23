@@ -16,12 +16,18 @@ pub const LEAST: (usize, usize) = (60, 16);
 /// Everything starts here: heart, names, titles, keys. Signs hang in the margin.
 const LEFT: usize = 3;
 const WIDEST: usize = 124;
+/// The first line of the list, below the heart.
+const LIST: usize = 5;
+/// From this many rows up there are blank lines around things.
+const ROOMY: usize = 24;
+const MB: u64 = 1 << 20;
 
 // ------------------------------------------------------------------ the frame
 
 /// Where things go.
 struct Frame {
-    /// Width of the content, margins not included.
+    /// Where the content begins, and how wide it is, margins not included.
+    x: usize,
     w: usize,
     head: usize,
     list: usize,
@@ -33,21 +39,33 @@ struct Frame {
     airy: bool,
 }
 
+impl Frame {
+    /// Where a row begins on the left: with the bar of the cursor.
+    fn edge(&self) -> usize {
+        self.x - LEFT
+    }
+
+    /// How wide a row is, one column more than what is written in it.
+    fn reach(&self) -> usize {
+        LEFT + self.w + 1
+    }
+}
+
 fn frame(app: &App) -> Frame {
     let (cols, rows) = app.size;
-    let roomy = rows >= 24;
+    let roomy = rows >= ROOMY;
     let w = (cols - LEFT - if cols >= 80 { 3 } else { 1 }).min(WIDEST - 2 * LEFT);
-    let head = usize::from(rows >= 16);
-    let list = head + 3 + 1;
+    // On a wide screen, a page in the middle.
+    let x = LEFT + cols.saturating_sub(WIDEST) / 2;
     let end = rows - usize::from(roomy);
     let (foot_h, airy) = match &app.sheet {
-        Some(_) => sheet_height(app, w, roomy),
+        Some(_) => sheet_height(app, sheet_lines(app, w).len(), roomy),
         None => (1, roomy),
     };
     let foot = end.saturating_sub(foot_h);
     let gap = 1 + usize::from(roomy && app.sheet.is_none());
-    let list_h = foot.saturating_sub(list + gap);
-    Frame { w, head, list, list_h, foot, roomy, airy }
+    let list_h = foot.saturating_sub(LIST + gap);
+    Frame { x, w, head: 1, list: LIST, list_h, foot, roomy, airy }
 }
 
 /// Lines of the list, its title line included.
@@ -84,7 +102,7 @@ pub fn draw(app: &App, theme: &Theme) -> Shown {
     if app.sheet.is_some() {
         c.sheet(app, &f);
     }
-    let list = Area { x: 0, y: f.list, w: (LEFT + f.w + 3).min(app.size.0), h: f.list_h };
+    let list = Area { x: f.edge(), y: f.list, w: (f.w + 2 * LEFT).min(app.size.0), h: f.list_h };
     Shown {
         hits: c.hits,
         list: Some(list),
@@ -120,9 +138,9 @@ impl Canvas<'_> {
     // ------------------------------------------------------------- the header
 
     fn header(&mut self, app: &App, f: &Frame) {
-        app.magic.draw_heart(&mut self.s, self.t, LEFT, f.head, app.time);
-        let x = LEFT + 7 + 3;
-        let right = LEFT + f.w;
+        app.magic.draw_heart(&mut self.s, self.t, f.x, f.head, app.time);
+        let x = f.x + 7 + 3;
+        let right = f.x + f.w;
         let m = &app.world.machine;
         let mut w = right - x;
         if f.w >= 90 && m.mem_total > 0 {
@@ -177,8 +195,8 @@ impl Canvas<'_> {
             self.nothing(app, f);
             return;
         }
-        let cols = Cols::for_rows(app, f.w);
-        self.title(app, &cols, f.list);
+        let cols = Cols::for_rows(app, f);
+        self.title(app, f, &cols);
         for (i, line) in app.lines.iter().enumerate().skip(app.top).take(f.list_h - 1) {
             let y = f.list + 1 + i - app.top;
             match line {
@@ -187,7 +205,7 @@ impl Canvas<'_> {
                 Line::Title(_) if i + 1 == app.top + f.list_h - 1 => {}
                 Line::Title(g) => {
                     let style = if app.sheet.is_some() { self.t.faint } else { self.t.text };
-                    self.s.text(LEFT, y, f.w, title_of(app.view, *g), style.bold());
+                    self.s.text(f.x, y, f.w, title_of(app.view, *g), style.bold());
                 }
                 Line::Row(r) => {
                     if let Some(item) = app.rows.get(*r) {
@@ -195,10 +213,10 @@ impl Canvas<'_> {
                     }
                 }
                 Line::Fact(_, fact) => {
-                    let (x, at) = (LEFT + 2, cols.facts);
+                    let (x, at) = (f.x + 2, cols.facts);
                     self.s.text(x, y, at - x, fact.label, self.t.faint);
                     let style = self.tone(fact.tone);
-                    let room = LEFT + f.w - at;
+                    let room = f.x + f.w - at;
                     let text = if fact.label == "folder" { fit_path(&fact.text, room) } else { fact.text.clone() };
                     self.s.text(at, y, room, &text, style);
                 }
@@ -212,23 +230,19 @@ impl Canvas<'_> {
         }
         let below = app.lines.iter().skip(app.top + f.list_h - 1).filter(|l| matches!(l, Line::Row(_))).count();
         if below > 0 && app.sheet.is_none() {
-            let (y, text) = (f.list + f.list_h, format!("{below} more below"));
-            if f.roomy {
-                self.s.text(LEFT, y, f.w, &text, self.t.faint);
-            } else {
-                // Right above the keys it would look like one of them.
-                self.s.text_right(LEFT, y, f.w, &text, self.t.faint);
-            }
+            // At the right edge, or it would look like one of the rows.
+            self.s.text_right(f.x, f.list + f.list_h, f.w, &format!("{below} more below"), self.t.faint);
         }
     }
 
     /// The first line: the group that the topmost row is in, and what the columns are.
-    fn title(&mut self, app: &App, cols: &Cols, y: usize) {
+    fn title(&mut self, app: &App, f: &Frame, cols: &Cols) {
+        let y = f.list;
         let above = app.lines[..(app.top + 1).min(app.lines.len())].iter().rev();
         let group = above.filter_map(|l| if let Line::Title(g) = l { Some(*g) } else { None }).next();
         let title = group.map_or("", |g| title_of(app.view, g));
         let style = if app.sheet.is_some() { self.t.faint } else { self.t.text };
-        self.s.text(LEFT, y, 20, title, style.bold());
+        self.s.text(f.x, y, 20, title, style.bold());
         let faint = self.t.faint;
         if let Some((x, w)) = cols.running {
             self.s.text(x, y, w, "running", faint);
@@ -241,35 +255,33 @@ impl Canvas<'_> {
     }
 
     fn cursor(&mut self, f: &Frame, y: usize) {
-        let end = (LEFT + f.w + 1).min(self.s.cols);
-        self.s.tint(0, y, end, self.t.row);
+        self.s.tint(f.edge(), y, f.reach(), self.t.row);
         let mut style = self.t.rose;
         style.bg = self.t.row;
-        self.s.put(0, y, '▌', style);
+        self.s.put(f.edge(), y, '▌', style);
     }
 
     fn row(&mut self, app: &App, f: &Frame, cols: &Cols, item: &Item, y: usize) {
         if app.is_leaving(&item.key) {
             return;
         }
-        let end = (LEFT + f.w + 1).min(self.s.cols);
-        self.hits.push(Hit { x: 0, y, w: end, press: Press::On(Spot::Row(item.key.clone())) });
+        self.hits.push(Hit { x: f.edge(), y, w: f.reach(), press: Press::On(Spot::Row(item.key.clone())) });
         let on = app.is_on(&item.key);
         if on {
             self.cursor(f, y);
         }
         let t = self.t;
-        let chosen = app.marks.contains(&item.key) || app.is_chosen(&item.key);
+        let chosen = app.is_lit(&item.key);
         let now = app.run.as_ref().and_then(|r| r.now.as_ref()).is_some_and(|k| is_about(k, &item.key));
         // With a question open, only what it is about is lit.
         let aside = app.sheet.is_some() && !chosen;
         let or_faint = |s: Style| if aside { t.faint } else { s };
         if chosen || now {
-            self.s.text(1, y, 1, "✦", t.rose);
+            self.s.text(f.x - 2, y, 1, "✦", t.rose);
         } else if is_pinned(app, &item.key) {
-            self.s.text(1, y, 1, "♡", t.faint);
+            self.s.text(f.x - 2, y, 1, "♡", t.faint);
         } else if let Some(u) = agent_of(app, item).filter(|_| cols.running.is_none()) {
-            self.s.text(1, y, 1, "●", self.agent(app, u, aside));
+            self.s.text(f.x - 2, y, 1, "●", self.agent(app, u, aside));
         }
         let name = or_faint(t.text);
         self.s.text(cols.name.0, y, cols.name.1, &item.name, if on { name.bold() } else { name });
@@ -281,7 +293,7 @@ impl Canvas<'_> {
         let has_running = !item.running.is_empty() && !matches!(item.key, Key::Unit(_));
         if let Some(why) = app.failure(&item.key) {
             // Long, and more important than what else is on the row.
-            self.s.text(x, y, LEFT + f.w - x, why, t.amber);
+            self.s.text(x, y, f.x + f.w - x, why, t.amber);
             return;
         }
         if now {
@@ -303,12 +315,13 @@ impl Canvas<'_> {
                 self.s.text_right(x, y, w, &format!("{cpu:.0}%"), or_faint(t.soft));
             }
         }
-        if let Some((x, w)) = cols.memory.filter(|_| item.memory > 0) {
+        if let Some((x, w)) = cols.memory.filter(|_| item.memory >= MB) {
             self.number(x, y, w, &bytes(item.memory), aside);
         }
         if let Some((x, w)) = cols.disk {
             match item.disk {
-                Some(0) => {}
+                // Nothing that anybody would clear it for.
+                Some(..MB) => {}
                 Some(d) => self.number(x, y, w, &bytes(d), aside),
                 None if is_measurable(app, &item.key) => self.s.text_right(x, y, w, "…", t.faint),
                 None => {}
@@ -362,22 +375,21 @@ impl Canvas<'_> {
     #[allow(clippy::too_many_arguments)]
     fn program(&mut self, app: &App, f: &Frame, cols: &Cols, row: &Key, u: &Unit, first: bool, y: usize) {
         let spot = Spot::Program(row.clone(), u.root);
-        let end = (LEFT + f.w + 1).min(self.s.cols);
-        self.hits.push(Hit { x: 0, y, w: end, press: Press::On(spot.clone()) });
+        self.hits.push(Hit { x: f.edge(), y, w: f.reach(), press: Press::On(spot.clone()) });
         let on = app.spot.as_ref() == Some(&spot);
         if on {
             self.cursor(f, y);
         }
         let t = self.t;
         let key = Key::Unit(u.root);
-        if app.marks.contains(&key) || app.is_chosen(&key) {
-            self.s.text(1, y, 1, "✦", t.rose);
+        if app.is_lit(&key) {
+            self.s.text(f.x - 2, y, 1, "✦", t.rose);
         }
         if first {
-            self.s.text(LEFT + 2, y, 10, "running", t.faint);
+            self.s.text(f.x + 2, y, 10, "running", t.faint);
         }
         let x = cols.facts;
-        let right = cols.memory.map_or(LEFT + f.w, |(x, _)| x);
+        let right = cols.memory.map_or(f.x + f.w, |(x, _)| x);
         let title = title_with_sign(u);
         let used = self.s.text(x, y, right - x, &title, if on { t.text.bold() } else { t.text });
         if u.kind == Kind::Agent {
@@ -401,7 +413,7 @@ impl Canvas<'_> {
 
     fn nothing(&mut self, app: &App, f: &Frame) {
         let (first, second) = if let Some(s) = app.search.as_ref().filter(|s| !s.text.is_empty()) {
-            (format!("Nothing matches \u{201c}{}\u{201d}.", s.text), "esc shows everything again.")
+            (format!("Nothing matches \u{201c}{}\u{201d}.", s.text), "")
         } else if app.world.looking {
             return;
         } else if app.view == View::Running {
@@ -411,8 +423,8 @@ impl Canvas<'_> {
         } else {
             return;
         };
-        self.s.text(LEFT, f.list + 1, f.w, &first, self.t.soft);
-        self.s.text(LEFT, f.list + 2, f.w, second, self.t.faint);
+        self.s.text(f.x, f.list + 1, f.w, &first, self.t.soft);
+        self.s.text(f.x, f.list + 2, f.w, second, self.t.faint);
     }
 
     // --------------------------------------------------------------- the foot
@@ -420,25 +432,25 @@ impl Canvas<'_> {
     fn keys(&mut self, app: &App, f: &Frame) {
         if let Some(s) = &app.search {
             let n = app.rows.len();
-            let mut x = LEFT;
+            let mut x = f.x;
             x += self.s.text(x, f.foot, 1, "/", self.t.rose) + 1;
             x += self.s.text(x, f.foot, f.w / 2, &s.text, self.t.text);
             if s.typing {
                 self.s.text(x, f.foot, 1, "▏", self.t.rose);
             }
-            let found = if s.text.is_empty() { String::new() } else { words::count(n, "match") };
+            let found = if s.text.is_empty() || n == 0 { String::new() } else { words::count(n, "match") };
             self.s.text(x + 2, f.foot, 14, &found, self.t.faint);
             let hints: Vec<Hint> = if s.typing {
-                vec![Hint("enter", "done", KeyCode::Enter), Hint("esc", "everything", KeyCode::Esc)]
+                vec![Hint::new("enter", "done", KeyCode::Enter), Hint::new("esc", "show all", KeyCode::Esc)]
             } else {
-                hints(app).into_iter().filter(|h| matches!(h.0, "space" | "x" | "s")).chain([Hint("esc", "everything", KeyCode::Esc)]).collect()
+                hints(app).into_iter().filter(|h| matches!(h.0, "space" | "x" | "s")).chain([Hint::new("esc", "show all", KeyCode::Esc)]).collect()
             };
             let wide: usize = hints.iter().map(|h| h.width() + 3).sum::<usize>() - 3;
-            let start = (LEFT + f.w).saturating_sub(wide).max(x + 16);
-            self.hint_line(&hints, start, f.foot, LEFT + f.w - start);
+            let start = (f.x + f.w).saturating_sub(wide).max(x + 16);
+            self.hint_line(&hints, start, f.foot, f.x + f.w - start);
             return;
         }
-        self.hint_line(&hints(app), LEFT, f.foot, f.w);
+        self.hint_line(&hints(app), f.x, f.foot, f.w);
     }
 
     /// As many as fit; the last one always does.
@@ -456,12 +468,12 @@ impl Canvas<'_> {
     fn hint(&mut self, h: &Hint, x: usize, y: usize) -> usize {
         self.hits.push(Hit { x, y, w: h.width(), press: Press::Key(h.2) });
         let used = self.s.text(x, y, width(h.0), h.0, self.t.rose);
-        x + used + 1 + self.s.text(x + used + 1, y, width(h.1), h.1, self.t.soft)
+        x + used + 1 + self.s.text(x + used + 1, y, width(&h.1), &h.1, self.t.soft)
     }
 
     fn sheet(&mut self, app: &App, f: &Frame) {
         let Some(sheet) = &app.sheet else { return };
-        let (x, t) = (LEFT, self.t);
+        let (x, t) = (f.x, self.t);
         let gap = usize::from(f.airy);
         let mut y = f.foot;
         self.s.wipe(0, y, self.s.cols, self.s.rows - y);
@@ -506,7 +518,7 @@ impl Canvas<'_> {
             _ if all(|w| matches!(w, What::DeleteBuilds { .. } | What::DeleteBranches { .. })) => "delete",
             _ => "clear",
         };
-        let mut hints = vec![Hint("enter", go, KeyCode::Enter)];
+        let mut hints = vec![Hint::new("enter", go, KeyCode::Enter)];
         if sheet.has_branches() {
             let many = plan.steps.len() > 1;
             let word = match (sheet.choices.branches, many) {
@@ -515,9 +527,9 @@ impl Canvas<'_> {
                 (false, true) => "delete the branches too",
                 (false, false) => "delete the branch too",
             };
-            hints.push(Hint("b", word, KeyCode::Char('b')));
+            hints.push(Hint::new("b", word, KeyCode::Char('b')));
         }
-        hints.push(Hint("esc", "leave it", KeyCode::Esc));
+        hints.push(Hint::new("esc", "leave it", KeyCode::Esc));
         self.hint_line(&hints, x, y, f.w);
     }
 
@@ -531,7 +543,7 @@ impl Canvas<'_> {
             ("s", "sweep all that can go"),
             ("u", "undo the last clearing"),
             ("t", "delete its build files"),
-            ("p", "keep it, or let it go"),
+            ("p", "keep it, or stop that"),
             ("d", "show its diff"),
             ("y", "copy its path"),
             ("/", "search"),
@@ -552,7 +564,7 @@ impl Canvas<'_> {
         let half = KEYS.len() / 2;
         let col = (f.w / 2).clamp(34, 46);
         for (i, (key, what)) in KEYS.iter().enumerate() {
-            let (x, y) = (LEFT + i / half * col, f.list + i % half);
+            let (x, y) = (f.x + i / half * col, f.list + i % half);
             if y < f.list + f.list_h {
                 self.s.text(x, y, 6, key, self.t.rose);
                 self.s.text(x + 7, y, col - 8, what, self.t.soft);
@@ -561,8 +573,8 @@ impl Canvas<'_> {
         let y = f.list + half + 1;
         if y + GROUPS.len() <= f.list + f.list_h {
             for (i, (group, what)) in GROUPS.iter().enumerate() {
-                self.s.text(LEFT, y + i, 14, title_of(View::Left, *group), self.t.text.bold());
-                self.s.text(LEFT + 14, y + i, f.w - 14, what, self.t.soft);
+                self.s.text(f.x, y + i, 14, title_of(View::Left, *group), self.t.text.bold());
+                self.s.text(f.x + 14, y + i, f.w - 14, what, self.t.soft);
             }
         }
     }
@@ -573,16 +585,24 @@ impl Canvas<'_> {
 /// Width of the captions in front of facts.
 const LABEL: usize = 11;
 
-/// What the plan does, broken into lines.
+/// What the plan does, broken into lines. The names of the worktrees are among
+/// them unless all of them are in sight above.
 fn sheet_lines(app: &App, w: usize) -> Vec<(&'static str, String, Tone)> {
     let Some(sheet) = &app.sheet else { return Vec::new() };
-    let mut out = Vec::new();
-    for fact in words::deeds(&sheet.plan, &app.world) {
-        for (i, line) in wrap(&fact.text, w - LABEL).into_iter().enumerate() {
-            out.push((if i == 0 { fact.label } else { "" }, line, fact.tone));
+    let lines = |in_sight: bool| {
+        let mut out = Vec::new();
+        for fact in words::deeds(&sheet.plan, &app.world, in_sight) {
+            for (i, line) in wrap(&fact.text, w - LABEL).into_iter().enumerate() {
+                out.push((if i == 0 { fact.label } else { "" }, line, fact.tone));
+            }
         }
-    }
-    out
+        out
+    };
+    let short = lines(true);
+    let roomy = app.size.1 >= ROOMY;
+    let below = sheet_height(app, short.len(), roomy).0 + usize::from(roomy);
+    let list_h = app.size.1.saturating_sub(below + LIST + 1);
+    if app.asked_about().is_some_and(|lines| lines.len() < list_h) { short } else { lines(false) }
 }
 
 /// Lines of the sheet apart from those.
@@ -592,10 +612,9 @@ fn sheet_rest(app: &App, airy: bool) -> usize {
 }
 
 /// The height of the sheet, and whether there is room for blank lines in it.
-fn sheet_height(app: &App, w: usize, roomy: bool) -> (usize, bool) {
+fn sheet_height(app: &App, lines: usize, roomy: bool) -> (usize, bool) {
     // Something of the list stays in sight, more if there is room.
-    let most = app.size.1 - 5 - if roomy { 6 } else { 4 };
-    let lines = sheet_lines(app, w).len();
+    let most = app.size.1 - LIST - if roomy { 6 } else { 4 };
     let full = sheet_rest(app, true) + lines;
     if roomy && full <= most { (full, true) } else { ((sheet_rest(app, false) + lines).min(most), false) }
 }
@@ -615,11 +634,15 @@ pub fn sheet_slack(app: &App) -> usize {
 // ------------------------------------------------------------------- the keys
 
 /// Key, what it does, and what a click on it presses.
-struct Hint(&'static str, &'static str, KeyCode);
+struct Hint(&'static str, Cow<'static, str>, KeyCode);
 
 impl Hint {
+    fn new(key: &'static str, what: impl Into<Cow<'static, str>>, code: KeyCode) -> Hint {
+        Hint(key, what.into(), code)
+    }
+
     fn width(&self) -> usize {
-        width(self.0) + 1 + width(self.1)
+        width(self.0) + 1 + width(&self.1)
     }
 }
 
@@ -627,46 +650,44 @@ impl Hint {
 fn hints(app: &App) -> Vec<Hint> {
     let ch = KeyCode::Char;
     if app.help {
-        return vec![Hint("esc", "back", KeyCode::Esc)];
+        return vec![Hint::new("esc", "back", KeyCode::Esc)];
     }
+    // The line stays the same from row to row. What only some rows can do is
+    // there once one of them is open; until then `?` tells.
     let mut out = Vec::new();
-    let marked = !app.marks.is_empty();
-    // One plan at a time.
-    let free = app.run.is_none();
+    let marked = app.marks.len();
     if let Some(item) = app.current() {
         let pinned = is_pinned(app, &item.key);
         let open = matches!(&app.spot, Some(Spot::Row(k)) if app.is_open(k));
         if !pinned {
-            out.push(Hint("space", "mark", ch(' ')));
+            out.push(Hint::new("space", "mark", ch(' ')));
         }
-        if marked && free {
-            out.push(Hint("x", "clear marked", ch('x')));
-        } else if !pinned && free {
-            let word = if matches!(item.key, Key::Unit(_)) { "stop" } else { "clear" };
-            out.push(Hint("x", word, ch('x')));
+        if marked > 0 {
+            out.push(Hint::new("x", format!("clear {marked} marked"), ch('x')));
+        } else if !pinned {
+            out.push(Hint::new("x", if app.only_stops(&item.key) { "stop" } else { "clear" }, ch('x')));
         }
-        if app.view == View::Left && app.sweepable() > 0 && !marked && free {
-            out.push(Hint("s", "sweep", ch('s')));
+        if app.view == View::Left && app.sweepable() > 0 && marked == 0 {
+            out.push(Hint::new("s", "sweep", ch('s')));
         }
-        out.push(Hint("enter", if open { "close" } else { "open" }, KeyCode::Enter));
+        out.push(Hint::new("enter", if open { "close" } else { "open" }, KeyCode::Enter));
+        if open && app.view == View::Left && app.has_diff() {
+            out.push(Hint::new("d", "diff", ch('d')));
+        }
         if pinned {
-            out.push(Hint("p", "let it go", ch('p')));
+            out.push(Hint::new("p", "stop keeping", ch('p')));
+        } else if open && app.pinned().is_some() {
+            out.push(Hint::new("p", "keep", ch('p')));
+        }
+        if open && app.has_builds() {
+            out.push(Hint::new("t", "trim", ch('t')));
         }
     }
-    out.push(Hint("tab", if app.view == View::Left { "running" } else { "worktrees" }, KeyCode::Tab));
-    if free && app.undoable.as_ref().is_some_and(|u| !u.is_empty()) {
-        out.push(Hint("u", "undo", ch('u')));
+    out.push(Hint::new("tab", if app.view == View::Left { "running" } else { "worktrees" }, KeyCode::Tab));
+    if app.can_undo() {
+        out.push(Hint::new("u", "undo", ch('u')));
     }
-    if app.view == View::Left && app.has_diff() {
-        out.push(Hint("d", "diff", ch('d')));
-    }
-    if app.pinned() == Some(false) {
-        out.push(Hint("p", "keep", ch('p')));
-    }
-    if free && app.has_builds() {
-        out.push(Hint("t", "trim", ch('t')));
-    }
-    out.push(Hint("?", "keys", ch('?')));
+    out.push(Hint::new("?", "keys", ch('?')));
     out
 }
 
@@ -692,7 +713,8 @@ struct Cols {
 const NAME: usize = 32;
 
 impl Cols {
-    fn for_rows(app: &App, w: usize) -> Cols {
+    fn for_rows(app: &App, f: &Frame) -> Cols {
+        let Frame { x: left_edge, w, .. } = *f;
         let rows = &app.rows;
         let longest = |f: &dyn Fn(&Item) -> usize| rows.iter().map(f).max().unwrap_or(0);
         let left = app.view == View::Left;
@@ -777,18 +799,18 @@ impl Cols {
         grow(&mut name, full_name);
         let texts = 1 + usize::from(repo > 0) + usize::from(running > 0);
         let gap = gap + (spare / texts).min(4);
-        let mut x = LEFT;
+        let mut x = left_edge;
         let mut text = |w: usize| {
             let at = (x, w);
             x += if w > 0 { w + gap } else { 0 };
             (w > 0).then_some(at)
         };
-        let name = text(name).unwrap_or((LEFT, 0));
+        let name = text(name).unwrap_or((left_edge, 0));
         let repo = text(repo);
-        let reason = text(reason).unwrap_or((LEFT, 0));
+        let reason = text(reason).unwrap_or((left_edge, 0));
         let running = text(running);
         // Numbers stand at the right edge.
-        let mut end = LEFT + w;
+        let mut end = left_edge + w;
         let mut number = |w: usize| {
             end -= w;
             let at = (end, w);
@@ -799,7 +821,7 @@ impl Cols {
         let disk = number(disk);
         let memory = number(memory);
         let cpu = number(cpu);
-        let facts = repo.map_or(LEFT + 13, |(x, _)| x).clamp(LEFT + 13, LEFT + 30);
+        let facts = repo.map_or(left_edge + 13, |(x, _)| x).clamp(left_edge + 13, left_edge + 30);
         Cols { name, repo, reason, running, cpu, memory, disk, age, age_name: if left { "idle" } else { "age" }, facts, short }
     }
 }
