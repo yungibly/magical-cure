@@ -5,7 +5,7 @@
 //! does not bring it back, so it is lost with the worktree. With git-crypt it
 //! is: there, a checkout gives the very same bytes.
 
-use super::command::{complaint, Answer, Git, Trouble};
+use super::command::{Answer, Git, Trouble};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
@@ -28,11 +28,8 @@ struct File<'a> {
 /// The filters in git's settings that something can hide behind. Nearly
 /// everywhere, there are none.
 pub fn names(git: &Git) -> Answer<HashSet<Vec<u8>>> {
-    let settings = match git.run(["config", "-z", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$"], b"")? {
-        // 1 if there are none.
-        (0 | 1, settings, _) => settings,
-        (_, _, err) => return Err(complaint(&err)),
-    };
+    // 1 if there are none.
+    let settings = git.run(["config", "-z", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$"], b"", &[0, 1])?;
     let name = |s: &[u8]| Some(s.strip_prefix(b"filter.")?.rsplitn(2, |b| *b == b'.').nth(1)?.to_vec());
     let names = settings.split(|b| *b == 0).filter_map(name);
     Ok(names.filter(|name| !COMPLETE.contains(&name.as_slice())).collect())

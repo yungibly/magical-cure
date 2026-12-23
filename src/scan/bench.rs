@@ -195,10 +195,8 @@ impl Bench {
 
     fn merge_one(&self, into: &str, head: &str) -> Answer<Merged> {
         let args = ["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", into, head];
-        let out = match self.git.run(args, b"")? {
-            (0 | 1, out, _) => out,
-            (_, _, err) => return Err(super::command::complaint(&err)),
-        };
+        // 1 if there are files at odds.
+        let out = self.git.run(args, b"", &[0, 1])?;
         let mut fields = out.split(|b| *b == 0).filter(|f| !f.is_empty());
         let tree = fields.next().map(text).ok_or_else(|| surprise("merge-tree"))?;
         Ok(Merged { tree, at_odds: fields.map(<[u8]>::to_vec).collect() })

@@ -1,6 +1,6 @@
 //! How much room a checkout takes, and how much of it can be built again.
 
-use super::command::{complaint, Answer, Git, Scratch};
+use super::command::{Answer, Git, Scratch};
 use super::{each, holds_home, local::is_marked, nested::is_download};
 use crate::model::{BuildDir, Disk, Epoch, Machine};
 use std::collections::{HashMap, HashSet};
@@ -120,11 +120,8 @@ fn keep_certain(checkout: &Path, builds: &mut Vec<(Build, u64, Epoch)>, repos: &
         let list = ["ls-files", "-z", "--full-name", "--recurse-submodules", "--"].map(OsStr::new);
         let tracked = git.clone().env("GIT_LITERAL_PATHSPECS", "1").read(list.into_iter().chain(paths))?;
         let input: Vec<u8> = ours().flat_map(|p| [p.as_bytes(), b"\0"].concat()).collect();
-        let ignored = match git.run(["check-ignore", "-z", "--stdin"], &input)? {
-            // 1 if none of them is ignored.
-            (0 | 1, ignored, _) => ignored,
-            (_, _, err) => return Err(complaint(&err)),
-        };
+        // 1 if none of them is ignored.
+        let ignored = git.run(["check-ignore", "-z", "--stdin"], &input, &[0, 1])?;
         let ignored = ignored.split(|b| *b == 0).map(|p| PathBuf::from(OsStr::from_bytes(p))).collect();
         Ok((tracked, ignored))
     };

@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 /// checkout that is not in the cache yet.
 const LONGEST: Duration = Duration::from_secs(20);
 
+/// Variables that say where git finds its settings and itself.
+const INHERITED: &[&str] = &["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_EXEC_PATH"];
+
 /// A place to run git in.
 #[derive(Clone, Debug)]
 pub struct Git {
@@ -101,26 +104,16 @@ impl Git {
 
     /// What git printed, if it succeeded.
     pub fn read<S: AsRef<OsStr>>(&self, args: impl IntoIterator<Item = S>) -> Answer<Vec<u8>> {
-        self.run(args, b"").and_then(|(code, out, err)| match code {
-            0 => Ok(out),
-            _ => Err(complaint(&err)),
-        })
+        self.ask(args, b"")
     }
 
     /// Like `read`, with something to read on its standard input.
     pub fn ask<S: AsRef<OsStr>>(&self, args: impl IntoIterator<Item = S>, input: &[u8]) -> Answer<Vec<u8>> {
-        self.run(args, input).and_then(|(code, out, err)| match code {
-            0 => Ok(out),
-            _ => Err(complaint(&err)),
-        })
+        self.run(args, input, &[0])
     }
 
-    /// Exit code, output and errors.
-    pub fn run<S: AsRef<OsStr>>(
-        &self,
-        args: impl IntoIterator<Item = S>,
-        input: &[u8],
-    ) -> Answer<(i32, Vec<u8>, Vec<u8>)> {
+    /// Like `ask`, for a command that also ends with another of the codes in `fine`.
+    pub fn run<S: AsRef<OsStr>>(&self, args: impl IntoIterator<Item = S>, input: &[u8], fine: &[i32]) -> Answer<Vec<u8>> {
         let until = self.until.min(Instant::now() + LONGEST);
         if Instant::now() >= until {
             return Err(Trouble::too_slow());
@@ -130,12 +123,7 @@ impl Git {
         // cure may itself have been started by git (a hook, an alias), which then
         // tells its children which repo and index they are about.
         for (name, _) in std::env::vars_os() {
-            let bytes = name.as_bytes();
-            let about_settings = bytes.starts_with(b"GIT_CONFIG_GLOBAL")
-                || bytes.starts_with(b"GIT_CONFIG_SYSTEM")
-                || bytes.starts_with(b"GIT_CONFIG_NOSYSTEM")
-                || bytes == b"GIT_EXEC_PATH";
-            if bytes.starts_with(b"GIT_") && !about_settings {
+            if name.as_bytes().starts_with(b"GIT_") && !INHERITED.iter().any(|k| name == *k) {
                 command.env_remove(name);
             }
         }
@@ -153,7 +141,8 @@ impl Git {
             _ => Trouble(format!("git could not be started: {e}")),
         })?;
         match listen(&mut child, until) {
-            Some(answer) => Ok(answer),
+            Some((code, out, _)) if fine.contains(&code) => Ok(out),
+            Some((.., err)) => Err(complaint(&err)),
             None => {
                 // SAFETY: a plain signal to the group we made for this child, which
                 // has not been waited for, so the number cannot belong to anyone else.
@@ -282,7 +271,7 @@ impl Drop for Scratch {
     }
 }
 
-pub fn complaint(err: &[u8]) -> Trouble {
+fn complaint(err: &[u8]) -> Trouble {
     let text = String::from_utf8_lossy(err);
     let line = text
         .lines()
