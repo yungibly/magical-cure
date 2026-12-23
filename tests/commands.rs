@@ -3,6 +3,7 @@
 use serde_json::Value;
 use std::cell::RefCell;
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -173,6 +174,21 @@ fn sweep_takes_what_can_go_and_undo_brings_it_back() {
     assert!(home.worktree("done").join("done").exists());
 }
 
+/// It is found only when the sizes are.
+#[test]
+fn a_sweep_that_finds_another_repo_inside_has_nothing_to_do() {
+    let home = Home::new("inside");
+    home.git(&home.0.join("shop"), &["worktree", "prune"]);
+    std::fs::write(home.0.join("shop/.git/info/exclude"), "node_modules\n").unwrap();
+    let fork = home.worktree("done").join("node_modules/fork");
+    std::fs::create_dir_all(&fork).unwrap();
+    home.git(&fork, &["init", "-b", "main"]);
+    home.commit(&fork, "patch");
+    let (code, said) = home.cure(&["sweep", "shop", "-y"]);
+    assert!(code == 0 && !said.contains("Nothing was done"), "{code} {said}");
+    assert!(fork.join("patch").exists());
+}
+
 #[test]
 fn a_home_folder_that_is_a_repo() {
     let home = Home::new("home");
@@ -215,6 +231,24 @@ fn work_that_is_only_here_needs_force() {
 }
 
 #[test]
+fn an_agent_in_the_main_checkout() {
+    let home = Home::new("agent");
+    let shop = home.0.join("shop");
+    let mut agent = Command::new("python3");
+    agent.arg0("claude").args(["-c", "import time; time.sleep(60)"]).current_dir(&shop);
+    let mut agent = agent.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let path = shop.to_str().unwrap();
+    let (code, said) = home.cure(&["clear", path, "-y"]);
+    assert!(code == 2 && said.contains("claude is an agent."), "{said}");
+    // Undo would not start it again.
+    assert!(said.contains("Add --force to do it anyway.") && !said.contains("undo"), "{said}");
+    assert!(agent.try_wait().unwrap().is_none());
+    let (code, said) = home.cure(&["clear", path, "--force"]);
+    assert!(code == 0 && said.starts_with("Stopped claude") && shop.exists(), "{said}");
+    agent.wait().unwrap();
+}
+
+#[test]
 fn a_pinned_worktree_is_left_alone() {
     let home = Home::new("pin");
     let done = home.worktree("done");
@@ -242,14 +276,14 @@ fn a_removal_is_not_cut_in_the_middle() {
         }
     }
     let mut cure = Command::new(env!("CARGO_BIN_EXE_cure"));
-    home.env(cure.current_dir(&home.0).args(["sweep", "-y", "shop"]).stdout(std::process::Stdio::null()));
+    home.env(cure.current_dir(&home.0).args(["sweep", "-y", "shop"]).stdout(Stdio::null()));
     let mut cure = cure.spawn().unwrap();
     let names = || -> Vec<String> {
         std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()
     };
     let is_half_way = || names().iter().any(|n| n.starts_with(".cure-trash") && folder.join(n).join("node_modules").exists());
     while !is_half_way() && cure.try_wait().unwrap().is_none() {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(1));
     }
     // SAFETY: a program of ours that has not been waited for.
     unsafe { libc::kill(cure.id() as libc::pid_t, libc::SIGTERM) };
@@ -285,7 +319,7 @@ fn closing_the_terminal_ends_it() {
     ours.write_all(b"j").unwrap();
     drop(ours);
     let ended = (0..100).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
         cure.try_wait().unwrap().is_some()
     });
     let _ = cure.kill();

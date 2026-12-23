@@ -1,6 +1,6 @@
 use super::*;
-use crate::model::{BuildDir, Disk, Parent, ProcId, Stays, Step, Stop, Worktree};
-use crate::triage::tests::{main_checkout, repo, unit, world, worktree, NOW};
+use crate::model::{BuildDir, Disk, Parent, ProcId, Stays, Step, Stop};
+use crate::triage::tests::{main_checkout, repo, unit, with, world, worktree, NOW};
 
 const WAIT: i64 = 9 * 3600;
 
@@ -20,7 +20,7 @@ fn command_lines() {
     assert_eq!((args.command, args.dry_run, args.yes, args.words), ("sweep", true, false, vec![".".into()]));
     let args = parse("clear a b --yes --keep-branch").unwrap();
     assert_eq!((args.command, args.yes, args.force, args.words.len()), ("clear", true, false, 2));
-    assert!(!args.choices().branches);
+    assert!(args.keep_branch);
     assert_eq!(parse("clear -- --odd-name").unwrap().words, ["--odd-name"]);
     for (line, command) in [
         ("", "screen"), ("/", "screen"), ("--calm", "screen"), ("--demo", "screen"),
@@ -69,12 +69,6 @@ fn the_help_fits_a_page_and_names_every_option() {
     }
 }
 
-fn with(name: &str, edit: impl FnOnce(&mut Worktree)) -> Worktree {
-    let mut w = worktree(name);
-    edit(&mut w);
-    w
-}
-
 /// Two repos, five worktrees, some programs.
 fn machine() -> World {
     let vite = |pid, cwd: &str, port| {
@@ -87,7 +81,7 @@ fn machine() -> World {
         w.path = "/code/billing/.claude/worktrees/fix-cart".into();
         w.repo = "/code/billing/.git".into();
         w.landed = Landed::Open { ahead: 2 };
-        w.disk = Some(Disk { total: 5 << 20, builds: vec![], repos: vec![] });
+        w.disk = Some(Disk { total: 5 << 20, ..Disk::default() });
     });
     other.branch = Some("fix-cart".into());
     let at = |name: &str| format!("/code/shop/.claude/worktrees/{name}");
@@ -193,6 +187,13 @@ fn what_yes_does_not_cover() {
         said(&world, "redesign", false),
         ["redesign has work that is only here: 4 commits.", "Somebody uses redesign: claude is in it."]
     );
+    // What is on a disk that is not there cannot be checked.
+    let there = world.worktrees[4].clone();
+    (world.worktrees[4].exists, world.worktrees[4].unplugged) = (false, true);
+    for keep_branch in [false, true] {
+        assert_eq!(said(&world, "4711", keep_branch), ["4711 has work that is only here: its disk may not be connected."]);
+    }
+    world.worktrees[4] = there;
     // The commits stay on the branch; claude is still there.
     assert_eq!(said(&world, "redesign", true), ["Somebody uses redesign: claude is in it."]);
     world.worktrees[2].local_files = vec![".env".into()];
@@ -331,21 +332,24 @@ c
 
 #[test]
 fn what_is_said_afterwards() {
-    let gone = |undoable| Freed { disk: 60 << 20, memory: 0, undoable };
-    let plan = |n: usize, what: &What| Plan {
-        steps: vec![step("a", what.clone(), vec![]); n],
-        stays: vec![],
+    let done = |steps: Vec<(&str, What)>| {
+        let stop = Stop { root: ProcId { pid: 13, start: 1 }, title: "vite :5173".into(), members: vec![] };
+        let sized = |(name, what)| Step { disk: 60 << 20, ..step(name, what, vec![stop.clone()]) };
+        summary(&Plan { steps: steps.into_iter().map(sized).collect(), stays: vec![] })
     };
-    let removal = What::DeleteBranches { repo: repo("shop"), branches: vec![] };
-    for (plan, done, said) in [
-        (plan(1, &removal), vec![gone(true)], "Cleared a, which frees 60 MB of disk. `cure undo` brings it back."),
-        (plan(2, &removal), vec![gone(true); 2], "Cleared 2 things, which frees 120 MB of disk. `cure undo` brings them back."),
-        (plan(3, &removal), vec![gone(true), gone(false)], "Cleared 2 things, which frees 120 MB of disk. `cure undo` brings back the worktrees and branches."),
-        (plan(1, &What::Stop), vec![Freed::default()], "Stopped a."),
-        (plan(2, &What::Stop), vec![Freed::default(); 2], "Stopped 2 programs."),
-        (plan(2, &removal), vec![], "Nothing was cleared."),
+    let removal = || What::RemoveWorktree { worktree: Box::new(worktree("a")), repo: repo("shop"), branch: None };
+    let builds = || What::DeleteBuilds { root: "/code/app".into(), dirs: vec![] };
+    for (steps, said) in [
+        (vec![], "Nothing was cleared."),
+        (vec![("a", removal())], "Cleared a, which frees 60 MB of disk. `cure undo` brings it back."),
+        (vec![("a", removal()), ("b", removal())], "Cleared 2 worktrees, which frees 120 MB of disk. `cure undo` brings them back."),
+        // It is still there.
+        (vec![("app", builds())], "Deleted the build files of app and stopped vite :5173, which frees 60 MB of disk."),
+        (vec![("a", removal()), ("vite :5173", What::Stop)],
+            "Cleared a and stopped vite :5173, which frees 120 MB of disk. `cure undo` brings back the worktrees and branches."),
+        (vec![("vite :5173", What::Stop); 2], "Stopped 2 programs, which frees 120 MB of disk."),
     ] {
-        assert_eq!(summary(&plan, &done), said);
+        assert_eq!(done(steps), said);
     }
 }
 

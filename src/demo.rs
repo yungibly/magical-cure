@@ -2,7 +2,7 @@
 //!
 //! It behaves like the real one, only that nothing exists: repos come in one by
 //! one, numbers wobble, clearing takes a moment and undo brings things back.
-//! Every run is the same; `CURE_DEMO_SEED` gives another one.
+//! Every run is the same.
 
 use crate::engine::Backend;
 use crate::model::*;
@@ -25,7 +25,6 @@ pub enum Scene {
 
 pub struct Demo {
     begun: Instant,
-    now: Epoch,
     scene: Scene,
     /// How everything really is; the screen gets to know it bit by bit.
     truth: World,
@@ -38,16 +37,19 @@ pub struct Demo {
 
 enum Event {
     Send(Update),
-    Begin(Key),
     Clear(Box<Step>),
     Restore,
 }
 
-enum Kept {
-    Worktree(Box<Worktree>),
-    Branches(PathBuf, Vec<Branch>),
+/// What was cleared of a repo.
+struct Kept {
+    repo: PathBuf,
+    worktree: Option<Worktree>,
+    branches: Vec<Branch>,
 }
 
+/// A Tuesday afternoon.
+const NOW: Epoch = 1_766_502_000;
 const MB: u64 = 1024 * 1024;
 const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
@@ -56,29 +58,21 @@ const SAMPLE: f64 = 2.0;
 impl Demo {
     /// `CURE_DEMO_SCENE` is `tidy`, `empty` or `stubborn`; anything else is the usual mess.
     pub fn from_env() -> Self {
-        let var = |name: &str| std::env::var(name).unwrap_or_default();
-        let scene = match var("CURE_DEMO_SCENE").as_str() {
-            "tidy" => Scene::Tidy,
-            "empty" => Scene::Empty,
-            "stubborn" => Scene::Stubborn,
+        let scene = match std::env::var("CURE_DEMO_SCENE").as_deref() {
+            Ok("tidy") => Scene::Tidy,
+            Ok("empty") => Scene::Empty,
+            Ok("stubborn") => Scene::Stubborn,
             _ => Scene::Usual,
         };
-        Demo::new(scene, var("CURE_DEMO_SEED").parse().unwrap_or(7))
-    }
-
-    pub fn new(scene: Scene, seed: u64) -> Self {
-        // A Tuesday afternoon.
-        let now = 1_766_502_000;
         let mut demo = Demo {
             begun: Instant::now(),
-            now,
             scene,
-            truth: machine(scene, now),
+            truth: machine(scene),
             coming: VecDeque::new(),
             next_sample: 0.12,
             kept: Vec::new(),
             names: Vec::new(),
-            dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            dice: 0x5384_5412_7b09_6493,
         };
         demo.look(0.18);
         demo
@@ -87,8 +81,7 @@ impl Demo {
     /// Everything as it will be once the first look is over. For tests.
     #[cfg(test)]
     pub fn settled(scene: Scene) -> World {
-        let now = 1_766_502_000;
-        World { looking: false, ..machine(scene, now) }
+        World { looking: false, ..machine(scene) }
     }
 
     fn time(&self) -> f64 {
@@ -135,7 +128,7 @@ impl Demo {
     }
 
     fn sample(&mut self) -> Update {
-        let now = self.now + self.time() as i64;
+        let now = NOW + self.time() as i64;
         for i in 0..self.truth.units.len() {
             let (a, b) = (self.roll(), self.roll());
             let u = &mut self.truth.units[i];
@@ -170,7 +163,7 @@ impl Demo {
                         d.total -= d.builds_total();
                         d.builds.clear();
                     }
-                    self.kept.push(Kept::Worktree(Box::new(w)));
+                    self.kept.push(Kept { repo: w.repo.clone(), worktree: Some(w), branches: vec![] });
                 }
             }
             What::DeleteBranches { repo, branches } => {
@@ -179,7 +172,7 @@ impl Demo {
                     let named = |b: &Branch| branches.iter().any(|(n, _)| n == &b.name);
                     let (gone, stay) = all.into_iter().partition(named);
                     r.branches = stay;
-                    self.kept.push(Kept::Branches(repo.id.clone(), gone));
+                    self.kept.push(Kept { repo: repo.id.clone(), worktree: None, branches: gone });
                 }
             }
             What::DeleteBuilds { root, .. } => {
@@ -201,18 +194,11 @@ impl Demo {
     fn restore(&mut self) -> Update {
         let mut repos = Vec::new();
         for kept in std::mem::take(&mut self.kept) {
-            match kept {
-                Kept::Worktree(w) => {
-                    repos.push(w.repo.clone());
-                    self.truth.worktrees.push(*w);
-                }
-                Kept::Branches(id, mut branches) => {
-                    if let Some(r) = self.truth.repos.iter_mut().find(|r| r.id == id) {
-                        r.branches.append(&mut branches);
-                    }
-                    repos.push(id);
-                }
+            self.truth.worktrees.extend(kept.worktree);
+            if let Some(r) = self.truth.repos.iter_mut().find(|r| r.id == kept.repo) {
+                r.branches.extend(kept.branches);
             }
+            repos.push(kept.repo);
         }
         repos.sort();
         repos.dedup();
@@ -226,7 +212,6 @@ impl Demo {
     fn happen(&mut self, event: Event) -> Update {
         match event {
             Event::Send(u) => u,
-            Event::Begin(key) => Update::Clearing(key),
             Event::Restore => self.restore(),
             Event::Clear(step) => {
                 let result = self.clear(&step);
@@ -247,7 +232,7 @@ impl Demo {
 
 impl Backend for Demo {
     fn world(&self) -> World {
-        World { now: self.now, looking: true, here: self.truth.here.clone(), machine: self.truth.machine, ..World::default() }
+        World { now: NOW, looking: true, here: self.truth.here.clone(), machine: self.truth.machine, ..World::default() }
     }
 
     fn next(&mut self, patience: Duration) -> Option<Update> {
@@ -278,7 +263,7 @@ impl Backend for Demo {
         self.names.clear();
         let mut at = 0.0;
         for step in plan.steps {
-            self.plan_in(at, Event::Begin(step.key.clone()));
+            self.plan_in(at, Event::Send(Update::Clearing(step.key.clone())));
             at += 0.25 + 0.25 * self.roll() + if step.stops.is_empty() { 0.0 } else { 0.2 };
             self.plan_in(at, Event::Clear(Box::new(step)));
         }
@@ -310,8 +295,8 @@ fn home() -> PathBuf {
     std::env::var_os("HOME").filter(|h| h.len() > 1).map_or("/home/you".into(), PathBuf::from)
 }
 
-fn machine(scene: Scene, now: Epoch) -> World {
-    let mut m = Maker { world: World { now, looking: true, here: home().join("code/storefront"), ..World::default() }, pid: 4100 };
+fn machine(scene: Scene) -> World {
+    let mut m = Maker { world: World { now: NOW, looking: true, here: home().join("code/storefront"), ..World::default() }, pid: 4100 };
     m.world.machine = Machine {
         mem_total: 31_900 * MB,
         mem_used: 7_100 * MB,
@@ -425,21 +410,20 @@ impl Maker {
             "claude/seo-titles", "claude/fix-flaky-cart-test", "claude/wishlist", "claude/lazy-routes", "codex/price-format",
             "codex/empty-cart", "claude/order-emails", "claude/dark-footer", "claude/bump-node",
         ];
-        let now = self.world.now;
         if let Some(r) = self.world.repos.iter_mut().find(|r| r.name == "storefront") {
             for (i, name) in done.iter().enumerate() {
                 r.branches.push(Branch {
                     name: name.to_string(),
                     sha: sha(name),
                     landed: if i % 3 == 0 { Landed::Squashed } else { Landed::Merged },
-                    last_commit: now - (i as i64 + 6) * 2 * DAY,
+                    last_commit: NOW - (i as i64 + 6) * 2 * DAY,
                 });
             }
         }
         let lantern = home().join("code/lantern");
         if let Some(w) = self.world.worktrees.iter_mut().find(|w| w.path == lantern) {
-            let target = BuildDir { path: lantern.join("target"), name: "target".into(), bytes: 8_310 * MB, touched: now - 23 * DAY };
-            w.touched = now - 23 * DAY;
+            let target = BuildDir { path: lantern.join("target"), name: "target".into(), bytes: 8_310 * MB, touched: NOW - 23 * DAY };
+            w.touched = NOW - 23 * DAY;
             w.disk = Some(Disk { total: 8_352 * MB, builds: vec![target], repos: vec![] });
         }
     }
@@ -447,7 +431,7 @@ impl Maker {
     fn repo(&mut self, name: &str, source_mb: u64) {
         let main = home().join("code").join(name);
         let id = main.join(".git");
-        self.world.repos.push(Repo { id: id.clone(), name: name.into(), main: main.clone(), bare: false, base: "main".into(), branches: Vec::new() });
+        self.world.repos.push(Repo { id: id.clone(), name: name.into(), main: main.clone(), base: "main".into(), ..Repo::default() });
         self.world.worktrees.push(Worktree {
             path: main,
             repo: id,
@@ -456,16 +440,10 @@ impl Maker {
             head: sha(name),
             is_main: true,
             exists: true,
-            pinned: None,
             landed: Landed::Base,
-            behind: 0,
-            changes: Vec::new(),
-            commits: Vec::new(),
-            local_files: Vec::new(),
-            touched: self.world.now - 5 * HOUR,
-            disk: Some(Disk { total: source_mb * MB, builds: Vec::new(), repos: vec![] }),
-            midway: None,
-            trouble: None,
+            touched: NOW - 5 * HOUR,
+            disk: Some(Disk { total: source_mb * MB, ..Disk::default() }),
+            ..Worktree::default()
         });
     }
 
@@ -473,7 +451,7 @@ impl Maker {
         let main = home().join("code").join(repo);
         let path = main.join(".claude/worktrees").join(name);
         let builds = if disk_mb > 30 {
-            vec![BuildDir { path: path.join("node_modules"), name: "node_modules".into(), bytes: disk_mb * MB * 4 / 5, touched: self.world.now - age }]
+            vec![BuildDir { path: path.join("node_modules"), name: "node_modules".into(), bytes: disk_mb * MB * 4 / 5, touched: NOW - age }]
         } else {
             Vec::new()
         };
@@ -483,18 +461,11 @@ impl Maker {
             name: name.into(),
             branch: Some(branch.into()),
             head: sha(branch),
-            is_main: false,
             exists: true,
-            pinned: None,
             landed: Landed::Nothing,
-            behind: 0,
-            changes: Vec::new(),
-            commits: Vec::new(),
-            local_files: Vec::new(),
-            touched: self.world.now - age,
+            touched: NOW - age,
             disk: Some(Disk { total: disk_mb * MB, builds, repos: vec![] }),
-            midway: None,
-            trouble: None,
+            ..Worktree::default()
         });
         self.world.worktrees.last_mut().expect("just added")
     }
@@ -526,8 +497,8 @@ impl Maker {
             members,
             memory: mb * MB,
             cpu: 0.0,
-            started: self.world.now - up,
-            active: self.world.now - idle,
+            started: NOW - up,
+            active: NOW - idle,
             cwd: Some(cwd.into()),
             cwd_gone: false,
             parent: Parent::Somebody,

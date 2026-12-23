@@ -37,10 +37,26 @@ struct Made {
     discovering: AtomicUsize,
     discovered: AtomicUsize,
     /// Holds up a result that has already been read.
-    inspect_gate: Mutex<Option<Arc<Gate>>>,
-    discover_gate: Mutex<Option<Arc<Gate>>>,
-    measure_gate: Mutex<Option<Arc<Gate>>>,
-    step_gate: Mutex<Option<Arc<Gate>>>,
+    inspect_gate: Place,
+    discover_gate: Place,
+    measure_gate: Place,
+    step_gate: Place,
+}
+
+/// Where there may be a gate. It holds up the first who comes along.
+#[derive(Default)]
+struct Place(Mutex<Option<Arc<Gate>>>);
+
+impl Place {
+    fn close(&self) -> Arc<Gate> {
+        self.0.lock().unwrap().insert(Arc::default()).clone()
+    }
+    fn pass(&self) {
+        let gate = self.0.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+    }
 }
 
 impl Eyes for Arc<Made> {
@@ -63,20 +79,14 @@ impl Eyes for Arc<Made> {
                 found(id);
             }
         }
-        let gate = self.discover_gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.pass();
-        }
+        self.discover_gate.pass();
         self.discovering.fetch_sub(1, SeqCst);
     }
     fn inspect(&self, id: &Path, _: Epoch) -> Option<(Repo, Vec<Worktree>)> {
         self.inspected.fetch_add(1, SeqCst);
         assert!(!id.starts_with("/code/cursed"), "on purpose");
         let seen = self.repos.lock().unwrap().iter().find(|(r, _)| r.id == id).cloned();
-        let gate = self.inspect_gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            gate.pass();
-        }
+        self.inspect_gate.pass();
         seen.map(|(repo, mut worktrees)| {
             worktrees.iter_mut().for_each(|w| w.disk = None);
             // Each time it gets to know one more branch.
@@ -88,22 +98,17 @@ impl Eyes for Arc<Made> {
             (repo, worktrees)
         })
     }
-    fn measure(&self, checkout: &Path, nested: &[PathBuf]) -> Disk {
+    fn measure(&self, checkout: &Path, worktrees: &[PathBuf]) -> Disk {
         assert!(!checkout.ends_with("b") || self.repos.lock().unwrap().len() == 1, "on purpose");
-        let gate = self.measure_gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.pass();
-        }
+        self.measure_gate.pass();
         let build = BuildDir { path: checkout.join("target"), name: "target".into(), bytes: 30, touched: 1 };
-        Disk { total: 100 + nested.len() as u64, builds: vec![build], repos: vec![] }
+        let nested = worktrees.iter().filter(|w| *w != checkout && w.starts_with(checkout)).count();
+        Disk { total: 100 + nested as u64, builds: vec![build], repos: vec![] }
     }
     fn run(&self, plan: &Plan, send: &mut dyn FnMut(Update)) {
         for step in &plan.steps {
             send(Update::Clearing(step.key.clone()));
-            let gate = self.step_gate.lock().unwrap().clone();
-            if let Some(gate) = gate {
-                gate.pass();
-            }
+            self.step_gate.pass();
             if let What::RemoveWorktree { worktree, .. } = &step.what {
                 for (_, worktrees) in self.repos.lock().unwrap().iter_mut() {
                     worktrees.retain(|w| w.path != worktree.path);
@@ -219,8 +224,7 @@ fn who_is_there_is_known_before_the_first_repo_shows_up() {
 fn an_old_reading_never_replaces_a_newer_one() {
     let made = shop();
     let (shared, updates) = bare(&made);
-    let gate = Arc::new(Gate::default());
-    *made.inspect_gate.lock().unwrap() = Some(gate.clone());
+    let gate = made.inspect_gate.close();
     let id = repo("shop").id;
     let slow = {
         let (shared, id) = (shared.clone(), id.clone());
@@ -241,8 +245,7 @@ fn what_was_cleared_does_not_come_back() {
     let (shared, updates) = bare(&made);
     let id = repo("shop").id;
     shared.read(&id, false);
-    let gate = Arc::new(Gate::default());
-    *made.inspect_gate.lock().unwrap() = Some(gate.clone());
+    let gate = made.inspect_gate.close();
     let slow = {
         let (shared, id) = (shared.clone(), id.clone());
         thread::spawn(move || shared.read(&id, true))
@@ -304,14 +307,12 @@ fn what_can_go_is_measured_first() {
 #[test]
 fn a_rescan_replaces_the_one_that_is_running() {
     let made = shop();
-    let gate = Arc::new(Gate::default());
-    *made.discover_gate.lock().unwrap() = Some(gate.clone());
+    let gate = made.discover_gate.close();
     let mut engine = engine(&made, Scope::Everywhere);
     gate.wait_for_somebody();
     engine.rescan();
     engine.rescan();
     engine.rescan();
-    *made.discover_gate.lock().unwrap() = None;
     gate.open();
     let seen = until(&mut engine, "looked");
     assert_eq!(seen.iter().filter(|s| *s == "repo shop: shop a b").count(), 1, "{seen:?}");
@@ -327,9 +328,7 @@ fn a_rescan_replaces_the_one_that_is_running() {
 fn dropping_it_does_not_wait_for_anybody_who_looks() {
     for which in 0..3 {
         let made = shop();
-        let gate = Arc::new(Gate::default());
-        let hold = [&made.inspect_gate, &made.discover_gate, &made.measure_gate][which];
-        *hold.lock().unwrap() = Some(gate.clone());
+        let gate = [&made.inspect_gate, &made.discover_gate, &made.measure_gate][which].close();
         let engine = engine(&made, Scope::Everywhere);
         gate.wait_for_somebody();
         let start = Instant::now();
@@ -364,8 +363,7 @@ fn branches_are_judged_until_there_is_no_progress() {
 #[test]
 fn quitting_waits_for_the_step_but_not_for_the_plan() {
     let made = shop();
-    let gate = Arc::new(Gate::default());
-    *made.step_gate.lock().unwrap() = Some(gate.clone());
+    let gate = made.step_gate.close();
     let mut engine = engine(&made, Scope::Everywhere);
     until(&mut engine, "looked");
     let mut both = remove(&worktree("a"));

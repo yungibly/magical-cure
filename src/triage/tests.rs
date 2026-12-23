@@ -25,18 +25,11 @@ pub fn worktree(name: &str) -> Worktree {
         name: name.into(),
         branch: Some(format!("claude/{name}")),
         head: "a1b2c3".into(),
-        is_main: false,
         exists: true,
-        pinned: None,
         landed: Landed::Merged,
-        behind: 0,
-        changes: vec![],
-        commits: vec![],
-        local_files: vec![],
         touched: NOW - 2 * DAY,
-        disk: Some(Disk { total: 50 * MB, builds: vec![], repos: vec![] }),
-        midway: None,
-        trouble: None,
+        disk: Some(Disk { total: 50 * MB, ..Disk::default() }),
+        ..Worktree::default()
     }
 }
 
@@ -87,7 +80,7 @@ fn changes(n: usize) -> Vec<Change> {
     (0..n).map(|i| Change { code: "??".into(), path: format!("f{i}") }).collect()
 }
 
-fn with(name: &str, edit: impl FnOnce(&mut Worktree)) -> Worktree {
+pub fn with(name: &str, edit: impl FnOnce(&mut Worktree)) -> Worktree {
     let mut w = worktree(name);
     edit(&mut w);
     w
@@ -232,6 +225,12 @@ fn worktrees() {
         (
             about(|w| (w.exists, w.landed, w.branch) = (false, Landed::Unknown, None), vec![]),
             "in progress: !folder is gone, but its commits could not be checked",
+        ),
+        // Or perhaps it is not.
+        (about(|w| (w.exists, w.unplugged) = (false, true), vec![]), "in progress: !its disk may not be connected"),
+        (
+            about(|w| (w.exists, w.unplugged, w.pinned) = (false, true, Some("on the usb disk".into())), vec![]),
+            "kept: !on the usb disk",
         ),
         (
             about(|w| (w.exists, w.pinned) = (false, Some("on the usb disk".into())), vec![]),
@@ -434,6 +433,10 @@ fn programs() {
         u.parent = Parent::Agent(1);
         u
     };
+    let managed = |mut u: Unit| {
+        u.parent = Parent::Service;
+        u
+    };
     let new = |mut u: Unit| {
         u.started = NOW - 30;
         u
@@ -473,6 +476,7 @@ fn programs() {
         // Never called left behind.
         ("service", vec![], unit(5, "postgres", Kind::Service, "/srv/x", 90 * DAY), None),
         ("service, no folder", vec![], gone(unit(5, "docker", Kind::Service, "/srv/x", 90 * DAY)), None),
+        ("run by the service manager", vec![], gone(managed(vite("/srv/x", 90 * DAY))), None),
         ("shell", vec![], gone(unit(5, "zsh", Kind::Shell, "/srv/x", 90 * DAY)), None),
         ("editor", vec![], gone(unit(5, "nvim", Kind::Editor, "/srv/x", 90 * DAY)), None),
         // An agent is never swept, only mentioned.
@@ -488,14 +492,6 @@ fn programs() {
         let row = rows.iter().find(|i| matches!(i.key, Key::Unit(_))).map(say);
         assert_eq!(row.as_deref(), should, "{what}");
     }
-}
-
-#[test]
-fn a_program_that_the_service_manager_runs_is_not_left_behind() {
-    let mut u = unit(5, "vite", Kind::Server, "/srv/x", 90 * DAY);
-    u.parent = Parent::Service;
-    u.cwd_gone = true;
-    assert!(all(&world(vec![], vec![u])).is_empty());
 }
 
 #[test]

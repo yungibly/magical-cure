@@ -330,27 +330,34 @@ impl Plan {
 
     /// `Clear 5 worktrees and stop 3 programs?`
     pub fn headline(&self) -> String {
+        match self.deeds(false).as_str() {
+            "" => "There is nothing to clear.".into(),
+            deeds => format!("{}?", capital(deeds)),
+        }
+    }
+
+    /// `clear 5 worktrees and stop 3 programs`, or `cleared 5 worktrees` if it `is_done`.
+    pub fn deeds(&self, is_done: bool) -> String {
+        let [clear, delete, stop] =
+            if is_done { ["cleared", "deleted", "stopped"] } else { ["clear", "delete", "stop"] };
         let mut parts = Vec::new();
         if let Some(what) = name_or_count(&self.worktrees(), "worktrees") {
-            parts.push(format!("clear {what}"));
+            parts.push(format!("{clear} {what}"));
         }
         if let Some(whose) = name_or_count(&self.built(), "checkouts") {
-            parts.push(format!("delete the build files of {whose}"));
+            parts.push(format!("{delete} the build files of {whose}"));
         }
         let t = self.totals();
         if t.branches > 0 {
-            parts.push(format!("delete {}", count(t.branches, "merged branch", "merged branches")));
+            parts.push(format!("{delete} {}", count(t.branches, "merged branch", "merged branches")));
         }
-        let programs: Vec<String> = self.programs(|_| true);
+        // Programs that stopped with their worktree go without saying.
+        let goes_along = |s: &Step| matches!(s.what, What::RemoveWorktree { .. });
+        let programs = self.programs(|s| !(is_done && goes_along(s)));
         if let Some(what) = name_or_count(&programs, "programs") {
-            parts.push(format!("stop {what}"));
+            parts.push(format!("{stop} {what}"));
         }
-        let text = and(&parts);
-        let mut letters = text.chars();
-        match letters.next() {
-            None => "There is nothing to clear.".into(),
-            Some(first) => format!("{}{}?", first.to_uppercase(), letters.as_str()),
-        }
+        and(&parts)
     }
 
     /// What came of it: `5 worktrees cleared, 460 MB back.`
@@ -422,7 +429,7 @@ impl Plan {
         roots.map(|name| name.to_string_lossy().into_owned()).collect()
     }
 
-    fn programs(&self, of: fn(&Step) -> bool) -> Vec<String> {
+    fn programs(&self, of: impl Fn(&Step) -> bool) -> Vec<String> {
         self.steps.iter().filter(|s| of(s)).flat_map(|s| &s.stops).map(|s| s.title.clone()).collect()
     }
 }
@@ -434,6 +441,12 @@ fn name_or_count(names: &[String], what: &str) -> Option<String> {
         [one] => Some(one.clone()),
         many => Some(format!("{} {what}", many.len())),
     }
+}
+
+/// `Clear it`
+pub fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map_or(String::new(), |first| format!("{}{}", first.to_uppercase(), letters.as_str()))
 }
 
 /// `a, b and c`

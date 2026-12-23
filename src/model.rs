@@ -24,7 +24,7 @@ pub struct World {
     pub here: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Machine {
     pub mem_total: u64,
     pub mem_used: u64,
@@ -56,7 +56,7 @@ pub struct Branch {
 }
 
 /// Where the commits of a branch or worktree are, seen from the base branch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Landed {
     /// This *is* the base branch.
     Base,
@@ -71,6 +71,7 @@ pub enum Landed {
     /// The branch has no commits at all.
     Unborn,
     /// Could not be determined. Treat as work that would be lost.
+    #[default]
     Unknown,
 }
 
@@ -81,7 +82,7 @@ impl Landed {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Worktree {
     pub path: PathBuf,
     /// [`Repo::id`].
@@ -93,6 +94,8 @@ pub struct Worktree {
     pub is_main: bool,
     /// False if the folder is gone and only git's record of it is left.
     pub exists: bool,
+    /// It is gone, but so is everything else on the disk that it was on.
+    pub unplugged: bool,
     /// `git worktree lock`, with its reason (may be empty).
     pub pinned: Option<String>,
     pub landed: Landed,
@@ -205,7 +208,7 @@ pub struct Unit {
     pub parent: Parent,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProcId {
     pub pid: u32,
     /// Start time in clock ticks since boot (field 22 of /proc/PID/stat). Pids
@@ -221,8 +224,7 @@ pub struct Member {
     pub memory: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// claude, codex, opencode, ...
     Agent,
@@ -260,6 +262,10 @@ impl Unit {
             Some(p) if self.kind != Kind::Agent => format!("{} :{p}", self.label),
             _ => self.label.clone(),
         }
+    }
+
+    pub fn has(&self, pid: u32) -> bool {
+        self.members.iter().any(|m| m.id.pid == pid)
     }
 
     pub fn is_somebody(&self) -> bool {

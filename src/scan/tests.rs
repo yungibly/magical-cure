@@ -1,6 +1,6 @@
 //! Real repos in a temporary folder, in every state we claim to tell apart.
 
-use super::git::{inspect, inspect_worktree};
+use super::git::{inspect, inspect_worktree, is_unplugged};
 use crate::model::{Branch, Epoch, Landed, Repo, Worktree};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -898,6 +898,30 @@ fn a_folder_that_is_gone_or_not_what_it_was() {
     fs::remove_dir_all(&path).unwrap();
     kit.git(&kit.shop, &["worktree", "lock", "--reason", "on a stick", "inside"]);
     assert_eq!(kit.look("inside").pinned.as_deref(), Some("on a stick"));
+}
+
+#[test]
+fn a_disk_that_is_not_connected() {
+    let kit = Kit::new();
+    let root = kit.shop.join("root");
+    write(&root, "mnt/usb/other/file", "");
+    write(&root, "media/data/other/file", "");
+    write(&root, "media/me/stick/other/file", "");
+    fs::create_dir_all(root.join("mnt/empty")).unwrap();
+    for (path, is) in [
+        ("mnt/usb/wt/x", false), ("mnt/empty/wt/x", true), ("mnt/none/wt/x", true),
+        ("media/data/x", false), ("media/none/x", true),
+        ("media/me/stick/wt/x", false), ("media/me/none/wt/x", true), ("run/media/me/stick/x", true),
+        ("home/me/none/wt/x", false),
+    ] {
+        assert_eq!(is_unplugged(&root.join(path), &root), is, "{path}");
+    }
+    // Git remembers where it was.
+    kit.worktree("feature");
+    assert!(!kit.look("feature").unplugged);
+    write(&kit.shop, ".git/worktrees/feature/gitdir", "/mnt/no-such-disk/feature/.git\n");
+    let away = kit.look("feature");
+    assert_eq!((away.exists, away.unplugged), (false, true));
 }
 
 #[test]

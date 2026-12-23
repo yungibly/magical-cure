@@ -67,14 +67,10 @@ impl Engine {
         Engine::with(Box::new(ThisMachine), scope, false)
     }
 
-    /// Look at everything once and return what was found.
-    pub fn collect(scope: Scope) -> World {
-        Engine::with(Box::new(ThisMachine), scope, true).settle(true)
-    }
-
-    /// The same without the disk sizes, which take the longest.
-    pub fn collect_quick(scope: Scope) -> World {
-        Engine::with(Box::new(ThisMachine), scope, true).settle(false)
+    /// Look at everything once and return what was found. The disk sizes take the
+    /// longest.
+    pub fn collect(scope: Scope, sizes: bool) -> World {
+        Engine::with(Box::new(ThisMachine), scope, true).settle(sizes)
     }
 
     /// Fill in the sizes of these checkouts in a world that was collected quickly.
@@ -82,9 +78,7 @@ impl Engine {
         let all: Vec<PathBuf> = world.worktrees.iter().map(|w| w.path.clone()).collect();
         for w in &mut world.worktrees {
             if w.exists && w.disk.is_none() && checkouts.contains(&w.path) {
-                let nested: Vec<PathBuf> =
-                    all.iter().filter(|p| **p != w.path && p.starts_with(&w.path)).cloned().collect();
-                w.disk = Some(ThisMachine.measure(&w.path, &nested));
+                w.disk = Some(ThisMachine.measure(&w.path, &all));
             }
         }
     }
@@ -336,7 +330,7 @@ impl State {
                 // An agent may work in there from elsewhere.
                 let works_here = |u: &Unit| {
                     let mut locks = self.worktrees().filter_map(Worktree::locked_by);
-                    locks.any(|pid| u.members.iter().any(|m| m.id.pid == pid))
+                    locks.any(|pid| u.has(pid))
                 };
                 let ours = |u: &&Unit| u.cwd.as_deref().is_some_and(is_ours) || works_here(u);
                 units.iter().filter(ours).cloned().collect()
@@ -640,23 +634,18 @@ impl Shared {
     fn measure(&self) {
         loop {
             let ready = |s: &State| s.looked && s.acting == 0 && s.next_to_measure().is_some();
-            let (checkout, nested) = {
+            let (checkout, all) = {
                 let Some(mut state) = self.wait(Duration::from_secs(60), ready) else { return };
                 if !ready(&state) {
                     continue;
                 }
                 let Some(checkout) = state.next_to_measure() else { continue };
                 state.measuring.insert(checkout.path.clone());
-                let nested: Vec<PathBuf> = state
-                    .worktrees()
-                    .map(|w| &w.path)
-                    .filter(|p| **p != checkout.path && p.starts_with(&checkout.path))
-                    .cloned()
-                    .collect();
-                (checkout, nested)
+                let all: Vec<PathBuf> = state.worktrees().map(|w| w.path.clone()).collect();
+                (checkout, all)
             };
             let start = Instant::now();
-            let measure = || self.eyes.measure(&checkout.path, &nested);
+            let measure = || self.eyes.measure(&checkout.path, &all);
             let disk = catch_unwind(AssertUnwindSafe(measure)).unwrap_or_default();
 
             let mut state = self.lock();
@@ -812,7 +801,8 @@ trait Eyes: Send + Sync {
     /// Repos to find right away next time.
     fn remember(&self, _ids: &[PathBuf]) {}
     fn inspect(&self, id: &Path, now: Epoch) -> Option<(Repo, Vec<Worktree>)>;
-    fn measure(&self, checkout: &Path, nested: &[PathBuf]) -> Disk;
+    /// Leaves out other `worktrees` inside it.
+    fn measure(&self, checkout: &Path, worktrees: &[PathBuf]) -> Disk;
     fn run(&self, plan: &Plan, send: &mut dyn FnMut(Update));
 }
 
@@ -835,8 +825,8 @@ impl Eyes for ThisMachine {
     fn inspect(&self, id: &Path, now: Epoch) -> Option<(Repo, Vec<Worktree>)> {
         scan::git::inspect(id, now)
     }
-    fn measure(&self, checkout: &Path, nested: &[PathBuf]) -> Disk {
-        scan::disk::measure(checkout, nested)
+    fn measure(&self, checkout: &Path, worktrees: &[PathBuf]) -> Disk {
+        scan::disk::measure(checkout, worktrees)
     }
     fn run(&self, plan: &Plan, send: &mut dyn FnMut(Update)) {
         act::run::run(plan, send)

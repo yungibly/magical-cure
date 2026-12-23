@@ -303,14 +303,12 @@ fn inspect(repo: &Repo, path: &Path) -> Option<Worktree> {
         exists,
         pinned: lock.map(|l| l.trim_end().to_owned()),
         landed,
-        behind: 0,
         changes,
-        commits: Vec::new(),
         local_files,
         touched: NOW - 2 * DAY,
         disk: Some(Disk { total: 5000, builds, repos: vec![] }),
         midway,
-        trouble: None,
+        ..Worktree::default()
     })
 }
 
@@ -400,16 +398,9 @@ fn pretend(names: &[&str]) -> World {
         head: "abc".into(),
         is_main,
         exists: true,
-        pinned: None,
         landed: if is_main { Landed::Base } else { Landed::Merged },
-        behind: 0,
-        changes: vec![],
-        commits: vec![],
-        local_files: vec![],
-        touched: 0,
-        disk: Some(Disk { total: 100 << 20, builds: vec![], repos: vec![] }),
-        midway: None,
-        trouble: None,
+        disk: Some(Disk { total: 100 << 20, ..Disk::default() }),
+        ..Worktree::default()
     };
     let mut worktrees = vec![worktree("/shop", true)];
     worktrees.extend(names.iter().map(|n| worktree(n, false)));
@@ -471,6 +462,7 @@ fn a_main_checkout_is_never_removed() {
     let [Step { what: What::DeleteBuilds { dirs, .. }, stops, disk, .. }] = &plan.steps[..] else { panic!("{plan:?}") };
     assert_eq!((dirs.len(), stops.len(), *disk), (1, 1, 30 << 20));
     assert_eq!(plan.headline(), "Delete the build files of shop and stop vite :5173?");
+    assert_eq!(plan.deeds(true), "deleted the build files of shop and stopped vite :5173");
 
     // In a bare repo, that is the checkout of the base branch.
     world.repos[0].bare = true;
@@ -561,6 +553,8 @@ fn plans_and_results_in_words() {
     let next = Key::Unit(ProcId { pid: 2, start: 1 });
     let plan = plan_of(&world, &[at("/a"), at("/b"), at("/c"), Key::Branches("/shop/.git".into()), next.clone()]);
     assert_eq!(plan.headline(), "Clear 3 worktrees, delete 1 merged branch and stop 2 programs?");
+    // One of them goes with its worktree.
+    assert_eq!(plan.deeds(true), "cleared 3 worktrees, deleted 1 merged branch and stopped next :5173");
     let totals = plan.totals();
     assert_eq!((totals.worktrees, totals.branches, totals.programs, totals.builds), (3, 1, 2, 0));
     assert_eq!((totals.disk, totals.memory), (300 << 20, (150 << 20) + 10));

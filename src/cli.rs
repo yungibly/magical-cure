@@ -5,12 +5,12 @@
 //! work that is only here, and every refusal says what to do instead.
 
 use crate::act;
-use crate::act::plan::Choices;
+use crate::act::plan::{capital, Choices};
 use crate::engine::{now, Backend, Engine};
-use crate::model::{Freed, Group, Item, Key, Kind, Landed, Plan, Policy, Repo, Unit, Update, What, World};
+use crate::model::{Group, Item, Key, Kind, Landed, Plan, Policy, Repo, Step, Unit, Update, What, World, Worktree};
 use crate::scan::procs::Sampler;
 use crate::scan::repos::Scope;
-use crate::triage::{self, ago, amount, bytes, count, tilde};
+use crate::triage::{self, ago, amount, bytes, tilde};
 use crate::tui;
 use crate::tui::surface::{fit, width};
 use serde::Serialize;
@@ -167,7 +167,6 @@ impl Args {
         let mut args = args.into_iter().peekable();
         match args.peek().map(String::as_str) {
             Some("-V" | "--version") => return Ok(Args { command: "version", ..all }),
-            Some("-h" | "--help") => return Ok(Args { command: "help", ..all }),
             Some(first) => {
                 if let Some(command) = COMMANDS.iter().find(|c| **c == first) {
                     all.command = command;
@@ -245,10 +244,6 @@ impl Args {
             },
             _ => Ok(self),
         }
-    }
-
-    fn choices(&self) -> Choices {
-        Choices { branches: !self.keep_branch }
     }
 
     /// The folders to look in. Fails if one is not there: a typo must not turn
@@ -416,15 +411,14 @@ fn table(world: &World, items: &[Item], room: usize, paint: Paint) -> String {
         .collect();
     let heads = ["", "", "", "", "memory", "disk", "idle"];
     let mut wide: Vec<usize> = (0..7)
-        .map(|c| cells.iter().map(|row| width(&row[c])).max().unwrap_or(0))
-        .map(|w| if w == 0 { 0 } else { w.max(4) })
+        .map(|c| match cells.iter().map(|row| width(&row[c])).max().unwrap_or(0) {
+            0 => 0,
+            w => w.max(4).max(width(heads[c])),
+        })
         .collect();
-    for c in 4..7 {
-        wide[c] = if wide[c] == 0 { 0 } else { wide[c].max(width(heads[c])) };
-    }
     // The name gives way last.
     for (column, least) in [(RUNNING, 10), (REPO, 0), (RUNNING, 0), (REASON, 12), (NAME, 10)] {
-        let total: usize = GAP + wide.iter().filter(|w| **w > 0).map(|w| w + GAP).sum::<usize>() - GAP;
+        let total: usize = wide.iter().filter(|w| **w > 0).map(|w| w + GAP).sum();
         wide[column] = wide[column].saturating_sub(total.saturating_sub(room)).max(least.min(wide[column]));
         if column == REPO && total > room {
             wide[REPO] = 0;
@@ -456,9 +450,8 @@ fn table(world: &World, items: &[Item], room: usize, paint: Paint) -> String {
             }
             group = Some(item.group);
         }
-        let kept = item.group == Group::Kept
-            && matches!(&item.key, Key::Worktree(p) if world.worktree(p).is_some_and(|w| w.pin().is_some()));
-        out += if kept { "♡ " } else { "  " };
+        let pinned = matches!(&item.key, Key::Worktree(p) if world.worktree(p).is_some_and(|w| w.pin().is_some()));
+        out += if pinned { "♡ " } else { "  " };
         out += &line(cells, &|c, t| match c {
             NAME | RUNNING => t.into(),
             REASON if item.careful && item.group != Group::Kept => paint.amber(t),
@@ -600,13 +593,12 @@ fn screen(args: &Args) -> Result<i32, Fail> {
         }
         return list(args);
     }
-    let is_set = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0");
     let backend: Box<dyn Backend> = if args.demo {
         Box::new(crate::demo::Demo::from_env())
     } else {
         Box::new(Engine::new(args.scope()?))
     };
-    let calm = args.calm || is_set("CURE_CALM") || is_set("NO_COLOR");
+    let calm = args.calm || std::env::var("CURE_CALM").is_ok_and(|v| !v.is_empty() && v != "0");
     let options = tui::Options { policy: args.policy.clone(), calm };
     tui::run(backend, options).map_err(|e| (1, format!("The screen could not be shown: {e}.")))?;
     Ok(0)
@@ -614,7 +606,7 @@ fn screen(args: &Args) -> Result<i32, Fail> {
 
 fn list(args: &Args) -> Result<i32, Fail> {
     let scope = args.scope()?;
-    let world = looking(|| Engine::collect(scope));
+    let world = looking(|| Engine::collect(scope, true));
     let items = triage::items(&world, &args.policy);
     let shown = if args.all { triage::everything(&world, &args.policy) } else { items.clone() };
     if args.json {
@@ -642,21 +634,21 @@ fn list(args: &Args) -> Result<i32, Fail> {
 
 fn sweep(args: &Args) -> Result<i32, Fail> {
     let scope = args.scope()?;
-    let mut world = looking(|| Engine::collect_quick(scope));
+    let mut world = looking(|| Engine::collect(scope, false));
     let go = |world: &World| -> Vec<Item> {
         let mut items = triage::items(world, &args.policy);
         items.retain(|i| i.group == Group::CanGo);
         items
     };
     let items = go(&world);
+    measure(&mut world, &items);
+    // While measuring, another repo may turn up in one of them.
+    let items = go(&world);
     if items.is_empty() {
         print(&format!("{}\n", triage::sentence(&world, &triage::items(&world, &args.policy))));
         return Ok(0);
     }
-    measure(&mut world, &items);
-    let items = go(&world);
-    let plan = act::plan::clear(&world, &items.iter().collect::<Vec<_>>(), args.choices());
-    carry_out(plan, args, &[])
+    carry_out(&world, &items, args, &[])
 }
 
 fn clear(args: &Args) -> Result<i32, Fail> {
@@ -683,12 +675,11 @@ fn clear(args: &Args) -> Result<i32, Fail> {
         return Err((2, refusal));
     }
     let doubts: Vec<String> = chosen.iter().flat_map(|i| doubts(&world, i, args.keep_branch)).collect();
-    let keys: Vec<Key> = chosen.iter().map(|i| i.key.clone()).collect();
-    let chosen: Vec<Item> = chosen.into_iter().cloned().collect();
-    measure(&mut world, &chosen);
-    let rows = triage::everything(&world, &args.policy);
-    let items: Vec<&Item> = keys.iter().filter_map(|k| rows.iter().find(|r| r.key == *k)).collect();
-    carry_out(act::plan::clear(&world, &items, args.choices()), args, &doubts)
+    measure(&mut world, chosen.iter().copied());
+    let measured = triage::everything(&world, &args.policy);
+    let items: Vec<Item> =
+        chosen.iter().filter_map(|c| measured.iter().find(|r| r.key == c.key).cloned()).collect();
+    carry_out(&world, &items, args, &doubts)
 }
 
 fn stop(args: &Args) -> Result<i32, Fail> {
@@ -702,27 +693,18 @@ fn stop(args: &Args) -> Result<i32, Fail> {
     let rows = triage::everything(&world, &args.policy);
     let mut units: Vec<&Unit> = Vec::new();
     for word in &args.words {
-        let found = find(&world, &rows, word);
+        let mut found = find(&world, &rows, word);
+        let is_program = found.iter().any(|i| matches!(i.key, Key::Unit(_)));
         // The name of a worktree stands for what was started in it.
-        let places: Vec<&Item> =
-            found.iter().copied().filter(|i| matches!(i.key, Key::Worktree(_))).collect();
-        let programs: Vec<&Item> =
-            found.into_iter().filter(|i| matches!(i.key, Key::Unit(_))).collect();
-        let ids = if programs.is_empty() && !places.is_empty() {
-            let place = only_one(word, places, &world, &rows)?;
-            let theirs = place.running.iter().filter_map(|id| world.unit(*id));
-            let ours: Vec<_> = theirs
-                .filter(|u| !u.is_somebody() && u.kind != Kind::Service)
-                .map(|u| u.root)
-                .collect();
-            if ours.is_empty() {
-                return Err((3, format!("Nothing runs in {} that could be stopped.", place.name)));
-            }
-            ours
-        } else {
-            only_one(word, programs, &world, &rows)?.running.clone()
-        };
-        for unit in ids.iter().filter_map(|id| world.unit(*id)) {
+        found.retain(|i| if is_program { matches!(i.key, Key::Unit(_)) } else { matches!(i.key, Key::Worktree(_)) });
+        let item = only_one(word, found, &world, &rows)?;
+        let running = item.running.iter().filter_map(|id| world.unit(*id));
+        let ours: Vec<&Unit> =
+            running.filter(|u| is_program || !u.is_somebody() && u.kind != Kind::Service).collect();
+        if ours.is_empty() {
+            return Err((3, format!("Nothing runs in {} that could be stopped.", item.name)));
+        }
+        for unit in ours {
             if !units.iter().any(|u| u.root == unit.root) {
                 units.push(unit);
             }
@@ -730,48 +712,51 @@ fn stop(args: &Args) -> Result<i32, Fail> {
     }
     let items: Vec<Item> = units.iter().map(|u| triage::item_of(&world, u)).collect();
     let doubts: Vec<String> = items.iter().flat_map(|i| doubts(&world, i, false)).collect();
-    let plan = act::plan::clear(&world, &items.iter().collect::<Vec<_>>(), args.choices());
-    carry_out(plan, args, &doubts)
+    carry_out(&world, &items, args, &doubts)
 }
 
 /// Show, ask, do, report. `doubts` are what `-y` does not cover.
-fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
+fn carry_out(world: &World, items: &[Item], args: &Args, doubts: &[String]) -> Result<i32, Fail> {
+    let choices = Choices { branches: !args.keep_branch };
+    let plan = act::plan::clear(world, &items.iter().collect::<Vec<_>>(), choices);
     let paint = Paint::here();
     let own = ancestors();
-    let mut members = plan.steps.iter().flat_map(|s| &s.stops).flat_map(|s| {
-        s.members.iter().chain([&s.root]).map(move |m| (m.pid, s.title.as_str()))
-    });
-    if let Some((_, title)) = members.find(|(pid, _)| own.contains(pid)) {
+    let mut stops = plan.steps.iter().flat_map(|s| &s.stops);
+    if let Some(stop) = stops.find(|s| s.members.iter().any(|m| own.contains(&m.pid))) {
         return Err((2, format!(
-            "This would stop {title}, which is where this command came from. Do it from another place."
+            "This would stop {}, which is where this command came from. Do it from another place.",
+            stop.title
         )));
     }
-    let (disk, memory) = plan.steps.iter().fold((0, 0), |(d, m), s| (d + s.disk, m + s.memory));
-    let frees = |verb: &str| amount(disk, memory).map_or(String::new(), |a| format!(" It {verb} {a}."));
+    let t = plan.totals();
+    let frees = |verb: &str| amount(t.disk, t.memory).map_or(String::new(), |a| format!(" It {verb} {a}."));
     let warnings: String =
         doubts.iter().map(|d| format!("{}\n", paint.amber(&clean(d)))).collect();
+    let steps = describe(&plan, paint);
 
     if args.dry_run {
         let needs = if doubts.is_empty() { "" } else { " It needs --force." };
-        print(&format!("{}\n{warnings}Nothing was done.{}{needs}\n", describe(&plan, paint), frees("would free")));
+        print(&format!("{steps}\n{warnings}Nothing was done.{}{needs}\n", frees("would free")));
         return Ok(0);
     }
     if plan.steps.is_empty() {
-        print(&describe(&plan, paint));
+        print(&steps);
         return Err((1, "Nothing was done.".into()));
     }
     if !args.force && !(args.yes && doubts.is_empty()) {
         let can_ask = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         if args.yes || !can_ask {
-            print(&format!("{}\n{warnings}", describe(&plan, paint)));
+            print(&format!("{steps}\n{warnings}"));
             let (option, effect) = match (doubts.is_empty(), args.command) {
                 (true, _) => ("-y", "do it"),
                 (false, "stop") => ("--force", "stop it anyway"),
+                // Programs and build files do not come back.
+                (false, _) if t.worktrees == 0 => ("--force", "do it anyway"),
                 (false, _) => ("--force", "clear it anyway; `cure undo` can bring it back"),
             };
             return Err((2, format!("Nothing was done. Add {option} to {effect}.")));
         }
-        print(&format!("{}\n{warnings}{}{} [y/N] ", describe(&plan, paint), clean(&plan.headline()), frees("frees")));
+        print(&format!("{steps}\n{warnings}{}{} [y/N] ", clean(&plan.headline()), frees("frees")));
         let mut answer = String::new();
         let _ = std::io::stdin().lock().read_line(&mut answer);
         if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
@@ -779,26 +764,28 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
         }
     }
 
-    let mut done: Vec<Freed> = Vec::new();
+    let mut done = Plan::default();
     let mut failed = false;
     finish_the_step_first();
     act::run::run(&plan, &mut |update| {
         if matches!(update, Update::Clearing(_)) && ENDING.load(Ordering::Relaxed) {
-            print(&format!("{} The rest was not begun.\n", summary(&plan, &done)));
+            print(&format!("{} The rest was not begun.\n", summary(&done)));
             std::process::exit(1);
         }
         let Update::Cleared(outcome) = update else { return };
-        let name = clean(&outcome.name);
         match outcome.result {
             Ok(freed) => {
+                let steps = plan.steps.iter().filter(|s| s.key == outcome.key);
+                let steps = steps.map(|s| Step { disk: freed.disk, memory: freed.memory, ..s.clone() }).collect();
+                let one = Plan { steps, stays: vec![] };
                 if plan.steps.len() > 1 {
-                    print(&format!("{} {name}\n", if is_stop(&plan) { "stopped" } else { "cleared" }));
+                    print(&format!("{}\n", clean(&one.deeds(true))));
                 }
-                done.push(freed);
+                done.steps.extend(one.steps);
             }
             Err(why) => {
                 failed = true;
-                print(&format!("{name} is still there: {}\n", clean(&why)));
+                print(&format!("{} is still there: {}\n", clean(&outcome.name), clean(&why)));
             }
         }
     });
@@ -806,7 +793,7 @@ fn carry_out(plan: Plan, args: &Args, doubts: &[String]) -> Result<i32, Fail> {
         failed = true;
         print(&format!("{} stays: {}\n", clean(&stays.name), clean(&stays.why)));
     }
-    print(&format!("{}\n", summary(&plan, &done)));
+    print(&format!("{}\n", summary(&done)));
     Ok(i32::from(failed))
 }
 
@@ -826,28 +813,21 @@ fn finish_the_step_first() {
     }
 }
 
-fn is_stop(plan: &Plan) -> bool {
-    plan.steps.iter().all(|s| matches!(s.what, What::Stop))
-}
-
-/// `Cleared 3 things, which frees 1.2 GB of disk. cure undo brings them back.`
-fn summary(plan: &Plan, done: &[Freed]) -> String {
-    let what = match (plan.steps.as_slice(), done.len()) {
-        (_, 0) => return "Nothing was cleared.".into(),
-        ([step], 1) => clean(&step.name),
-        (_, n) if is_stop(plan) => count(n, "program", "programs"),
-        (_, n) => count(n, "thing", "things"),
-    };
-    let verb = if is_stop(plan) { "Stopped" } else { "Cleared" };
-    let (disk, memory) = done.iter().fold((0, 0), |(d, m), f| (d + f.disk, m + f.memory));
-    let frees = amount(disk, memory).map_or(String::new(), |a| format!(", which frees {a}"));
-    let undo = match done.iter().filter(|f| f.undoable).count() {
-        0 => "",
-        1 if done.len() == 1 => " `cure undo` brings it back.",
-        n if n == done.len() => " `cure undo` brings them back.",
+/// `Cleared 3 worktrees, which frees 1.2 GB of disk. cure undo brings them back.`
+fn summary(done: &Plan) -> String {
+    if done.steps.is_empty() {
+        return "Nothing was cleared.".into();
+    }
+    let t = done.totals();
+    let frees = amount(t.disk, t.memory).map_or(String::new(), |a| format!(", which frees {a}"));
+    let stopped = done.steps.iter().filter(|s| matches!(s.what, What::Stop)).count();
+    let undo = match (t.worktrees + t.branches, t.builds + stopped) {
+        (0, _) => "",
+        (1, 0) => " `cure undo` brings it back.",
+        (_, 0) => " `cure undo` brings them back.",
         _ => " `cure undo` brings back the worktrees and branches.",
     };
-    format!("{verb} {what}{frees}.{undo}")
+    format!("{}{frees}.{undo}", capital(&clean(&done.deeds(true))))
 }
 
 /// Pids of the programs this one was started from.
@@ -886,14 +866,9 @@ fn doubts(world: &World, item: &Item, keep_branch: bool) -> Vec<String> {
                 return out;
             }
             // Commits are safe on a branch that stays.
-            let stays = keep_branch
-                && w.branch.is_some()
-                && matches!(w.landed, Landed::Open { .. })
-                && w.changes.is_empty()
-                && w.local_files.is_empty()
-                && w.midway.is_none()
-                && w.trouble.is_none();
-            if item.careful && !stays {
+            let landed = if keep_branch && w.branch.is_some() { Landed::Nothing } else { w.landed.clone() };
+            let is_safe = triage::work(&Worktree { landed, ..w.clone() }).is_none();
+            if item.careful && !is_safe {
                 out.push(format!("{} has work that is only here: {}.", item.name, item.reason));
             }
             if let Some(who) = triage::company(world, w) {
@@ -917,9 +892,9 @@ fn disturbs(unit: &Unit) -> Option<String> {
     Some(format!("{} is {why}.", unit.title()))
 }
 
-fn measure(world: &mut World, items: &[Item]) {
+fn measure<'a>(world: &mut World, items: impl IntoIterator<Item = &'a Item>) {
     let paths: Vec<PathBuf> = items
-        .iter()
+        .into_iter()
         .filter_map(|i| match &i.key {
             Key::Worktree(path) | Key::Builds(path) => Some(path.clone()),
             _ => None,
@@ -937,7 +912,7 @@ fn look_for(words: &[String], sizes: bool) -> World {
         .map(|w| is_path(w).then(|| untilde(w).canonicalize().ok()).flatten().filter(|p| p.is_dir()))
         .collect();
     let scope = folders.map_or(Scope::Everywhere, Scope::Only);
-    looking(|| if sizes { Engine::collect(scope) } else { Engine::collect_quick(scope) })
+    looking(|| Engine::collect(scope, sizes))
 }
 
 fn is_path(word: &str) -> bool {
@@ -969,7 +944,7 @@ fn find<'a>(world: &World, rows: &'a [Item], word: &str) -> Vec<&'a Item> {
         found.extend(at(&path));
     }
     if let Ok(pid) = word.parse::<u32>() {
-        found.extend(units(world, rows, |u| u.members.iter().any(|m| m.id.pid == pid)));
+        found.extend(units(world, rows, |u| u.has(pid)));
     }
     found.sort_by(|a, b| a.key.cmp(&b.key));
     found.dedup_by(|a, b| a.key == b.key);
@@ -1089,7 +1064,7 @@ fn pin(args: &Args, on: bool) -> Result<i32, Fail> {
     found.retain(|i| matches!(i.key, Key::Worktree(_)));
     let item = only_one(word, found, &world, &rows)?;
     let Key::Worktree(path) = &item.key else { unreachable!() };
-    let w = world.worktree(path).ok_or((3, format!("{} is gone.", item.name)))?;
+    let (Some(w), Some(repo)) = (world.worktree(path), repo_of(&world, item)) else { unreachable!() };
     let name = clean(&item.name);
     if w.is_main {
         return Err((2, format!("{name} is a main checkout. cure never removes those.")));
@@ -1098,7 +1073,6 @@ fn pin(args: &Args, on: bool) -> Result<i32, Fail> {
         print(&format!("{name} is {}.\n", if on { "pinned already" } else { "not pinned" }));
         return Ok(0);
     }
-    let repo = world.repo(&w.repo).ok_or((1, format!("The repo of {name} is gone.")))?;
     crate::engine::pin(repo, w, on).map_err(|why| (1, format!("That did not work: {why}")))?;
     print(&if on {
         format!("{name} is pinned. cure leaves it alone until `cure unpin {name}`.\n")
