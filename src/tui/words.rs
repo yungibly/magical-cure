@@ -168,7 +168,7 @@ pub fn program(row: triage::Row) -> Item {
 
 // ------------------------------------------------------------------- plans
 
-/// `Clear 7 things?`
+/// `Clear 7 things?` What they are is told below it.
 pub fn question(plan: &Plan) -> String {
     let all = |f: fn(&What) -> bool| plan.steps.iter().all(|s| f(&s.what));
     let n = plan.steps.len();
@@ -261,12 +261,27 @@ pub fn deeds(plan: &Plan, world: &World) -> Vec<Fact> {
         let place = u.cwd.as_ref().map(|c| format!(" in {}", tilde(c))).unwrap_or_default();
         say(label, format!("{}{place}", count(u.members.len(), "process")), Tone::Soft);
     }
+    let mut label = "careful";
+    for step in &plan.steps {
+        let What::RemoveWorktree { worktree, .. } = &step.what else { continue };
+        // Agents and editors have been named above.
+        let is_named = step.stops.iter().any(|s| world.unit(s.root).is_some_and(|u| u.is_somebody()));
+        if let Some(who) = triage::company(world, worktree).filter(|_| !is_named) {
+            say(label, if one { who } else { format!("{}: {who}", step.name) }, Tone::Amber);
+            label = "";
+        }
+    }
     let mut label = "only here";
     for step in &plan.steps {
         if let Some(k) = &step.keeps {
             say(label, if one { k.clone() } else { format!("{}: {k}", step.name) }, Tone::Amber);
             label = "";
         }
+    }
+    let mut label = "stays";
+    for stays in &plan.stays {
+        say(label, format!("{}: {}", stays.name, stays.why), Tone::Soft);
+        label = "";
     }
     if !one {
         say("worktrees", trees.join(", "), Tone::Faint);
@@ -297,54 +312,28 @@ pub fn comfort(plan: &Plan) -> &'static str {
     }
 }
 
-/// `5 worktrees cleared, 460 MB back. u undoes it.`
-pub fn result(outcomes: &[Outcome], plan: &Plan) -> String {
-    let done: Vec<_> = outcomes.iter().filter(|o| o.result.is_ok()).collect();
+/// `5 worktrees cleared. 460 MB back.`, or what could not be done; why not is
+/// on the rows.
+pub fn result(plan: &Plan, outcomes: &[Outcome]) -> String {
     let failed: Vec<_> = outcomes.iter().filter(|o| o.result.is_err()).collect();
-    let (mut disk, mut memory, mut undoable) = (0, 0, false);
-    for freed in done.iter().filter_map(|o| o.result.as_ref().ok()) {
-        disk += freed.disk;
-        memory += freed.memory;
-        undoable |= freed.undoable;
-    }
-    let mut out = String::new();
-    if !done.is_empty() {
-        let all = |f: fn(&Key) -> bool| done.iter().all(|o| f(&o.key));
-        let one = done.len() == 1;
-        let branches = plan.steps.iter().find_map(|s| match &s.what {
-            What::DeleteBranches { branches, .. } => Some(branches.len()),
-            _ => None,
-        });
-        out = if all(|k| matches!(k, Key::Unit(_))) {
-            if one { format!("{} stopped", done[0].name) } else { format!("{} programs stopped", done.len()) }
-        } else if let (true, Some(n)) = (all(|k| matches!(k, Key::Branches(_))), branches) {
-            format!("{} deleted", count(n, "branch"))
-        } else if one {
-            format!("{} cleared", done[0].name)
-        } else if all(|k| matches!(k, Key::Worktree(_))) {
-            format!("{} worktrees cleared", done.len())
-        } else {
-            format!("{} things cleared", done.len())
-        };
-        let back = match (disk, memory) {
-            (d, 0) if d > 0 => bytes(d),
-            (d, m) => amount(d, m),
-        };
-        if !back.is_empty() {
-            out += &format!(", {back} back");
-        }
-        out += ".";
-    }
+    let all = plan.result(outcomes);
+    let back = |text: &str| Some(text.split_once(" back.")?.0.rsplit_once(", ")?.1.to_string());
+    let good = outcomes.len() - failed.len();
     match failed.as_slice() {
-        [] if undoable => out += " u undoes it.",
-        [] => {}
-        [one] => {
-            let why = one.result.as_ref().err().map(String::as_str).unwrap_or("");
-            out += &format!(" {} is still here: {}.", one.name, why.trim_end_matches('.'));
+        [] => match back(&all) {
+            // What came of it is one thing, what it was good for another.
+            Some(amount) => all.replacen(&format!(", {amount}"), &format!(". {amount}"), 1),
+            None => all,
+        },
+        [..] if good == 0 && failed.len() > 1 => "None of them could be cleared. The rows say why.".into(),
+        [one] if good == 0 => format!("{} could not be cleared. Its row says why.", one.name),
+        few => {
+            let who = if let [one] = few { one.name.clone() } else { format!("{} things", few.len()) };
+            let amount = back(&all).map(|a| format!(", {a} back")).unwrap_or_default();
+            let rest = if good == 1 { "The other one is gone".into() } else { format!("The other {good} are gone") };
+            format!("{who} could not be cleared. {rest}{amount}.")
         }
-        many => out += &format!(" {} are still here; the rows say why.", many.len()),
     }
-    out.trim_start().to_string()
 }
 
 pub fn back_again(restored: &Restored) -> String {

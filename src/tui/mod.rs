@@ -3,7 +3,6 @@
 pub mod app;
 pub mod magic;
 mod pager;
-mod standin;
 pub mod surface;
 mod terminal;
 #[cfg(test)]

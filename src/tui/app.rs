@@ -2,10 +2,10 @@
 //! and the time is told, so everything can be tested by feeding events.
 
 use super::magic::{Area, Magic};
-use super::standin::{self as plan, Choices};
 use super::surface::Surface;
 use super::view;
 use super::words::{self, Fact};
+use crate::act::plan::{self, Choices};
 use crate::triage;
 use crate::model::{
     Epoch, Group, Item, Key, Outcome, Plan, Policy, ProcId, Restored, Step, Unit, Update, What, World,
@@ -211,10 +211,7 @@ impl App {
         } else {
             triage::sentence(&self.world, &self.still_here())
         };
-        match text.split_once(". ") {
-            Some((first, rest)) => (format!("{first}."), rest.into()),
-            None => (text, String::new()),
-        }
+        in_two(&text)
     }
 
     /// What was cleared no longer counts, even while its light is still there.
@@ -424,7 +421,10 @@ impl App {
                 self.magic.finish(area, self.time);
             }
         }
-        self.say(words::result(&run.outcomes, &run.plan), if failed > 0 { f64::INFINITY } else { NOTICE });
+        let undoable = |o: &Outcome| o.result.as_ref().is_ok_and(|f| f.undoable);
+        let hint = if run.outcomes.iter().any(undoable) { " u undoes it." } else { "" };
+        let text = words::result(&run.plan, &run.outcomes) + hint;
+        self.say(text, if failed > 0 { f64::INFINITY } else { NOTICE });
         self.refresh();
     }
 
@@ -823,14 +823,23 @@ impl App {
         if self.is_running() {
             return;
         }
-        let choices = Choices { branches: true };
+        let choices = Choices::default();
         let plan = self.plan(&keys, choices);
         if plan.steps.is_empty() {
-            self.say("There is nothing in it to clear.", NOTICE);
+            self.say_stays(&plan);
             return;
         }
         self.sheet = Some(Sheet { plan, keys, choices, top: 0 });
         self.refresh();
+    }
+
+    /// Nothing of a plan can be done; this is why.
+    fn say_stays(&mut self, plan: &Plan) {
+        let text = match plan.stays.first() {
+            Some(s) => format!("{} stays: {}.", s.name, s.why.trim_end_matches('.')),
+            None => "There is nothing here to clear.".into(),
+        };
+        self.say(text, NOTICE);
     }
 
     fn plan(&self, keys: &[Key], choices: Choices) -> Plan {
@@ -851,11 +860,10 @@ impl App {
         }
         let plan = plan::trim(&self.world, &path);
         if plan.steps.is_empty() {
-            let measured = self.world.worktree(&path).is_some_and(|w| w.disk.is_some());
-            self.say(if measured { "No build files in there." } else { "Still measuring that one." }, NOTICE);
+            self.say_stays(&plan);
             return;
         }
-        self.sheet = Some(Sheet { plan, keys: Vec::new(), choices: Choices { branches: true }, top: 0 });
+        self.sheet = Some(Sheet { plan, keys: Vec::new(), choices: Choices::default(), top: 0 });
         self.refresh();
     }
 
@@ -1099,5 +1107,13 @@ impl Run {
 
     pub fn is_waiting(&self, key: &Key) -> bool {
         self.waiting.contains(key)
+    }
+}
+
+/// The first sentence, which is what matters, and the rest.
+fn in_two(text: &str) -> (String, String) {
+    match text.split_once(". ") {
+        Some((first, rest)) => (format!("{first}."), rest.into()),
+        None => (text.into(), String::new()),
     }
 }

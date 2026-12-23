@@ -165,11 +165,12 @@ fn plan(steps: Vec<(Key, What)>) -> Plan {
         name: "x".into(),
         what,
         stops: vec![],
+        somebody: vec![],
         disk: 0,
         memory: 0,
         keeps: None,
     };
-    Plan { steps: steps.into_iter().map(step).collect() }
+    Plan { steps: steps.into_iter().map(step).collect(), stays: vec![] }
 }
 
 fn remove(w: &Worktree) -> Plan {

@@ -13,9 +13,6 @@ mod triage;
 mod tui;
 
 fn main() {
-    let options = tui::Options { policy: model::Policy::default(), calm: std::env::args().any(|a| a == "--calm") };
-    if let Err(e) = tui::run(Box::new(demo::Demo::from_env()), options) {
-        eprintln!("cure: {e}");
-        std::process::exit(1);
-    }
+    let args = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned());
+    std::process::exit(cli::main(args.collect()));
 }

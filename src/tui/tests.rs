@@ -212,7 +212,7 @@ fn a_failure_stays_on_its_row_with_the_reason() {
     s.press("s");
     s.carry_out(&["fix-cart-rounding"]);
     s.wait(60.0);
-    assert!(s.screen().contains("fix-cart-rounding is still here: it does not stop."), "{}", s.screen());
+    assert!(s.screen().contains("fix-cart-rounding could not be cleared."), "{}", s.screen());
     s.press("j");
     let (_, y) = s.find("fix-cart-rounding");
     assert!(s.screen().lines().nth(y).unwrap().contains("it does not stop"));

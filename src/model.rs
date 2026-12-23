@@ -307,6 +307,16 @@ impl Default for Policy {
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub steps: Vec<Step>,
+    /// What was asked for but is not going to happen.
+    pub stays: Vec<Stays>,
+}
+
+/// Something that cannot be cleared as things are, and why, in a few plain words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stays {
+    pub key: Key,
+    pub name: String,
+    pub why: String,
 }
 
 /// One thing that is cleared; succeeds or fails as a whole.
@@ -317,6 +327,9 @@ pub struct Step {
     pub what: What,
     /// Units stopped first. If one refuses to stop, the step fails.
     pub stops: Vec<Stop>,
+    /// Who is in there right now, by [`Unit::label`], agents first. Worth a
+    /// warning. Agents and editors are in `stops` too; a shell is left alone.
+    pub somebody: Vec<String>,
     pub disk: u64,
     pub memory: u64,
     /// What is only here and will be kept for undo, in words: `2 commits, 3 unsaved files`.
