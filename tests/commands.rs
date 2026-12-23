@@ -368,8 +368,8 @@ fn a_worker_goes_with_its_worktree() {
         std::fs::write(home.0.join("worker.py"), "import time; time.sleep(60)").unwrap();
         let line = "python3 ../../../../worker.py >/dev/null 2>&1 & echo $!";
         let mut shell = Command::new("setsid");
-        // An agent that runs this test would count as its owner.
-        shell.env_clear().env("PATH", std::env::var("PATH").unwrap());
+        // An agent that runs this test would count as its owner. This one has ended.
+        shell.env_clear().env("PATH", std::env::var("PATH").unwrap()).env("CLAUDE_PID", "4194303");
         let out = shell.args(["sh", "-c", line]).current_dir(folder).output().unwrap();
         String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
     };

@@ -291,7 +291,10 @@ impl Sampler {
         if !is_adopted && (in_a_shell || !hints.by_agent) {
             return Parent::Somebody;
         }
-        if hints.service == Some(root.id.pid) || slice == Slice::Service || draft.kind == Kind::Service {
+        // An agent or a terminal may itself run in a service. What came from there did
+        // not come from the service manager.
+        let by_hand = hints.by_agent || root.on_tty;
+        if hints.service == Some(root.id.pid) || draft.kind == Kind::Service || slice == Slice::Service && !by_hand {
             return Parent::Service;
         }
         // The shell it was started from is still open, or it holds a terminal of
@@ -559,7 +562,10 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// Tests may themselves run in something systemd started.
+    /// The mark of an agent that has ended.
+    const GONE: &str = "CLAUDE_PID=4194303";
+
+    /// Tests may themselves run in something systemd started, as they do on GitHub.
     fn left_alone() -> Parent {
         match table::parse_cgroup(&std::fs::read_to_string("/proc/self/cgroup").unwrap()) {
             Slice::Service => Parent::Service,
@@ -692,11 +698,11 @@ subprocess.run(['pyright', '@/wait.py'], executable='python3', cwd='@/main/node_
         let gone = stage.detach(&stage.folder("c"), &with(4_194_303));
         let mut sampler = Sampler::new();
         assert_eq!(stage.unit(&mut sampler, known, |u| u.label == "vite").parent, Parent::Agent(agent.pid));
-        assert_eq!(stage.unit(&mut sampler, gone, |u| u.label == "vite").parent, left_alone());
+        assert_eq!(stage.unit(&mut sampler, gone, |u| u.label == "vite").parent, Parent::Nobody);
         // The same for what it has put into a tmux.
         let tmux = "exec -a tmux python3 -c \"import subprocess
 subprocess.run(['vite', '@/wait.py'], executable='python3', start_new_session=True)\"";
-        for (folder, pid, parent) in [("d", agent.pid, Parent::Agent(agent.pid)), ("e", 4_194_303, left_alone())] {
+        for (folder, pid, parent) in [("d", agent.pid, Parent::Agent(agent.pid)), ("e", 4_194_303, Parent::Nobody)] {
             let folder = stage.folder(folder);
             stage.detach(&folder, &format!("export CLAUDE_PID={pid}; {tmux}"));
             let found = until(|| {
@@ -717,7 +723,7 @@ subprocess.run(['vite', '@/wait.py'], executable='python3', start_new_session=Tr
         assert!(agent.start > server.start);
         stage.unit(&mut Sampler::new(), agent, |u| u.kind == Kind::Agent);
         std::fs::write(stage.dir.join("pid"), agent.pid.to_string()).unwrap();
-        assert_eq!(stage.unit(&mut Sampler::new(), server, |u| u.label == "vite").parent, left_alone());
+        assert_eq!(stage.unit(&mut Sampler::new(), server, |u| u.label == "vite").parent, Parent::Nobody);
     }
 
     /// `kitty` holds a terminal with a shell in it, in which `line` is typed.
@@ -805,9 +811,9 @@ while True: os.read(fd, 4096)";
         let tree = stage.folder("tree");
         let mut start = |line: &str, label: &str| {
             let owned = stage.detach(&tree, &format!("{env} {line}"));
-            let left = stage.detach(&tree, line);
+            let left = stage.detach(&tree, &format!("{GONE} {line}"));
             let unit = stage.unit(&mut sampler, left, |u| u.label == label);
-            assert_eq!((unit.kind, unit.parent, unit.cwd.as_ref()), (Kind::Other, left_alone(), Some(&tree)));
+            assert_eq!((unit.kind, unit.parent, unit.cwd.as_ref()), (Kind::Other, Parent::Nobody, Some(&tree)));
             (owned, left)
         };
         let all = [
@@ -818,12 +824,15 @@ while True: os.read(fd, 4096)";
         ];
         let installed = stage.detach(&tree, "exec sleep 100");
         let is_in = |units: &[Unit], id: ProcId| units.iter().any(|u| u.members.iter().any(|m| m.id == id));
+        // Nothing says that this one came from an agent, so a service may need it.
+        let unsigned = stage.detach(&tree, "exec python3 @/worker.py");
+        until(|| (is_in(&sampler.sample().0, unsigned) == (left_alone() == Parent::Nobody)).then_some(()));
         let (units, _) = sampler.sample();
         assert!(all.iter().all(|(owned, left)| is_in(&units, *left) && !is_in(&units, *owned)));
         // SAFETY: a process this test started.
         unsafe { libc::kill(agent.pid as i32, libc::SIGKILL) };
         for (owned, _) in all {
-            assert_eq!(stage.unit(&mut sampler, owned, |_| true).parent, left_alone());
+            assert_eq!(stage.unit(&mut sampler, owned, |_| true).parent, Parent::Nobody);
         }
         assert!(!is_in(&sampler.sample().0, installed));
 
@@ -859,8 +868,8 @@ os.wait(); time.sleep(100)\"";
         std::fs::write(stage.dir.join("chatty.py"), "import time\nwhile True: print('no jobs', flush=True); time.sleep(.1)")
             .unwrap();
         std::fs::write(stage.dir.join("busy.py"), "while True: pass").unwrap();
-        let chatty = stage.detach(&stage.dir, "exec python3 chatty.py > log");
-        let busy = stage.detach(&stage.dir, "exec python3 busy.py");
+        let chatty = stage.detach(&stage.dir, &format!("{GONE} exec python3 chatty.py > log"));
+        let busy = stage.detach(&stage.dir, &format!("{GONE} exec python3 busy.py"));
         // cure ls takes a single look.
         until(|| {
             let unit = stage.unit(&mut Sampler::new(), busy, |_| true);
