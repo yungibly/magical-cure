@@ -142,7 +142,7 @@ fn a_row_that_goes_hands_the_cursor_to_its_neighbour() {
 #[test]
 fn marks_survive_a_new_look_and_are_cleared_together() {
     let mut s = Stage::usual();
-    s.go_to("scratch");
+    s.go_to(&std::env::var("CURE_AT").unwrap_or("scratch".into()));
     s.press("space");
     s.go_to("search-facets");
     s.press("space r");
@@ -191,6 +191,11 @@ fn search_finds_branches_programs_and_ports() {
         assert_eq!(s.app.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), [name]);
         s.press("esc");
     }
+    s.press("/ c l a u d e");
+    assert_eq!(s.app.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["checkout-redesign", "webhooks-retry"]);
+    s.press("/");
+    assert!(s.app.rows.len() > 5, "branches that begin with claude/");
+    s.press("esc");
     s.press("/ z z z");
     assert!(s.screen().contains("Nothing matches"));
 }
@@ -266,7 +271,7 @@ fn one_program_can_be_stopped_alone() {
 #[test]
 fn the_branch_can_stay() {
     let mut s = Stage::usual();
-    s.go_to("scratch");
+    s.go_to(&std::env::var("CURE_AT").unwrap_or("scratch".into()));
     s.press("x b");
     assert!(s.screen().contains("the branch claude/scratch stays"), "{}", s.screen());
     let plan = s.carry_out(&[]);
@@ -375,7 +380,26 @@ fn an_open_row_shows_its_programs_in_reach_of_the_cursor() {
 fn dump() {
     let Some(dir) = std::env::var_os("CURE_FRAMES") else { return };
     let light = std::env::var_os("CURE_LIGHT").is_some();
-    let mut s = Stage::new(Demo::settled(Scene::Usual), (100, 30));
+    let mut world = Demo::settled(Scene::Usual);
+    if std::env::var_os("CURE_LONG").is_some() {
+        let w = &mut world.worktrees;
+        w[1].name = "日本語の作業ツリー-レビュー待ち".into();
+        w[2].name = "agent-4f1c2a90-rewrite-the-whole-checkout-flow-with-new-payment-provider-and-tests".into();
+        w[3].branch = Some("feature/TEAM-12345-a-branch-name-that-nobody-will-ever-type-again-because-it-is-far-too-long-for-anyone".into());
+        world.repos[0].name = "ショップ-storefront-monorepo".into();
+        let mut size = std::env::var("CURE_LONG").unwrap().split('x').map(|n| n.parse().unwrap()).collect::<Vec<usize>>();
+        let (rows, cols) = (size.pop().unwrap(), size.pop().unwrap());
+        let mut s = Stage::new(world, (cols, rows));
+        s.theme = Theme::on(Depth::True, (0x17, 0x18, 0x1c), (0xdd, 0xdd, 0xe2));
+        s.go_to(&std::env::var("CURE_AT").unwrap_or("scratch".into()));
+        s.press("j enter");
+        let mut out = Vec::new();
+        Painter::new(Depth::True).paint(s.app.shown.surface.as_ref().unwrap(), &mut out).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("long.ans"), out).unwrap();
+        println!("{}", s.screen());
+        return;
+    }
+    let mut s = Stage::new(world, (100, 30));
     s.theme = if light { Theme::on(Depth::True, (0xfd, 0xf6, 0xe3), (0x40, 0x48, 0x50)) } else { Theme::on(Depth::True, (0x17, 0x18, 0x1c), (0xdd, 0xdd, 0xe2)) };
     s.draw();
     s.press("s");

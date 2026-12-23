@@ -527,16 +527,20 @@ impl App {
     }
 
     fn matches(&self, item: &Item, words: &[String]) -> bool {
+        // Agents put their own name before the branch. Who looks for one wants to
+        // see where it runs, not all it ever made.
+        let with_prefix = words.iter().any(|w| w.contains('/'));
+        let plain = |b: &str| if with_prefix { b.into() } else { b.rsplit('/').next().unwrap_or(b).to_string() };
         let mut text = format!("{} {}", item.name, item.repo.as_deref().unwrap_or(""));
         match &item.key {
             Key::Worktree(p) => {
                 if let Some(b) = self.world.worktree(p).and_then(|w| w.branch.as_ref()) {
-                    text += &format!(" {b}");
+                    text += &format!(" {}", plain(b));
                 }
             }
             Key::Branches(id) => {
                 for b in self.world.repo(id).iter().flat_map(|r| &r.branches) {
-                    text += &format!(" {}", b.name);
+                    text += &format!(" {}", plain(&b.name));
                 }
             }
             _ => {}

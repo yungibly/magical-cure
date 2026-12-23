@@ -703,10 +703,13 @@ impl Cols {
         }
         let mut short = false;
         // A row where nothing runs can write on into the next column.
-        let reasons = |f: &dyn Fn(&str) -> usize| rows.iter().filter(|i| !left || running_width(app, i) > 0).map(|i| f(&i.reason)).max().unwrap_or(0).max(16);
-        let full_reason = reasons(&width).min(34);
-        let mut reason = full_reason;
+        let reasons = |beside: usize, f: &dyn Fn(&str) -> usize| {
+            let rows = rows.iter().filter(|i| beside == 0 || running_width(app, i) > 0);
+            rows.map(|i| f(&i.reason)).max().unwrap_or(0).clamp(16, 34)
+        };
         let full_running = if left { longest(&|i| running_width(app, i)).min(30) } else { 0 };
+        let full_reason = reasons(full_running, &width);
+        let mut reason = full_reason;
         let mut running = full_running;
         let mut cpu = if left { 0 } else { 4 };
         let mut memory = longest(&|i| width(&bytes(i.memory))).max(6);
@@ -720,6 +723,8 @@ impl Cols {
             let text_gaps = texts.iter().filter(|w| **w > 0).count().saturating_sub(1) * gap;
             all + text_gaps + numbers.iter().filter(|w| **w > 0).count() * 2
         };
+        // A few long names do not take the room of everything else.
+        let few_longer = |than: usize| rows.iter().filter(|i| width(&i.name) > than).count() * 4 <= rows.len();
         // What gives way, in this order, until everything fits.
         for concession in 0.. {
             let over = need(name, repo, reason, running, cpu, memory, disk, age, gap).saturating_sub(w);
@@ -731,16 +736,19 @@ impl Cols {
                 1 => gap = 2,
                 2 => {
                     short = true;
-                    reason = reasons(&|r| width(shorter(r))).min(34);
+                    reason = reasons(running, &|r| width(shorter(r)));
                 }
                 3 => running -= over.min(running.saturating_sub(15)),
-                4 => reason -= over.min(reason.saturating_sub(18)),
-                5 => repo = 0,
-                6 => age = 0,
-                7 => running = 0,
-                8 => cpu = 0,
-                9 => disk = 0,
-                10 => memory = 0,
+                4 if few_longer(22) => name -= over.min(name.saturating_sub(22)),
+                5 => reason -= over.min(reason.saturating_sub(20)),
+                6 => repo = 0,
+                7 => age = 0,
+                8 => running = 0,
+                9 => cpu = 0,
+                10 if few_longer(20) => name -= over.min(name.saturating_sub(20)),
+                11 => disk = 0,
+                12 => memory = 0,
+                4 | 10 => {}
                 _ => {
                     name = name.saturating_sub(over);
                     break;
@@ -754,10 +762,11 @@ impl Cols {
             *col += more;
             spare -= more;
         };
-        grow(&mut reason, reasons(&|r| width(shorter(r))).min(34));
+        grow(&mut reason, reasons(running, &|r| width(shorter(r))));
         if running > 0 {
             grow(&mut running, full_running);
         }
+        let full_reason = reasons(running, &width);
         grow(&mut reason, full_reason);
         short &= reason < full_reason;
         grow(&mut name, full_name);
