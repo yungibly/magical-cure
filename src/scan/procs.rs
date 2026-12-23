@@ -963,7 +963,8 @@ time.sleep(100)\"";
     fn cost() {
         let stage = Stage::new();
         let web = stage.folder("web");
-        stage.detach(&stage.dir, "for i in $(seq 500); do sleep 90 & done; wait");
+        // Not in the project, or they would be a unit of 500.
+        stage.detach(&stage.folder("node_modules"), "for i in $(seq 500); do sleep 90 & done; wait");
         for _ in 0..40 {
             stage.detach(&web, "exec -a vite python3 @/serve.py");
         }
