@@ -421,7 +421,8 @@ impl<'a> Look<'a> {
             key: Key::Unit(u.root),
             group: verdict.group,
             name: u.title(),
-            repo: home(self.world, u).and_then(|w| self.repo_name(&w.repo)),
+            // In a main checkout, the reason names the repo already.
+            repo: home(self.world, u).filter(|w| !w.is_main).and_then(|w| self.repo_name(&w.repo)),
             reason: verdict.reason,
             careful: false,
             running: vec![u.root],
@@ -480,7 +481,6 @@ impl<'a> Look<'a> {
     /// Where a program runs, for the end of a sentence.
     fn place(&self, u: &Unit) -> String {
         match (home(self.world, u), &u.cwd) {
-            (Some(w), _) if w.is_main => "the main checkout".into(),
             (Some(w), _) => self.name(w),
             (None, Some(cwd)) => tilde(cwd),
             (None, None) => String::new(),
@@ -737,15 +737,9 @@ pub fn sentence(world: &World, items: &[Item]) -> String {
         let disk: u64 = go.iter().filter_map(|i| i.disk).sum();
         let memory: u64 = go.iter().map(|i| i.memory).sum();
         let least = if go.iter().any(|i| i.disk.is_none()) { "at least " } else { "" };
-        let mut back = Vec::new();
-        for (n, of) in [(disk, "disk"), (memory, "memory")] {
-            if n >= 1 << 20 {
-                back.push(format!("{} of {of}", bytes(n)));
-            }
-        }
-        let back = match back.as_slice() {
-            [] => String::new(),
-            back => format!(" You'd get back {least}{}.", back.join(" and ")),
+        let back = match amount(disk, memory) {
+            Some(back) => format!(" You'd get back {least}{back}."),
+            None => String::new(),
         };
         return format!("{} can go.{back}", count(go.len(), "thing", "things"));
     }
@@ -772,6 +766,16 @@ pub fn wellness(items: &[Item]) -> f32 {
 }
 
 // -------------------------------------------------------------------- numbers
+
+/// `460 MB of disk and 1.0 GB of memory`. None if it is not worth a word.
+pub fn amount(disk: u64, memory: u64) -> Option<String> {
+    let parts: Vec<String> = [(disk, "disk"), (memory, "memory")]
+        .into_iter()
+        .filter(|(n, _)| *n >= 1 << 20)
+        .map(|(n, of)| format!("{} of {of}", bytes(n)))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" and "))
+}
 
 /// `460 MB`, `1.2 GB`, `38 KB`, and `0` for nothing. At most 7 wide.
 pub fn bytes(n: u64) -> String {

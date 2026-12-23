@@ -71,6 +71,18 @@ impl Engine {
         Engine::with(Box::new(ThisMachine), scope, true).settle(false)
     }
 
+    /// Fill in the sizes of these checkouts in a world that was collected quickly.
+    pub fn measure(world: &mut World, checkouts: &[PathBuf]) {
+        let all: Vec<PathBuf> = world.worktrees.iter().map(|w| w.path.clone()).collect();
+        for w in &mut world.worktrees {
+            if w.exists && w.disk.is_none() && checkouts.contains(&w.path) {
+                let nested: Vec<PathBuf> =
+                    all.iter().filter(|p| **p != w.path && p.starts_with(&w.path)).cloned().collect();
+                w.disk = Some(ThisMachine.measure(&w.path, &nested));
+            }
+        }
+    }
+
     /// `hurry` is for when somebody waits for the last disk size.
     fn with(eyes: Box<dyn Eyes>, scope: Scope, hurry: bool) -> Self {
         let (shared, updates) = Shared::new(eyes, scope);

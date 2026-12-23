@@ -413,7 +413,7 @@ fn programs() {
         ("said by its row", vec![done()], vite(&at("done"), 60 * HOUR), None),
         ("said by a quiet row", vec![old()], vite(&at("old"), 60 * HOUR), None),
         ("pinned", vec![with("p", |w| w.pinned = Some("".into()))], vite(&at("p"), 60 * HOUR), None),
-        ("in main", vec![], vite("/code/shop/web", 6 * HOUR), Some("quiet: left running in the main checkout")),
+        ("in main", vec![], vite("/code/shop/web", 6 * HOUR), Some("quiet: left running in shop")),
         ("elsewhere", vec![], vite("/srv/x", 6 * HOUR), Some("quiet: left running in /srv/x")),
         ("language server", vec![busy()], unit(5, "gopls", Kind::Lsp, &at("busy"), HOUR), Some("quiet: left running in busy")),
         ("watcher", vec![busy()], unit(5, "vitest", Kind::Test, &at("busy"), 2 * HOUR), Some("quiet: left running in busy")),
@@ -426,7 +426,7 @@ fn programs() {
         // An agent is never swept, only mentioned.
         ("agent, no folder", vec![], gone(unit(5, "claude", Kind::Agent, "/srv/x", 5)), Some("in progress: its folder is gone")),
         ("old agent, no folder", vec![], gone(unit(5, "claude", Kind::Agent, "/srv/x", 9 * DAY)), Some("quiet: its folder is gone")),
-        ("old agent", vec![], unit(5, "claude", Kind::Agent, "/code/shop", 9 * DAY), Some("quiet: idle in the main checkout")),
+        ("old agent", vec![], unit(5, "claude", Kind::Agent, "/code/shop", 9 * DAY), Some("quiet: idle in shop")),
         ("agent elsewhere", vec![], unit(5, "claude", Kind::Agent, "/srv/x", 5), None),
     ];
     for (what, mut worktrees, unit, should) in cases {
