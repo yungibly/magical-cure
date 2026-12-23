@@ -99,8 +99,9 @@ as far as your last `git fetch` knows.
 - Linux only. It reads `/proc`.
 - Undo does not start stopped programs again. It does not bring back build folders, nor
   clean clones inside a worktree, such as CMake's `_deps`.
-- The kept copies are refs in the repo itself, under `refs/cure`. They are not
-  pushed, unless you use `git push --mirror`.
+- What undo needs is in the repo itself, as refs under `refs/cure`. They are not
+  pushed, unless you use `git push --mirror`. Files that git ignores, like `.env`, are
+  kept in `~/.local/state/cure` instead, readable only by you.
 - An agent cure has never heard of does not protect its worktree. The list is in
   `src/scan/procs/names.rs`.
 - Containers are not looked into.
