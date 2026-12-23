@@ -40,6 +40,14 @@ fn each<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> 
     results.into_inner().unwrap().into_iter().flatten().collect()
 }
 
+/// Is it somebody's home folder, kept in a repo for the sake of a few settings? Then git
+/// knows next to nothing about what is in it, and no folder in there is a build of
+/// this repo, however much it looks like one: editors and package managers keep
+/// their programs in a `node_modules` too.
+fn holds_home(checkout: &Path) -> bool {
+    std::env::var_os("HOME").is_some_and(|home| canonical(Path::new(&home)).starts_with(checkout))
+}
+
 /// Canonical, also for a path whose end does not exist (any more).
 fn canonical(path: &Path) -> PathBuf {
     if let Ok(path) = path.canonicalize() {

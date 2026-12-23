@@ -3,7 +3,7 @@
 use super::bench::Bench;
 use super::command::{version, Answer, Git, Scratch, Trouble};
 use super::landed::{fates, Fate};
-use super::{canonical, each, local};
+use super::{canonical, each, holds_home, local};
 use crate::model::{Branch, Change, Commit, Epoch, Landed, Repo, Worktree};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -344,9 +344,9 @@ impl Survey {
         let mut ignored: Vec<PathBuf> = vec![];
         let worktrees: Vec<PathBuf> = self.records.iter().map(|r| r.path.clone()).collect();
 
-        let status = git.read([
-            "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none", "--no-renames",
-        ])?;
+        // In a home folder everything is untracked.
+        let new = if record.is_main && holds_home(root) { ["--untracked-files=no", "--ignored=no"] } else { ["--untracked-files=all", "--ignored=matching"] };
+        let status = git.read(["status", "--porcelain=v1", "-z", new[0], new[1], "--ignore-submodules=none", "--no-renames"])?;
         for entry in status.split(|b| *b == 0).filter(|e| e.len() > 3) {
             let (code, name) = (&entry[..2], path_from(&entry[3..]));
             if code == b"!!" {

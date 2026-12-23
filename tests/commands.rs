@@ -131,6 +131,24 @@ fn sweep_takes_what_can_go_and_undo_brings_it_back() {
 }
 
 #[test]
+fn a_home_folder_that_is_a_repo() {
+    let home = Home::new("home");
+    std::fs::write(home.0.join(".gitignore"), "/shop\n/state\n").unwrap();
+    home.git(&home.0, &["init", "-b", "main"]);
+    home.git(&home.0, &["add", ".gitignore"]);
+    home.git(&home.0, &["commit", "-m", "settings"]);
+    // Not a build of the settings, but a program that is in use.
+    let program = home.0.join(".editor/extensions/tool/node_modules");
+    std::fs::create_dir_all(&program).unwrap();
+    std::fs::write(program.join("tool.js"), vec![1; 3 << 20]).unwrap();
+    let (code, text) = home.cure(&["ls", "--all", "--json", "."]);
+    assert_eq!(code, 0, "{text}");
+    let rows: Vec<Value> = serde_json::from_str(&text).unwrap();
+    let row = rows.iter().find(|r| r["path"] == home.0.to_str().unwrap()).unwrap();
+    assert_eq!((&row["kind"], &row["disk"]), (&"checkout".into(), &0.into()));
+}
+
+#[test]
 fn work_that_is_only_here_needs_force() {
     let home = Home::new("force");
     let draft = home.worktree("draft");
@@ -179,4 +197,7 @@ fn a_wrong_word_does_nothing() {
     assert_eq!(cure(&["sweeep"]).0, 2);
     assert_eq!(cure(&["clear"]).0, 2);
     assert_eq!(cure(&["help"]).0, 0);
+    // Without a home folder it would write its notes into whatever folder this is.
+    let lost = Command::new(env!("CARGO_BIN_EXE_cure")).arg("ls").current_dir(&home).env_remove("HOME").output().unwrap();
+    assert_eq!((lost.status.code(), lost.stdout.len()), (Some(1), 0));
 }

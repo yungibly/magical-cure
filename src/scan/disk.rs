@@ -1,6 +1,7 @@
 //! How much room a checkout takes, and how much of it can be built again.
 
 use super::command::{complaint, Answer, Git, Scratch};
+use super::holds_home;
 use crate::model::{BuildDir, Disk, Epoch, Machine};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
@@ -38,7 +39,7 @@ const BUILDS_INSIDE: &[&str] = &["CACHEDIR.TAG", "pyvenv.cfg", "CMakeCache.txt"]
 /// This is what removing it would free: a file that is also linked from somewhere
 /// else, as pnpm and uv do from their stores, would stay and does not count.
 pub fn measure(checkout: &Path, nested: &[PathBuf]) -> Disk {
-    let Ok(root) = checkout.symlink_metadata() else {
+    let Some(root) = checkout.symlink_metadata().ok().filter(|_| !holds_home(checkout)) else {
         return Disk::default();
     };
     let walk = Walk {

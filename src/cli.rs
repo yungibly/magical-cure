@@ -99,6 +99,12 @@ pub fn main(args: Vec<String>) -> i32 {
 
 fn run(args: Vec<String>) -> Result<i32, Fail> {
     let args = Args::parse(args)?;
+    // Most of what we know hangs on it: where the repos are, where copies go, and
+    // which folder is everybody's.
+    let has_home = std::env::var_os("HOME").is_some_and(|h| std::path::Path::new(&h).is_absolute());
+    if !has_home && !matches!(args.command, "help" | "version") {
+        return Err((1, "HOME is not set, so cure does not know where to look.".into()));
+    }
     match args.command {
         "help" => print(HELP),
         "version" => print(&format!("cure {}\n", env!("CARGO_PKG_VERSION"))),
