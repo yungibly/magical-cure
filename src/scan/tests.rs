@@ -662,6 +662,23 @@ fn hand_made_files_that_git_ignores() {
 }
 
 #[test]
+fn a_build_folder_that_the_project_has_files_in_is_not_generated() {
+    let kit = Kit::new();
+    write(&kit.shop, ".gitignore", ".env*\n*.js\nnode_modules/\ndist/*\n!dist/.gitkeep\n");
+    write(&kit.shop, "build/release.sh", "make\n");
+    write(&kit.shop, "vendor/lib/lib.go", "package lib\n");
+    write(&kit.shop, "dist/.gitkeep", "");
+    kit.commit(&kit.shop, "scripts");
+    let path = kit.worktree("feature");
+    write(&path, "build/.env.release", "KEY=1\n");
+    write(&path, "build/node_modules/a/.env", "noise");
+    write(&path, "vendor/lib/.env", "KEY=1\n");
+    // This one is only kept so that it exists.
+    write(&path, "dist/bundle.js", "noise");
+    assert_eq!(kit.look("feature").local_files, ["build/.env.release", "vendor/lib/.env"].map(PathBuf::from));
+}
+
+#[test]
 fn edits_that_git_was_told_not_to_mention() {
     let kit = Kit::new();
     let path = kit.worktree("feature");
@@ -687,6 +704,11 @@ fn commits_in_a_submodule_that_exist_nowhere_else() {
     let inner = path.join("library");
     write(&inner, "a.txt", "a");
     assert_eq!(kit.look("feature").changes.len(), 1);
+    // Git says nothing about these two.
+    write(&inner, ".env", "KEY=1");
+    kit.git(&inner, &["update-index", "--assume-unchanged", "tax.txt"]);
+    change(&inner, "tax.txt", 3, "only here");
+    assert_eq!(kit.look("feature").local_files, ["library/.env", "library/tax.txt"].map(PathBuf::from));
     kit.commit(&inner, "in the library");
     kit.commit(&path, "newer library");
     kit.git(&kit.shop, &["merge", "-q", "feature"]);

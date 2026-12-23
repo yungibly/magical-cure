@@ -5,6 +5,7 @@
 //! what is known to be generated is left out by name, and everything else
 //! counts. A file we do not know is a reason to ask, not a reason to be quiet.
 
+use std::collections::HashSet;
 use std::fs::{self, Metadata};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -49,15 +50,24 @@ const MANY: usize = 2000;
 const COMPARED: u64 = 16 << 20;
 
 /// The hand-made ones among `ignored` (relative to `root`; a folder stands for
-/// all that is in it), except those that `main` has in the same form. An entry of
-/// the result is a folder if it is a repo of its own or has too many files.
-pub fn hand_made(root: &Path, ignored: &[PathBuf], main: Option<&Path>, worktrees: &[PathBuf]) -> Vec<PathBuf> {
+/// all that is in it), except those that `main` has in the same form. `tracked` are
+/// the folders with files that git keeps track of. An entry of the result is a
+/// folder if it is a repo of its own or has too many files.
+pub fn hand_made(
+    root: &Path,
+    ignored: &[PathBuf],
+    main: Option<&Path>,
+    worktrees: &[PathBuf],
+    tracked: &HashSet<&Path>,
+) -> Vec<PathBuf> {
     let look = Look { root, main, worktrees };
     let mut found = vec![];
     for path in ignored {
-        // `build/*` in .gitignore gives us the files, not the folder.
-        let inside_generated = path.parent().is_some_and(|p| p.iter().any(|part| is_one_of(part, GENERATED_FOLDERS)));
-        if inside_generated {
+        // `build/*` in .gitignore gives us the files, not the folder. But if the
+        // project keeps files of its own in `build`, then no tool fills it.
+        let is_generated =
+            |folder: &Path| folder.file_name().is_some_and(|name| is_one_of(name, GENERATED_FOLDERS)) && !tracked.contains(folder);
+        if path.ancestors().skip(1).any(is_generated) {
             continue;
         }
         let Ok(meta) = root.join(path).symlink_metadata() else {
