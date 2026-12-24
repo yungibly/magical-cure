@@ -274,6 +274,7 @@ fn is_on_a_disk(path: &Path) -> bool {
 #[cfg(any(target_os = "macos", test))]
 fn c_str_bytes(raw: &[libc::c_char]) -> Vec<u8> {
     let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    #[allow(clippy::unnecessary_cast)]
     raw[..len].iter().map(|&b| b as u8).collect()
 }
 

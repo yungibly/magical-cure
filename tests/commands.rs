@@ -11,14 +11,24 @@ use std::time::{Duration, Instant};
 
 /// The real python3 binary and its `PYTHONHOME`, so changing `argv[0]` or
 /// running with a cleared environment works even when `/usr/bin/python3` is an
-/// `xcrun` shim on macOS.
+/// `xcrun` shim or Homebrew's `bin/python3` is a `pythonw` framework stub that
+/// re-execs and overwrites `argv[0]`.
 fn python() -> &'static (String, String) {
     static PYTHON: OnceLock<(String, String)> = OnceLock::new();
     PYTHON.get_or_init(|| {
-        let out = Command::new("python3")
-            .args(["-c", "import os, sys; print(os.path.realpath(sys.executable)); print(sys.base_prefix)"])
-            .output()
-            .unwrap();
+        #[cfg(target_os = "macos")]
+        const PROBE: &str = "import ctypes, os, sys
+b = ctypes.create_string_buffer(4096)
+n = ctypes.c_uint32(len(b))
+f = ctypes.CDLL(None)._NSGetExecutablePath
+f.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32)]
+f.restype = ctypes.c_int
+p = os.fsdecode(b.value) if f(b, ctypes.byref(n)) == 0 else sys.executable
+print(os.path.realpath(p))
+print(sys.base_prefix)";
+        #[cfg(not(target_os = "macos"))]
+        const PROBE: &str = "import os, sys; print(os.path.realpath(sys.executable)); print(sys.base_prefix)";
+        let out = Command::new("python3").args(["-c", PROBE]).output().unwrap();
         assert!(out.status.success(), "python3: {}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8(out.stdout).unwrap();
         let mut lines = text.lines();
@@ -491,24 +501,66 @@ fn closing_the_terminal_ends_it() {
         }
     }
     // Before that it is stopped from outside, and the shell makes the terminal its own.
-    // macOS/BSD requires termios ioctls on the slave side of the pty.
+    // macOS/BSD requires termios ioctls on the slave side of the pty, and its
+    // 1 KiB pty buffer stalls `write(1, ...)` unless the master keeps draining.
+    let mut drain = |wait_ms: libc::c_int| {
+        let mut timeout = wait_ms;
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut pfd = libc::pollfd { fd: ours.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: `pfd` lives for the duration of the `poll` call.
+            let ready = unsafe { libc::poll(&mut pfd, 1, timeout) };
+            if ready <= 0 || pfd.revents & libc::POLLIN == 0 {
+                break;
+            }
+            match ours.read(&mut buf) {
+                Ok(n) if n > 0 => timeout = 0,
+                _ => break,
+            }
+        }
+    };
+    drain(0);
     let mut mode: libc::termios = unsafe { std::mem::zeroed() };
     let (pid, fd) = (cure.id() as libc::pid_t, slave_ctl.as_raw_fd());
     let mut is_raw = || unsafe { libc::tcgetattr(fd, &mut mode) == 0 && mode.c_lflag & libc::ICANON == 0 };
     assert!(is_raw());
     // SAFETY: a program and a terminal of ours.
     unsafe {
-        libc::kill(pid, libc::SIGSTOP);
+        assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+        let stop_deadline = Instant::now() + Duration::from_secs(5);
+        let mut stopped = false;
+        while Instant::now() < stop_deadline {
+            let mut status: libc::c_int = 0;
+            let got = libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG);
+            if got == pid {
+                if libc::WIFSTOPPED(status) {
+                    stopped = true;
+                    break;
+                }
+                let _ = cure.0.take();
+                panic!("cure exited instead of stopping: status={status}");
+            }
+            if got < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                panic!("waitpid failed: {}", std::io::Error::last_os_error());
+            }
+            drain(10);
+        }
+        assert!(stopped, "cure did not stop after SIGSTOP");
         let mut usual: libc::termios = std::mem::zeroed();
         assert_eq!(libc::tcgetattr(fd, &mut usual), 0);
         usual.c_lflag |= libc::ICANON | libc::ECHO;
         assert_eq!(libc::tcsetattr(fd, libc::TCSANOW, &usual), 0);
-        libc::kill(pid, libc::SIGCONT);
+        assert_eq!(libc::kill(pid, libc::SIGCONT), 0);
     }
-    let takes_keys = (0..100).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        is_raw()
-    });
+    let raw_deadline = Instant::now() + Duration::from_secs(5);
+    let mut takes_keys = false;
+    while Instant::now() < raw_deadline {
+        drain(20);
+        if is_raw() {
+            takes_keys = true;
+            break;
+        }
+    }
     drop(slave_ctl);
     ours.write_all(b"j").unwrap();
     drop(ours);

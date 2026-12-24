@@ -360,6 +360,7 @@ fn mounted_paths() -> Result<Vec<(PathBuf, bool)>, String> {
 #[cfg(any(target_os = "macos", test))]
 fn c_bytes(buf: &[libc::c_char]) -> Vec<u8> {
     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    #[allow(clippy::unnecessary_cast)]
     buf[..len].iter().map(|&b| b as u8).collect()
 }
 

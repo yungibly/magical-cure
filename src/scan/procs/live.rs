@@ -16,19 +16,26 @@ open('port', 'w').write(str(s.getsockname()[1]))
 time.sleep(100)
 ";
 
-/// On macOS, `/usr/bin/python3` is an `xcrun` shim that fails when `argv[0]`
-/// is rewritten via `exec -a`. Resolve the real Mach-O interpreter and its
-/// `PYTHONHOME` once, then expose it via a private `.bin/python3` symlink on
-/// `PATH` so test scripts keep working even if paths contain spaces.
+/// On macOS, `/usr/bin/python3` is an `xcrun` shim and Homebrew's `bin/python3`
+/// is a `pythonw` framework stub that `execv`s `Python.app/Contents/MacOS/Python`
+/// and overwrites `argv[0]`. Resolve the actual running Mach-O binary via
+/// `_NSGetExecutablePath` and its `PYTHONHOME` once, then expose it via a
+/// private `.bin/python3` symlink on `PATH` so `exec -a` preserves `argv[0]`.
 fn real_python() -> &'static Option<(PathBuf, Option<String>)> {
     static PY: OnceLock<Option<(PathBuf, Option<String>)>> = OnceLock::new();
     PY.get_or_init(|| {
         #[cfg(target_os = "macos")]
         {
-            let out = Command::new("python3")
-                .args(["-c", "import os, sys; print(os.path.realpath(sys.executable)); print(sys.base_prefix)"])
-                .output()
-                .ok()?;
+            const PROBE: &str = "import ctypes, os, sys
+b = ctypes.create_string_buffer(4096)
+n = ctypes.c_uint32(len(b))
+f = ctypes.CDLL(None)._NSGetExecutablePath
+f.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32)]
+f.restype = ctypes.c_int
+p = os.fsdecode(b.value) if f(b, ctypes.byref(n)) == 0 else sys.executable
+print(os.path.realpath(p))
+print(sys.base_prefix)";
+            let out = Command::new("python3").args(["-c", PROBE]).output().ok()?;
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let mut lines = text.lines();
