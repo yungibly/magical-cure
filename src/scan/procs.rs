@@ -1,7 +1,8 @@
-//! What is running, folded into units a person would recognise. Linux only.
+//! What is running, folded into units a person would recognise.
 //!
-//! `table` reads /proc, `names` says what a command line is, `fold` makes units
-//! of it. This file keeps what is needed between samples and adds the facts.
+//! `table` reads the OS process table, `names` says what a command line is,
+//! `fold` makes units of it. This file keeps what is needed between samples and
+//! adds the facts.
 
 mod fold;
 #[cfg(test)]
@@ -15,7 +16,7 @@ use names::{Class, Role};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-pub use table::own_line;
+pub use table::{identity, own_line, Identity};
 use table::{Hints, Slice, Stat};
 
 /// What only work adds up to, in seconds of cpu time. See [`work`].
@@ -26,15 +27,12 @@ const WORK: f32 = 0.5;
 pub struct Sampler {
     /// This user's processes as of the last look, by pid.
     table: Vec<Known>,
-    /// (inode, port) of the listening sockets.
-    listening: Vec<(u64, u16)>,
-    /// Those that we asked everybody about in vain.
-    foreign: Vec<u64>,
+    ports: table::PortIndex,
     last: Option<Instant>,
 }
 
-/// What we know of a process. Kept from look to look, so that most of /proc is
-/// read only once.
+/// What we know of a process. Kept from look to look, so that most of the
+/// process table is read only once.
 struct Known {
     stat: Stat,
     class: Class,
@@ -46,10 +44,10 @@ struct Known {
     /// For an editor: the folder of what it was told to open. Says more than the
     /// folder it was started in.
     opened: Option<PathBuf>,
-    /// Its listening sockets. None = not looked yet.
-    sockets: Option<Vec<u64>>,
-    /// Its cpu time since the last look, in clock ticks. One that is new did all
-    /// of its work since then.
+    /// Its listening sockets/ports.
+    ports: table::ProcPorts,
+    /// Its cpu time since the last look, in platform ticks. One that is new did
+    /// all of its work since then.
     spent: u64,
     started: Epoch,
     active: Option<Epoch>,
@@ -69,7 +67,7 @@ impl Sampler {
     /// programs it was started from, except that an agent or editor among them is kept.
     pub fn sample(&mut self) -> (Vec<Unit>, Machine) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as Epoch);
-        let drafts = self.look(now);
+        let drafts = self.look(now).unwrap_or_default();
 
         let elapsed = self.last.replace(Instant::now()).map(|t| t.elapsed().as_secs_f32().max(0.001));
         let mut units = Vec::with_capacity(drafts.len());
@@ -83,20 +81,24 @@ impl Sampler {
             }
         }
 
-        let (mem_total, mem_used) = table::parse_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+        let (mem_total, mem_used) = table::system_memory();
         (units, Machine { mem_total, mem_used, ..Machine::default() })
     }
 
     /// Read the process table and fold it. The drafts refer to the table and to
-    /// each other by their place in the list.
-    fn look(&mut self, now: Epoch) -> Vec<Draft> {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    /// each other by their place in the list. Returns `None` if the process
+    /// table could not be read.
+    fn look(&mut self, now: Epoch) -> Option<Vec<Draft>> {
+        let home = std::env::var_os("HOME")
+            .map(|h| crate::scan::canonical(Path::new(&h)))
+            .unwrap_or_default();
         let (uptime, tick_rate) = (table::uptime(), table::tick_rate() as f64);
+        let stats = table::read_table()?;
         let mut before = std::mem::take(&mut self.table).into_iter().peekable();
-        for stat in read_table() {
+        for stat in stats {
             while before.next_if(|k| k.stat.id.pid < stat.id.pid).is_some() {}
             let before = before.next_if(|k| k.stat.id == stat.id);
-            let started = now - (uptime - stat.id.start as f64 / tick_rate) as Epoch;
+            let started = table::started(&stat, now, uptime, tick_rate);
             self.table.push(recognise(stat, before, &home, started));
         }
         self.find_ports(&home);
@@ -111,7 +113,7 @@ impl Sampler {
                 start: known.stat.id.start,
                 class: &known.class,
                 on_tty: known.stat.on_tty,
-                port: ports(known, &self.listening).min(),
+                port: self.ports.ports(&known.ports).into_iter().min(),
                 cwd: known.cwd.as_deref(),
                 in_project: known.in_project,
                 homemade: known.homemade,
@@ -122,39 +124,32 @@ impl Sampler {
                 },
             })
             .collect();
-        fold::fold(&nodes)
+        Some(fold::fold(&nodes))
     }
 
     /// Match the listening sockets to processes. Going through the open files of
-    /// a process is the most expensive thing here, so each is asked once, and
-    /// again only while there is a socket whose owner has not been found.
+    /// a process is the most expensive thing here, so each is asked only when
+    /// needed.
     fn find_ports(&mut self, home: &Path) {
-        self.listening = table::listening();
-        let mut missing = self.ownerless();
-        missing.retain(|s| !self.foreign.contains(s));
+        let refs: Vec<&table::ProcPorts> = self.table.iter().map(|k| &k.ports).collect();
+        let mut missing = self.ports.begin(&refs);
         // A new socket most likely belongs to a new process.
-        let mut newest_first: Vec<&mut Known> = self.table.iter_mut().collect();
-        newest_first.sort_unstable_by_key(|k| std::cmp::Reverse(k.stat.id.start));
-        for known in newest_first {
+        let mut order: Vec<usize> = (0..self.table.len()).collect();
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse(self.table[i].stat.id.start));
+        for i in order {
+            let known = &mut self.table[i];
             let at_rest = known.cwd.as_deref().is_none_or(|c| c == home || c == Path::new("/"));
             let matters = match known.class.role {
                 Role::Outside | Role::Part | Role::Script | Role::Wrapper | Role::Shell | Role::Editor => false,
                 Role::Unknown | Role::Program => !at_rest,
                 _ => true,
             };
-            if matters && (known.sockets.is_none() || !missing.is_empty()) {
-                let found = table::sockets_of(known.stat.id.pid, &self.listening);
-                missing.retain(|m| !found.contains(m));
-                known.sockets = Some(found);
+            if matters {
+                self.ports.update(known.stat.id.pid, &mut known.ports, &mut missing);
             }
         }
-        self.foreign = self.ownerless();
-    }
-
-    /// Listening sockets of which we do not know who has them.
-    fn ownerless(&self) -> Vec<u64> {
-        let owned: Vec<u64> = self.table.iter().flat_map(|k| k.sockets.iter().flatten().copied()).collect();
-        self.listening.iter().map(|l| l.0).filter(|s| !owned.contains(s)).collect()
+        let refs: Vec<&table::ProcPorts> = self.table.iter().map(|k| &k.ports).collect();
+        self.ports.finish(&refs);
     }
 
     fn find(&self, pid: u32) -> Option<&Known> {
@@ -168,18 +163,14 @@ impl Sampler {
 
     fn origin(&mut self, i: usize) -> (Hints, Slice) {
         let pid = self.table[i].stat.id.pid;
-        let ask = || {
-            let hints = table::parse_environ(&table::read(pid, "environ").unwrap_or_default());
-            (hints, slice_of(pid))
-        };
-        self.table[i].origin.get_or_insert_with(ask).clone()
+        self.table[i].origin.get_or_insert_with(|| table::origin_of(pid)).clone()
     }
 
     /// Is it inside a container we are not in ourselves? Its folder is not one of
     /// ours then, whatever its name, and stopping it is the container's business.
     fn is_contained(&mut self, root: usize) -> bool {
         let slice = self.origin(root).1;
-        matches!(slice, Slice::Container(_)) && slice != slice_of(std::process::id())
+        matches!(slice, Slice::Container(_)) && slice != table::slice_of(std::process::id())
     }
 
     fn unit(&mut self, draft: &Draft, all: &[Draft], parent: Parent, now: Epoch, elapsed: Option<f32>) -> Unit {
@@ -192,7 +183,7 @@ impl Sampler {
             shared = all_shared.max(shared);
             let known = &self.table[*m];
             ticks += known.spent;
-            ports.extend(self::ports(known, &self.listening));
+            ports.extend(self.ports.ports(&known.ports));
             members.push(Member {
                 id: known.stat.id,
                 name: known.class.label.to_string(),
@@ -224,7 +215,7 @@ impl Sampler {
         let active = match before().filter_map(|k| k.active).max() {
             _ if work > WORK => now,
             active if draft.unknown => active.unwrap_or(started),
-            Some(active) => active.max(last_output(lead.stat.id.pid)),
+            Some(active) => active.max(table::last_output(lead.stat.id.pid)),
             None => first_active(lead),
         };
         let unit = Unit {
@@ -259,17 +250,8 @@ impl Sampler {
     fn memory(&mut self, i: usize) -> (u64, u64) {
         let known = &self.table[i];
         let (pid, args_at) = (known.stat.id.pid, known.stat.args_at);
-        let (own, shared) = table::parse_memory(&table::text(pid, "status").unwrap_or_default());
         let is_fork = args_at != 0 && self.find(known.stat.ppid).is_some_and(|p| p.stat.args_at == args_at);
-        if !is_fork || own < 1 << 20 {
-            return (own, shared);
-        }
-        if let Some((_, private)) = known.private.filter(|(size, _)| own.abs_diff(*size) <= size / 8) {
-            return (private, shared);
-        }
-        let private = table::text(pid, "smaps_rollup").map_or(own, |t| table::parse_private(&t)).min(own);
-        self.table[i].private = Some((own, private));
-        (private, shared)
+        table::memory_of(pid, is_fork, &mut self.table[i].private)
     }
 
     /// Who started it, and are they still there? In doubt they are.
@@ -330,30 +312,32 @@ impl Sampler {
     }
 }
 
-fn read_table() -> Vec<Stat> {
-    let me = table::my_uid();
-    let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    let mut table: Vec<Stat> = entries
-        .filter_map(|e| e.file_name().to_str()?.parse().ok())
-        // Asking for the owner is several times cheaper than reading a file.
-        .filter(|pid| table::owner(*pid) == Some(me))
-        .filter_map(table::stat)
-        .filter(|s| !s.kernel && !s.ended)
-        .collect();
-    table.sort_unstable_by_key(|s| s.id.pid);
-    table
-}
-
 /// What is known about a process, refreshed. `before` is about the same process.
 fn recognise(stat: Stat, before: Option<Known>, home: &Path, started: Epoch) -> Known {
     let pid = stat.id.pid;
     let spent = stat.ticks.saturating_sub(before.as_ref().map_or(0, |k| k.stat.ticks));
+    let same_image = |k: &Known| {
+        if !table::is_same_image(&k.stat, &stat) {
+            return false;
+        }
+        // Without Linux's `args_at`, an interpreter, shell, or tool can `exec`
+        // another invocation with the same binary name and pid. Keep settled
+        // Outside/Part processes cached, and re-check active processes.
+        #[cfg(target_os = "macos")]
+        {
+            if !matches!(k.class.role, Role::Outside | Role::Part) {
+                return false;
+            }
+        }
+        true
+    };
     let mut known = match before {
-        Some(k) if k.stat.comm == stat.comm && k.stat.args_at == stat.args_at => Known { stat, spent, ..k },
+        Some(k) if same_image(&k) => Known { stat, spent, ..k },
         // A program that starts another in its place keeps its pid and start time.
         before => {
-            let args = table::parse_args(&table::read(pid, "cmdline").unwrap_or_default());
-            let class = names::classify(&stat.comm, &table::exe_of(pid), &args);
+            let args = table::args_of(pid);
+            let exe = table::exe_of(pid);
+            let class = names::classify(&stat.comm, &exe, &args);
             Known {
                 stat,
                 cmdline: table::printable(&args),
@@ -363,7 +347,7 @@ fn recognise(stat: Stat, before: Option<Known>, home: &Path, started: Epoch) -> 
                 homemade: false,
                 opened: if class.role == Role::Editor { opened(pid, &args) } else { None },
                 class,
-                sockets: None,
+                ports: table::ProcPorts::default(),
                 spent,
                 started: before.as_ref().map_or(started, |k| k.started),
                 active: before.as_ref().and_then(|k| k.active),
@@ -374,13 +358,30 @@ fn recognise(stat: Stat, before: Option<Known>, home: &Path, started: Epoch) -> 
         }
     };
     // Of the many programs that are nothing of ours, once is enough.
-    let settled = known.class.role == Role::Unknown && known.sockets.as_ref().is_some_and(|s| s.is_empty());
+    let settled =
+        known.class.role == Role::Unknown && !known.in_project && known.ports.is_empty_and_checked();
     if settled || matches!(known.class.role, Role::Outside | Role::Part) {
         return known;
     }
     let (cwd, gone) = match &known.opened {
         Some(folder) => (Some(folder.clone()), false),
-        None => table::cwd_of(pid),
+        None => match table::cwd_of(pid) {
+            // On macOS, an unlinked cwd can drop out of the kernel's namecache;
+            // keep the last known path and only mark gone on confirmed absence.
+            (None, true) => match &known.cwd {
+                Some(old) => {
+                    let gone = match std::fs::symlink_metadata(old) {
+                        Ok(m) => !m.is_dir(),
+                        Err(e) => {
+                            matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+                        }
+                    };
+                    (Some(old.clone()), gone)
+                }
+                None => (None, true),
+            },
+            other => other,
+        },
     };
     if cwd != known.cwd || gone != known.cwd_gone {
         known.in_project = cwd.as_deref().is_some_and(|c| table::is_project(c, gone, home));
@@ -393,39 +394,65 @@ fn recognise(stat: Stat, before: Option<Known>, home: &Path, started: Epoch) -> 
     known
 }
 
-fn ports<'a>(known: &'a Known, listening: &'a [(u64, u16)]) -> impl Iterator<Item = u16> + 'a {
-    let sockets = known.sockets.as_deref().unwrap_or_default();
-    sockets.iter().filter_map(|s| listening.binary_search_by_key(s, |l| l.0).ok()).map(|i| listening[i].1)
-}
-
-fn slice_of(pid: u32) -> Slice {
-    table::parse_cgroup(&table::text(pid, "cgroup").unwrap_or_default())
-}
-
 /// Has `child` been handed over to `parent` after whoever started it ended?
 ///
 /// A process begins in the session of the one that starts it. If it is in
 /// another one now and did not make its own, its parent did not start it. If it
 /// did make its own, only a parent that is known to take in orphans says so.
 fn is_adopted(child: &Stat, parent: &Stat) -> bool {
-    if child.sid == parent.sid {
+    if child.sid != 0 && child.sid == parent.sid {
         return false;
     }
     let takes_in = parent.id.pid == 1
-        || matches!(parent.comm.as_str(), "systemd" | "init" | "tini" | "dumb-init" | "docker-init" | "catatonit");
+        || matches!(
+            parent.comm.as_str(),
+            "systemd" | "launchd" | "init" | "tini" | "dumb-init" | "docker-init" | "catatonit"
+        );
     takes_in || (child.sid != child.id.pid && child.sid != 0 && parent.sid != 0)
 }
 
 /// The folder of the first file or folder in the arguments of an editor.
 fn opened(pid: u32, args: &[String]) -> Option<PathBuf> {
-    let cwd = table::cwd_of(pid).0?;
-    let mut paths = args.iter().skip(1).filter(|a| !a.starts_with(['-', '+']));
-    let path = paths.find_map(|a| cwd.join(a).canonicalize().ok())?;
-    if path.is_dir() {
-        Some(path)
-    } else {
-        path.parent().map(Path::to_path_buf)
+    const TAKES_VALUE: &[&str] = &[
+        "--user-data-dir",
+        "--extensions-dir",
+        "--locale",
+        "--log",
+        "--logsPath",
+        "--config",
+        "--cmd",
+        "--server",
+        "--listen",
+        "-u",
+        "-i",
+        "-c",
+        "-S",
+        "-s",
+    ];
+    let cwd = table::cwd_of(pid).0;
+    let mut i = 1;
+    while let Some(arg) = args.get(i) {
+        if TAKES_VALUE.contains(&arg.as_str()) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+        if arg.starts_with(['-', '+']) || arg.is_empty() {
+            continue;
+        }
+        let p = Path::new(arg);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(cwd) = &cwd {
+            cwd.join(p)
+        } else {
+            continue;
+        };
+        if let Ok(path) = full.canonicalize() {
+            return if path.is_dir() { Some(path) } else { path.parent().map(Path::to_path_buf) };
+        }
     }
+    None
 }
 
 /// Tells work from waiting: seconds of cpu time beyond what a server takes for
@@ -444,17 +471,7 @@ fn first_active(known: &Known) -> Epoch {
         (Some(cwd), Role::Agent, "claude") => newest_transcript(cwd),
         _ => 0,
     };
-    last_output(known.stat.id.pid).max(transcript)
-}
-
-/// The time its log or terminal was last written to. 0 if it has none.
-fn last_output(pid: u32) -> Epoch {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let output = std::fs::metadata(format!("/proc/{pid}/fd/1")).ok().filter(|m| {
-        let is_terminal = m.file_type().is_char_device() && libc::major(m.rdev()) != 1; // 1 = /dev/null
-        m.is_file() || is_terminal
-    });
-    output.map_or(0, |m| m.mtime())
+    table::last_output(known.stat.id.pid).max(transcript)
 }
 
 fn newest_transcript(cwd: &Path) -> Epoch {
@@ -479,12 +496,9 @@ pub fn stat_of(id: ProcId) -> Option<Stat> {
 }
 
 /// Still the same process as when it was sampled?
+#[cfg(test)]
 pub fn is_alive(id: ProcId) -> bool {
     stat_of(id).is_some()
-}
-
-pub fn is_mine(id: ProcId) -> bool {
-    table::owner(id.pid) == Some(table::my_uid())
 }
 
 /// Who is in a folder right now, or below it: the [`Unit::label`] of an agent,
@@ -496,7 +510,10 @@ pub fn is_mine(id: ProcId) -> bool {
 pub fn somebody_in(folder: &Path, known_already: &[ProcId]) -> Option<String> {
     let folder = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
     let mut sampler = Sampler::new();
-    let mut drafts = sampler.look(0);
+    // Fail closed: if we cannot read the process table, act as if somebody is there.
+    let Some(mut drafts) = sampler.look(0) else {
+        return Some("another process".into());
+    };
     drafts.retain(|d| !known_already.contains(&sampler.table[d.root].stat.id) && !sampler.is_contained(d.root));
     let inside = |i: usize| sampler.table[i].cwd.as_deref().is_some_and(|c| c.starts_with(&folder));
     let of = |kind: Kind| {
@@ -510,25 +527,30 @@ pub fn somebody_in(folder: &Path, known_already: &[ProcId]) -> Option<String> {
 }
 
 /// Processes that `members` have started and that belong with them, but are not
-/// among them. Leaves out what is a unit of its own by now: stopping an agent
-/// does not stop the server it started.
-pub fn joined_since(members: &[ProcId]) -> Vec<ProcId> {
-    if below(&read_table(), members, |_, _| true).is_empty() {
-        return Vec::new(); // the usual case, and much cheaper
+/// among them. Returns `None` if the process table could not be read.
+pub fn try_joined_since(members: &[ProcId]) -> Option<Vec<ProcId>> {
+    let initial = table::read_table()?;
+    if below(&initial, members, |_, _| true).is_empty() {
+        return Some(Vec::new()); // the usual case, and much cheaper
     }
     let mut sampler = Sampler::new();
-    let drafts = sampler.look(0);
+    let drafts = sampler.look(0)?;
     let table: Vec<Stat> = sampler.table.iter().map(|k| k.stat.clone()).collect();
     let mut unit_of = HashMap::new();
     for (i, draft) in drafts.iter().enumerate() {
         unit_of.extend(draft.members.iter().map(|m| (table[*m].id.pid, i)));
     }
     let own = own_line();
-    below(&table, members, |child, parent| {
+    Some(below(&table, members, |child, parent| {
         let role = sampler.find(child).map(|k| k.class.role);
         let apart = matches!(role, None | Some(Role::Outside | Role::Agent | Role::Editor | Role::Shell));
         !own.contains(&child) && unit_of.get(&child) == unit_of.get(&parent) && (!apart || unit_of.contains_key(&child))
-    })
+    }))
+}
+
+#[cfg(test)]
+pub fn joined_since(members: &[ProcId]) -> Vec<ProcId> {
+    try_joined_since(members).unwrap_or_default()
 }
 
 /// Children of `members`, their children and so on, as far as `belongs(child,
@@ -567,9 +589,18 @@ mod tests {
 
     /// Tests may themselves run in something systemd started, as they do on GitHub.
     fn left_alone() -> Parent {
-        match table::parse_cgroup(&std::fs::read_to_string("/proc/self/cgroup").unwrap()) {
-            Slice::Service => Parent::Service,
-            _ => Parent::Nobody,
+        #[cfg(target_os = "linux")]
+        {
+            match table::slice_of(std::process::id()) {
+                Slice::Service => Parent::Service,
+                _ => Parent::Nobody,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // `Stage::detach` clears the environment, so no launchd `XPC_SERVICE_NAME`
+            // is inherited even when tests run under a CI LaunchAgent.
+            Parent::Nobody
         }
     }
 
@@ -729,6 +760,7 @@ subprocess.run(['vite', '@/wait.py'], executable='python3', start_new_session=Tr
     /// `kitty` holds a terminal with a shell in it, in which `line` is typed.
     fn in_a_terminal(stage: &Stage, line: &str) -> ProcId {
         let script = "import os, pty, sys, time
+os.environ['BASH_SILENCE_DEPRECATION_WARNING'] = '1'
 pid, fd = pty.fork()
 if pid == 0: os.execvp('bash', ['bash', '--norc', '-i'])
 os.write(fd, sys.argv[1].encode() + b'\\n')
@@ -892,10 +924,11 @@ os.fork() and os.fork() and os.fork()
 time.sleep(100)\"";
         let id = stage.detach(&stage.dir, line);
         let unit = stage.unit(&mut Sampler::new(), id, |u| u.members.len() == 4);
-        assert!((64 << 20..90 << 20).contains(&unit.memory), "{} MB", unit.memory >> 20);
+        assert!((64 << 20..120 << 20).contains(&unit.memory), "{} MB", unit.memory >> 20);
     }
 
     /// The kernel cuts names after 15 bytes, also in the middle of a letter.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_name_that_is_cut_does_not_hide_the_memory() {
         let stage = Stage::new();

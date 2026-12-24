@@ -1,9 +1,11 @@
 //! Stopping processes.
 
 use crate::model::{ProcId, Stop};
-use crate::scan::procs;
+use crate::scan::procs::{self, Identity};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 /// How long the topmost process gets to end the others itself.
@@ -24,34 +26,39 @@ pub fn stop(what: &Stop, patience: Duration) -> Result<(), String> {
     ids.extend(what.members.iter().filter(|m| **m != what.root));
 
     let own = procs::own_line();
+    let mut targets = Vec::with_capacity(ids.len());
     for id in &ids {
         if id.pid <= 1 {
             return Err(format!("{} is not yours to stop", what.title));
         }
-        if !procs::is_alive(*id) {
-            continue;
-        }
-        if own.contains(&id.pid) {
-            return Err(format!("{} is running cure", what.title));
-        }
-        if !procs::is_mine(*id) {
-            return Err(format!("{} is not yours to stop", what.title));
+        match procs::identity(*id) {
+            Identity::Gone => continue,
+            Identity::OtherUser => return Err(format!("{} is not yours to stop", what.title)),
+            Identity::Unknown => return Err(format!("{} could not be verified", what.title)),
+            Identity::Mine => {
+                if own.contains(&id.pid) {
+                    return Err(format!("{} is running cure", what.title));
+                }
+                if let Some(target) = Target::open(*id).map_err(|_| format!("{} could not be verified", what.title))? {
+                    targets.push(target);
+                }
+            }
         }
     }
 
-    let mut group = Group { targets: ids.iter().filter_map(|id| Target::open(*id)).collect(), ids };
+    let mut group = Group { targets, ids, own };
     if group.targets.is_empty() {
         return Ok(());
     }
     let no = |_: io::Error| format!("{} did not stop", what.title);
     let started = Instant::now();
 
-    group.add_new();
+    group.add_new().map_err(|_| format!("{} did not stop", what.title))?;
     if group.targets[0].id == what.root {
         group.targets[0].ask().map_err(no)?;
         wait(&group.targets[..1], started + HEAD_START.min(patience));
     }
-    group.add_new();
+    group.add_new().map_err(|_| format!("{} did not stop", what.title))?;
     for target in group.targets.iter().filter(|t| t.id != what.root) {
         target.ask().map_err(no)?;
     }
@@ -62,7 +69,7 @@ pub fn stop(what: &Stop, patience: Duration) -> Result<(), String> {
     // Again and again, as a parent may have started another child in between.
     let last = Instant::now() + LAST_WAIT;
     loop {
-        group.add_new();
+        group.add_new().map_err(|_| format!("{} did not stop", what.title))?;
         for target in &group.targets {
             target.signal(libc::SIGKILL).map_err(no)?;
         }
@@ -80,28 +87,41 @@ struct Group {
     ids: Vec<ProcId>,
     /// Those that may still be alive.
     targets: Vec<Target>,
+    /// Pids on our own ancestor chain; never signaled.
+    own: Vec<u32>,
 }
 
 impl Group {
     /// Take in the children that were started since we looked last.
-    fn add_new(&mut self) {
-        let new = procs::joined_since(&self.ids);
-        self.targets.extend(new.iter().filter_map(|id| Target::open(*id)));
-        self.ids.extend(new);
+    fn add_new(&mut self) -> Result<(), ()> {
+        let joined = procs::try_joined_since(&self.ids).ok_or(())?;
+        for id in joined {
+            if id.pid <= 1 || self.own.contains(&id.pid) {
+                continue;
+            }
+            if procs::identity(id) != Identity::Mine {
+                continue;
+            }
+            if let Some(target) = Target::open(id)? {
+                self.targets.push(target);
+                self.ids.push(id);
+            }
+        }
+        Ok(())
     }
 
-    /// True if all of them have ended.
+    /// True only if all of them are confirmed gone.
     fn wait(&mut self, until: Instant) -> bool {
         wait(&self.targets, until);
-        self.targets.retain(|t| procs::is_alive(t.id));
+        self.targets.retain(|t| procs::identity(t.id) != Identity::Gone);
         self.targets.is_empty()
     }
 }
 
-/// Wait until all of them have ended, or until then.
+/// Wait until all of them are confirmed gone, or until then.
 fn wait(targets: &[Target], until: Instant) {
     loop {
-        let alive = || targets.iter().filter(|t| procs::is_alive(t.id));
+        let alive = || targets.iter().filter(|t| procs::identity(t.id) != Identity::Gone);
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() || alive().next().is_none() {
             return;
@@ -110,10 +130,14 @@ fn wait(targets: &[Target], until: Instant) {
             .filter_map(|t| t.handle.as_ref())
             .map(|h| libc::pollfd { fd: h.as_raw_fd(), events: libc::POLLIN, revents: 0 })
             .collect();
+        if handles.is_empty() {
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+            continue;
+        }
         // A handle wakes us the moment its process ends. Without one, look often.
         let pause = if handles.len() == alive().count() { 250 } else { 10 };
         let pause = left.as_millis().clamp(1, pause) as libc::c_int;
-        // SAFETY: the pointer and the length describe `handles`, which outlives the call.
+        // SAFETY: the pointer and the length describe `handles`, which is non-empty and outlives the call.
         unsafe { libc::poll(handles.as_mut_ptr(), handles.len() as libc::nfds_t, pause) };
     }
 }
@@ -122,20 +146,29 @@ fn wait(targets: &[Target], until: Instant) {
 struct Target {
     id: ProcId,
     /// Stands for this very process, also after its pid went to another one.
-    /// None on kernels before 5.3 and where a sandbox forbids it.
+    /// None on macOS, kernels before 5.3, and where a sandbox forbids it.
     handle: Option<OwnedFd>,
 }
 
 impl Target {
-    /// None if it has ended.
-    fn open(id: ProcId) -> Option<Self> {
-        // SAFETY: takes two numbers and returns a new file descriptor or -1.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, id.pid as libc::pid_t, 0) };
-        // SAFETY: the descriptor is new, so nobody else owns it.
-        let handle = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    /// Ok(None) if confirmed gone; Err(()) if identity cannot be verified.
+    fn open(id: ProcId) -> Result<Option<Self>, ()> {
+        #[cfg(target_os = "linux")]
+        let handle = {
+            // SAFETY: takes two numbers and returns a new file descriptor or -1.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, id.pid as libc::pid_t, 0) };
+            // SAFETY: the descriptor is new, so nobody else owns it.
+            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+        };
+        #[cfg(not(target_os = "linux"))]
+        let handle = None;
         // Checked after opening: if the pid is still the right one now, then the
         // handle is too, and stays so.
-        procs::is_alive(id).then_some(Target { id, handle })
+        match procs::identity(id) {
+            Identity::Mine => Ok(Some(Target { id, handle })),
+            Identity::Gone => Ok(None),
+            Identity::OtherUser | Identity::Unknown => Err(()),
+        }
     }
 
     /// Ask it to end. One that was paused with Ctrl-Z must run again to hear it.
@@ -149,7 +182,8 @@ impl Target {
     }
 
     fn signal(&self, signal: libc::c_int) -> io::Result<()> {
-        let result = match &self.handle {
+        let ok = match &self.handle {
+            #[cfg(target_os = "linux")]
             // SAFETY: no pointer but the null one, which means "nothing to add".
             Some(handle) => unsafe {
                 libc::syscall(
@@ -158,14 +192,29 @@ impl Target {
                     signal,
                     std::ptr::null::<libc::siginfo_t>(),
                     0,
-                )
+                ) == 0
             },
-            None if !procs::is_alive(self.id) => 0,
-            // SAFETY: takes two numbers. The pid is above 1, so never a group.
-            None => unsafe { libc::kill(self.id.pid as libc::pid_t, signal) as libc::c_long },
+            #[cfg(not(target_os = "linux"))]
+            Some(_) => unreachable!(),
+            None => {
+                let Some(pid) = libc::pid_t::try_from(self.id.pid).ok().filter(|&p| p > 1) else {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                };
+                // Single kernel query verifies pid, start time, and effective UID together.
+                match procs::identity(self.id) {
+                    Identity::Gone => true,
+                    Identity::OtherUser | Identity::Unknown => {
+                        return Err(io::Error::from_raw_os_error(libc::EPERM));
+                    }
+                    // SAFETY: takes two numbers. The pid is above 1, so never a group.
+                    Identity::Mine => unsafe { libc::kill(pid, signal) == 0 },
+                }
+            }
         };
+        if ok {
+            return Ok(());
+        }
         match io::Error::last_os_error() {
-            _ if result == 0 => Ok(()),
             gone if gone.raw_os_error() == Some(libc::ESRCH) => Ok(()),
             error => Err(error),
         }
@@ -326,6 +375,10 @@ subprocess.Popen(['bash', '-c', 'exec -a vite python3 @/serve.py; true'], start_
         let say = |pid, start| stop(&only(ProcId { pid, start }), Duration::from_millis(50)).unwrap_err();
         assert_eq!(say(0, 0), "vite is not yours to stop");
         assert_eq!(say(1, 0), "vite is not yours to stop");
+        for bad in [0, 1, u32::MAX] {
+            let target = Target { id: ProcId { pid: bad, start: 0 }, handle: None };
+            assert_eq!(target.signal(libc::SIGTERM).unwrap_err().raw_os_error(), Some(libc::EPERM));
+        }
         let me = std::process::id();
         let start = |pid| crate::scan::procs::start_of(pid).unwrap();
         assert_eq!(say(me, start(me)), "vite is running cure");

@@ -147,12 +147,22 @@ impl Run<'_> {
         if dir.path == root || !dir.path.starts_with(root) || !real(root) || !real(&dir.path) {
             return Err(format!("{name} is not inside the checkout"));
         }
-        let git = |args: &[&str]| Git::at(root).args(args).arg(&dir.path);
-        if !git(&["ls-files", "-z", "--"]).run()?.is_empty() {
+        let tracked = {
+            #[cfg(target_os = "macos")]
+            {
+                let all = Git::at(root).args(["ls-files", "-z", "--full-name", "--recurse-submodules"]).run()?;
+                !crate::scan::disk::tracked_in(root, &[dir.path.as_path()], &all)?.is_empty()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                !Git::at(root).args(["ls-files", "-z", "--"]).arg(&dir.path).run()?.is_empty()
+            }
+        };
+        if tracked {
             return Err(format!("git keeps track of files in {name}"));
         }
         // Relative to where we ask.
-        let repo = root.join(Git::at(root).args(["rev-parse", "--git-common-dir"]).path()?);
+        let repo = crate::scan::canonical(&root.join(Git::at(root).args(["rev-parse", "--git-common-dir"]).path()?));
         if repo.starts_with(&dir.path) || dir.path.join(".git").exists() {
             return Err(format!("there is a git repository in {name}"));
         }
@@ -316,6 +326,7 @@ impl Removal<'_> {
     /// was, because somebody has written to it since we looked.
     fn take_away(&self, trash: Option<&Path>, since: Duration) -> Result<bool, String> {
         let (path, repo) = (&self.known.path, &self.repo.id);
+        let linked = undo::admin_of(self.repo, path)?;
         if let Some(trash) = trash {
             // Takes no time, and leaves no half-deleted worktree behind.
             fs::rename(path, trash).map_err(|e| format!("its folder cannot be moved: {e}"))?;
@@ -332,7 +343,7 @@ impl Removal<'_> {
             // Nobody finds it here. So once those are done who have just opened
             // a file in it, this is the last word.
             std::thread::sleep(Duration::from_millis(30));
-            if self.is_written_since(trash, since).map_err(back_because)? {
+            if self.is_written_since(trash, &linked.admin, since).map_err(back_because)? {
                 return back().map(|()| false);
             }
         }
@@ -341,7 +352,7 @@ impl Removal<'_> {
         if let Some((name, _)) = &branch {
             git::delete_branches(repo, &[(name.to_string(), head.clone())]).map_err(back_because)?;
         }
-        if let Err(mut why) = undo::forget_worktree(repo, path) {
+        if let Err(mut why) = undo::forget_worktree_recorded(repo, &linked) {
             if let Some((name, settings)) = &branch {
                 if let Err(e) = git::make_branch(repo, name, head, settings) {
                     why += &format!(". And its branch {name}, at {head}, could not be made again: {e}");
@@ -353,13 +364,12 @@ impl Removal<'_> {
     }
 
     /// The folder, which is in the trash by now, or what git has on record.
-    fn is_written_since(&self, trash: &Path, since: Duration) -> Result<bool, String> {
+    fn is_written_since(&self, trash: &Path, admin: &Path, since: Duration) -> Result<bool, String> {
         let builds = self.known.disk.iter().flat_map(|d| &d.builds);
         let mut builds: Vec<PathBuf> =
             builds.filter_map(|b| Some(trash.join(b.path.strip_prefix(&self.known.path).ok()?))).collect();
         // In a repo that a tool has downloaded, somebody may have begun to work.
         builds.retain(|build| folder::nested_repos(build).is_ok_and(|inner| inner.is_empty()));
-        let admin = undo::admin_of(self.repo, &self.known.path)?;
         let record = ["HEAD", "index", "logs/HEAD", "locked"].map(|file| admin.join(file));
         Ok(record.iter().any(|file| folder::is_written(file, since)) || folder::is_any_written(trash, since, &builds)?)
     }

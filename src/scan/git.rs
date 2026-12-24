@@ -377,13 +377,23 @@ pub(super) struct Files {
 }
 
 /// Was this on a disk that is not connected? Then the folder where that belongs is empty
-/// or gone too: `/mnt/usb`, `/media/usb`, `/media/me/usb`, `/run/media/me/usb`.
+/// or gone too: `/mnt/usb`, `/media/usb`, `/media/me/usb`, `/run/media/me/usb`, `/Volumes/usb`.
 pub(super) fn is_unplugged(path: &Path, root: &Path) -> bool {
     let is_empty = |folder: &Path| folder.read_dir().map_or(true, |mut inside| inside.next().is_none());
-    [("mnt", 1), ("media", 2), ("run/media", 2)].iter().any(|(place, depth)| {
-        let deep = |folder: &Path| folder.strip_prefix(root.join(place)).map_or(0, |rest| rest.iter().count());
-        path.ancestors().skip(1).any(|folder| (1..=*depth).contains(&deep(folder)) && is_empty(folder))
-    })
+    // `(place, max_depth, self_at_max)`: `/media` uses depth 1 or 2, so a
+    // missing worktree directly inside a mounted `/media/<disk>/<wt>` (depth 2)
+    // must not be mistaken for an unplugged `/media/<user>/<disk>`.
+    [("mnt", 1usize, true), ("media", 2, false), ("run/media", 2, true), ("Volumes", 1, true)]
+        .iter()
+        .any(|&(place, max_depth, self_at_max)| {
+            let base = root.join(place);
+            path.ancestors().any(|folder| {
+                let depth = folder.strip_prefix(&base).map_or(0, |rest| rest.iter().count());
+                let allowed =
+                    (1..=max_depth).contains(&depth) && (self_at_max || depth < max_depth || folder != path);
+                allowed && is_empty(folder)
+            })
+        })
 }
 
 /// What would be lost with the checkout at `root`: what git calls a change, the

@@ -25,7 +25,13 @@ why, and clears it. It is not a system monitor: for that, use btop.
 
 ## Install
 
-Linux, with Rust 1.90 or newer:
+macOS and Linux, with Homebrew:
+
+```sh
+brew install yungibly/tap/cure
+```
+
+Or from source with Rust 1.90 or newer:
 
 ```sh
 cargo install --git https://github.com/yungibly/magical-cure
@@ -96,7 +102,7 @@ as far as your last `git fetch` knows.
 
 ## Limits
 
-- Linux only. It reads `/proc`.
+- Linux and macOS.
 - Undo does not start stopped programs again. It does not bring back build folders, nor
   clean clones inside a worktree, such as CMake's `_deps`.
 - What undo needs is in the repo itself, as refs under `refs/cure`. They are not
@@ -104,6 +110,8 @@ as far as your last `git fetch` knows.
   kept in `~/.local/state/cure` instead, readable only by you.
 - An agent cure has never heard of does not protect its worktree. The list is in
   `src/scan/procs/names.rs`.
+- On macOS APFS, copy-on-write clones make reported disk sizes approximate, and
+  walking `$HOME` may prompt once for folder access.
 - Containers are not looked into.
 
 ## How it is made

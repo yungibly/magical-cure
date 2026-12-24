@@ -116,9 +116,20 @@ fn keep_certain(checkout: &Path, builds: &mut Vec<(Build, u64, Epoch)>, repos: &
         let scratch = Scratch::new()?;
         let git = Git::checkout(checkout, &scratch, Instant::now() + Duration::from_secs(20));
         let ours = || builds.iter().map(|(b, ..)| b.path.as_os_str());
-        let paths = ours().chain(repos.iter().map(|r| r.as_os_str()));
-        let list = ["ls-files", "-z", "--full-name", "--recurse-submodules", "--"].map(OsStr::new);
-        let tracked = git.clone().env("GIT_LITERAL_PATHSPECS", "1").read(list.into_iter().chain(paths))?;
+        let tracked = {
+            #[cfg(target_os = "macos")]
+            {
+                // No pathspec filter: git's pathspecs are case-sensitive even when
+                // `core.ignoreCase=true`, so `Target/user.txt` would be missed for `target`.
+                git.clone().read(["ls-files", "-z", "--full-name", "--recurse-submodules"])?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let paths = ours().chain(repos.iter().map(|r| r.as_os_str()));
+                let list = ["ls-files", "-z", "--full-name", "--recurse-submodules", "--"].map(OsStr::new);
+                git.clone().env("GIT_LITERAL_PATHSPECS", "1").read(list.into_iter().chain(paths))?
+            }
+        };
         let input: Vec<u8> = ours().flat_map(|p| [p.as_bytes(), b"\0"].concat()).collect();
         // 1 if none of them is ignored.
         let ignored = git.run(["check-ignore", "-z", "--stdin"], &input, &[0, 1])?;
@@ -129,10 +140,135 @@ fn keep_certain(checkout: &Path, builds: &mut Vec<(Build, u64, Epoch)>, repos: &
         builds.clear();
         return;
     };
-    let tracked: Vec<PathBuf> = tracked.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| checkout.join(OsStr::from_bytes(p))).collect();
-    let is_tracked = |path: &Path| tracked.iter().any(|t| t.starts_with(path));
-    builds.retain(|(build, ..)| (build.certain || ignored.contains(&build.path)) && !is_tracked(&build.path));
-    repos.retain(|repo| !is_tracked(repo));
+    let candidates: Vec<&Path> = builds
+        .iter()
+        .map(|(b, ..)| b.path.as_path())
+        .chain(repos.iter().map(PathBuf::as_path))
+        .collect();
+    let Ok(tracked_set) = tracked_in(checkout, &candidates, &tracked) else {
+        builds.clear();
+        return;
+    };
+    let build_count = builds.len();
+    let mut idx = 0;
+    builds.retain(|(build, ..)| {
+        let keep = (build.certain || ignored.contains(&build.path)) && !tracked_set.contains(&idx);
+        idx += 1;
+        keep
+    });
+    let mut idx = build_count;
+    repos.retain(|_| {
+        let keep = !tracked_set.contains(&idx);
+        idx += 1;
+        keep
+    });
+}
+
+/// Which indices of `candidates` (folders inside `checkout`) contain at least one
+/// path from NUL-separated `git ls-files -z` output `tracked`.
+///
+/// Matches both exact paths and on-disk `(dev, ino)` of tracked prefixes, so
+/// case or Unicode-normalization differences (as on macOS APFS) cannot hide a
+/// tracked file inside a build folder. Fails closed if metadata cannot be read
+/// for a reason other than `NotFound` or `NotADirectory`.
+pub(crate) fn tracked_in(checkout: &Path, candidates: &[&Path], tracked: &[u8]) -> Result<HashSet<usize>, String> {
+    let mut matched = HashSet::new();
+    if candidates.is_empty() || tracked.is_empty() {
+        return Ok(matched);
+    }
+    let mut exact: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    let mut wanted_at: Vec<HashSet<(u64, u64)>> = Vec::new();
+    let mut target_ids: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let Ok(rel) = candidate.strip_prefix(checkout) else { continue };
+        let bytes = rel.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            continue;
+        }
+        exact.entry(bytes).or_default().push(idx);
+        let mut prefix = checkout.to_path_buf();
+        let mut last_id = None;
+        for (depth, comp) in rel.components().enumerate() {
+            prefix.push(comp);
+            let meta = match fs::symlink_metadata(&prefix) {
+                Ok(meta) => meta,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                    last_id = None;
+                    break;
+                }
+                Err(e) => return Err(format!("{} cannot be read: {e}", prefix.display())),
+            };
+            let id = (meta.dev(), meta.ino());
+            if wanted_at.len() <= depth {
+                wanted_at.push(HashSet::new());
+            }
+            wanted_at[depth].insert(id);
+            last_id = Some(id);
+        }
+        if let Some(id) = last_id {
+            target_ids.entry(id).or_default().push(idx);
+        }
+    }
+
+    let mut dir_id: HashMap<&[u8], Option<(u64, u64)>> = HashMap::new();
+    let max_exact_depth = exact.keys().map(|k| k.iter().filter(|&&b| b == b'/').count() + 1).max().unwrap_or(0);
+    let max_depth = wanted_at.len().max(max_exact_depth);
+
+    for entry in tracked.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        if matched.len() == candidates.len() {
+            break;
+        }
+        let mut pos = 0;
+        let mut depth = 0;
+        let mut check_inode = !wanted_at.is_empty();
+        while depth < max_depth && pos < entry.len() {
+            let end = entry[pos..].iter().position(|&b| b == b'/').map_or(entry.len(), |i| pos + i);
+            let prefix = &entry[..end];
+            if let Some(indices) = exact.get(prefix) {
+                matched.extend(indices.iter().copied());
+            }
+            if check_inode {
+                if depth < wanted_at.len() {
+                    let id = match dir_id.get(prefix) {
+                        Some(cached) => *cached,
+                        None => {
+                            let full = checkout.join(OsStr::from_bytes(prefix));
+                            let id = match fs::symlink_metadata(&full) {
+                                Ok(meta) => Some((meta.dev(), meta.ino())),
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                                    ) =>
+                                {
+                                    None
+                                }
+                                Err(e) => return Err(format!("{} cannot be read: {e}", full.display())),
+                            };
+                            dir_id.insert(prefix, id);
+                            id
+                        }
+                    };
+                    if let Some(id) = id {
+                        if let Some(indices) = target_ids.get(&id) {
+                            matched.extend(indices.iter().copied());
+                        }
+                        if !wanted_at[depth].contains(&id) {
+                            check_inode = false;
+                        }
+                    } else {
+                        check_inode = false;
+                    }
+                } else {
+                    check_inode = false;
+                }
+            }
+            depth += 1;
+            pos = end + 1;
+        }
+    }
+    Ok(matched)
 }
 
 // ----------------------------------------------------------------------- walk
@@ -182,8 +318,7 @@ struct Link {
 impl Walk<'_> {
     fn work(&self) -> Tally {
         // Whatever else is going on is more important than this.
-        // SAFETY: changes the priority of the calling thread, which is ours.
-        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+        crate::engine::step_back();
         let mut tally = Tally::default();
         let mut todo = self.todo.lock().unwrap();
         loop {
@@ -414,6 +549,68 @@ mod tests {
         assert_eq!(names(&measure(&inner, &[])), ["node_modules"]);
         // Not a single byte for what is not there.
         assert_eq!(measure(&kit.dir.join("nowhere"), &[]), Disk::default());
+    }
+
+    #[test]
+    fn tracked_in_catches_exact_nested_and_inode_aliases() {
+        let kit = Kit::empty();
+        let root = &kit.dir;
+        write(root, "engine/target/debug/a", "x");
+        write(root, "target_other/a", "x");
+        write(root, "dist/a", "x");
+        let real = root.join("same");
+        let alias = root.join("same-alias");
+        fs::write(&real, "x").unwrap();
+        fs::hard_link(&real, &alias).unwrap();
+
+        let target = root.join("engine/target");
+        let other = root.join("target_other");
+        let dist = root.join("dist");
+        let candidates = [target.as_path(), other.as_path(), dist.as_path(), real.as_path()];
+        let tracked = b"src/main.rs\0engine/target/keep.txt\0target_other_2/x\0same-alias\0";
+        let matched = tracked_in(root, &candidates, tracked).unwrap();
+        assert!(matched.contains(&0));
+        assert!(matched.contains(&3));
+        assert!(!matched.contains(&1));
+        assert!(!matched.contains(&2));
+    }
+
+    #[test]
+    fn tracked_file_under_other_case_protects_build_dir() {
+        let kit = Kit::new();
+        let root = &kit.shop;
+        write(root, "Cargo.toml", "");
+        write(root, "Target/user.txt", "keep me");
+        kit.git(root, &["add", "Cargo.toml"]);
+        kit.git(root, &["add", "-f", "--", "Target/user.txt"]);
+        kit.commit(root, "track Target");
+        if fs::symlink_metadata(root.join("target")).is_err() {
+            // Case-sensitive filesystem: APFS case-collision cannot occur here.
+            return;
+        }
+        fs::rename(root.join("Target"), root.join("target-tmp")).unwrap();
+        fs::rename(root.join("target-tmp"), root.join("target")).unwrap();
+        blob(root, "target/debug/app", 2 * MB);
+        assert!(names(&measure(root, &[])).is_empty());
+    }
+
+    #[test]
+    fn tracked_in_fails_closed_on_unreadable_metadata() {
+        // Root bypasses mode 000 directory permissions.
+        // SAFETY: plain syscall, cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let kit = Kit::empty();
+        let root = &kit.dir;
+        write(root, "locked/target/a", "x");
+        let locked = root.join("locked");
+        let target = locked.join("target");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let res = tracked_in(root, &[target.as_path()], b"locked/target/keep.txt\0");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(res.is_err(), "expected Err on PermissionDenied, got {res:?}");
     }
 
     #[test]

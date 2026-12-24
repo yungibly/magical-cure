@@ -732,6 +732,29 @@ fn a_build_folder_that_the_project_has_files_in_is_not_generated() {
 }
 
 #[test]
+fn tracked_file_under_other_case_keeps_ignored_files_in_build_folder() {
+    let kit = Kit::new();
+    write(&kit.shop, "Target/keep.txt", "tracked\n");
+    kit.git(&kit.shop, &["add", "-f", "--", "Target/keep.txt"]);
+    kit.commit(&kit.shop, "track Target");
+    let path = kit.worktree("feature");
+    if fs::symlink_metadata(path.join("target")).is_ok() {
+        // Case-insensitive filesystem (such as APFS): directory is lowercase `target`
+        // while git tracks `Target/keep.txt` at the same inode.
+        fs::rename(path.join("Target"), path.join("target-tmp")).unwrap();
+        fs::rename(path.join("target-tmp"), path.join("target")).unwrap();
+        write(&path, "target/data.db", "important");
+        assert_eq!(kit.look("feature").local_files, [PathBuf::from("target/data.db")]);
+    } else {
+        // Case-sensitive filesystem: exact-case tracked `target` protects `target/data.db`.
+        write(&path, "target/keep.txt", "tracked\n");
+        kit.git(&path, &["add", "-f", "--", "target/keep.txt"]);
+        write(&path, "target/data.db", "important");
+        assert_eq!(kit.look("feature").local_files, [PathBuf::from("target/data.db")]);
+    }
+}
+
+#[test]
 fn edits_that_git_was_told_not_to_mention() {
     let kit = Kit::new();
     let path = kit.worktree("feature");
@@ -898,11 +921,14 @@ fn a_disk_that_is_not_connected() {
     write(&root, "mnt/usb/other/file", "");
     write(&root, "media/data/other/file", "");
     write(&root, "media/me/stick/other/file", "");
+    write(&root, "Volumes/disk/other/file", "");
     fs::create_dir_all(root.join("mnt/empty")).unwrap();
     for (path, is) in [
         ("mnt/usb/wt/x", false), ("mnt/empty/wt/x", true), ("mnt/none/wt/x", true),
         ("media/data/x", false), ("media/none/x", true),
         ("media/me/stick/wt/x", false), ("media/me/none/wt/x", true), ("run/media/me/stick/x", true),
+        ("Volumes/disk/wt/x", false), ("Volumes/disk", false),
+        ("Volumes/usb/shop", true), ("Volumes/usb", true),
         ("home/me/none/wt/x", false),
     ] {
         assert_eq!(is_unplugged(&root.join(path), &root), is, "{path}");

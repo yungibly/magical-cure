@@ -148,7 +148,7 @@ impl Keeping {
         worktree: &Worktree,
         branch: Option<&str>,
     ) -> Result<(KeptWorktree, Vec<String>), String> {
-        let admin = admin_of(repo, &worktree.path)?;
+        let admin = admin_of(repo, &worktree.path)?.admin;
         let kept = self.look(&admin, repo, worktree, branch)?;
         let copies = copies_of(&self.dir, n);
         for local in &kept.local {
@@ -203,7 +203,7 @@ impl Keeping {
     /// Is what was kept last still what is there in this worktree?
     pub fn is_current(&self, repo: &Repo, worktree: &Worktree, branch: Option<&str>) -> Result<bool, String> {
         let Some(Kept { n, what: Thing::Worktree(kept), .. }) = self.record.kept.last() else { return Ok(false) };
-        let now = self.look(&admin_of(repo, &worktree.path)?, repo, worktree, branch)?;
+        let now = self.look(&admin_of(repo, &worktree.path)?.admin, repo, worktree, branch)?;
         Ok(now == **kept && same_files(&kept.local, &worktree.path, &copies_of(&self.dir, *n).join("files")))
     }
 
@@ -364,19 +364,22 @@ fn files_in(root: &Path, places: Vec<PathBuf>, builds: &[BuildDir], room: &mut u
     Ok(files)
 }
 
-/// The git folder of a worktree. Fails unless the worktree and its repo agree
-/// that they belong together.
-pub(super) fn admin_of(repo: &Repo, path: &Path) -> Result<PathBuf, String> {
+/// The git record of a worktree. Fails unless the worktree and its repo agree
+/// that they belong together, and there is no duplicate record for it.
+pub(super) fn admin_of(repo: &Repo, path: &Path) -> Result<git::Linked, String> {
     let linked = git::linked(&repo.id).map_err(|e| format!("its repository cannot be read: {e}"))?;
-    let found = linked.into_iter().find(|l| l.path == path);
-    let admin = found.ok_or("git does not know this worktree any more")?.admin;
+    let mut matches = linked.into_iter().filter(|l| l.path == path);
+    let found = matches.next().ok_or("git does not know this worktree any more")?;
+    if matches.next().is_some() {
+        return Err("git has more than one record for this worktree".into());
+    }
     if fs::symlink_metadata(path).is_ok() {
         let own = Git::at(path).args(["rev-parse", "--absolute-git-dir"]).path()?;
-        if fs::canonicalize(own).ok() != fs::canonicalize(&admin).ok() {
+        if fs::canonicalize(own).ok() != fs::canonicalize(&found.admin).ok() {
             return Err("its .git leads somewhere else".into());
         }
     }
-    Ok(admin)
+    Ok(found)
 }
 
 fn same_files(files: &[Local], a: &Path, b: &Path) -> bool {
@@ -407,15 +410,50 @@ fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
 /// folders are made that are missing on the way.
 fn copy(from: &Path, to: &Path, mode: u32, folders: u32) -> io::Result<()> {
     let about = fs::symlink_metadata(from)?;
-    if let Some(parent) = to.parent() {
+    let parent = to.parent().filter(|p| !p.as_os_str().is_empty());
+    #[cfg(target_os = "macos")]
+    let created_parents = {
+        let mut missing = Vec::new();
+        if let Some(mut cur) = parent {
+            while !cur.exists() {
+                missing.push(cur.to_path_buf());
+                let Some(up) = cur.parent() else { break };
+                if up == cur || up.as_os_str().is_empty() {
+                    break;
+                }
+                cur = up;
+            }
+        }
+        missing
+    };
+    if let Some(parent) = parent {
         DirBuilder::new().recursive(true).mode(folders).create(parent)?;
     }
     if about.is_symlink() {
-        return symlink(fs::read_link(from)?, to);
+        symlink(fs::read_link(from)?, to)?;
+    } else {
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
+        io::copy(&mut File::open(from)?, &mut file)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        folder::sync_file(&file)?;
     }
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)?;
-    io::copy(&mut File::open(from)?, &mut file)?;
-    file.set_permissions(fs::Permissions::from_mode(mode))
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(parent) = parent {
+            folder::sync_dir(parent)?;
+        }
+        for dir in created_parents.iter().skip(1) {
+            folder::sync_dir(dir)?;
+        }
+        if let Some(base) = created_parents
+            .last()
+            .and_then(|d| d.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            folder::sync_dir(base)?;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- the batches
@@ -444,6 +482,7 @@ impl Lock {
         how: fn(&File) -> Result<(), TryLockError>,
     ) -> io::Result<Option<Lock>> {
         let file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
@@ -502,9 +541,9 @@ impl Record {
         let mut file =
             OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
         file.write_all(&serde_json::to_vec_pretty(self)?)?;
-        file.sync_all()?;
+        folder::sync_file(&file)?;
         fs::rename(&new, dir.join("record.json"))?;
-        File::open(dir)?.sync_all()
+        folder::sync_dir(dir)
     }
 
     fn is_all_here(&self, dir: &Path) -> bool {
@@ -796,9 +835,54 @@ impl Back<'_> {
     }
 }
 
+fn ensure_absent(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(()),
+        Err(e) => Err(format!("{} cannot be checked: {e}", path.display())),
+        Ok(_) => Err(format!("{} still exists", path.display())),
+    }
+}
+
+/// Remove git's record of a worktree whose folder is gone, using the exact
+/// registration captured before it was moved away.
+pub(super) fn forget_worktree_recorded(repo: &Path, linked: &git::Linked) -> Result<(), String> {
+    ensure_absent(&linked.path)?;
+    ensure_absent(&linked.recorded)?;
+    let worktrees = fs::canonicalize(repo.join("worktrees"))
+        .map_err(|e| format!("its worktree records cannot be read: {e}"))?;
+    let admin_meta = fs::symlink_metadata(&linked.admin)
+        .map_err(|e| format!("its worktree record cannot be read: {e}"))?;
+    if !admin_meta.is_dir() {
+        return Err("its worktree record is not a folder".into());
+    }
+    let parent = linked
+        .admin
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .ok_or("its worktree record is outside the repository")?;
+    if parent != worktrees {
+        return Err("its worktree record is outside the repository".into());
+    }
+    let recorded_now = git::read_recorded(&linked.admin)
+        .map_err(|e| format!("its worktree record cannot be read: {e}"))?;
+    if recorded_now.as_deref() != Some(linked.recorded.as_path()) {
+        return Err("git's record of this worktree has changed".into());
+    }
+    folder::delete(&linked.admin).map_err(|e| format!("its worktree record could not be removed: {e}"))?;
+    let _ = fs::remove_dir(repo.join("worktrees"));
+    Ok(())
+}
+
 /// Remove git's record of a worktree whose folder is gone, locked or not.
 pub(super) fn forget_worktree(repo: &Path, path: &Path) -> Result<(), String> {
-    Git::inside(repo).args(["worktree", "remove", "-f", "-f"]).arg(path).run().map(drop)
+    ensure_absent(path)?;
+    let linked = git::linked(repo).map_err(|e| format!("its repository cannot be read: {e}"))?;
+    let mut matches = linked.into_iter().filter(|l| l.path == path || l.recorded == path);
+    let found = matches.next().ok_or("git does not know this worktree any more")?;
+    if matches.next().is_some() {
+        return Err("git has more than one record for this worktree".into());
+    }
+    forget_worktree_recorded(repo, &found)
 }
 
 /// `name`, `name-restored`, `name-restored-2`, ...

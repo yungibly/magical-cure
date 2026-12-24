@@ -700,7 +700,7 @@ fn stop(args: &Args) -> Result<i32, Fail> {
         let item = only_one(word, found, &world, &rows)?;
         let running = item.running.iter().filter_map(|id| world.unit(*id));
         let ours: Vec<&Unit> =
-            running.filter(|u| is_program || !u.is_somebody() && u.kind != Kind::Service).collect();
+            running.filter(|u| is_program || !u.is_somebody() && !u.is_service()).collect();
         if ours.is_empty() {
             return Err((3, format!("Nothing runs in {} that could be stopped.", item.name)));
         }
@@ -832,17 +832,7 @@ fn summary(done: &Plan) -> String {
 
 /// Pids of the programs this one was started from.
 fn ancestors() -> HashSet<u32> {
-    let parent = |pid: u32| -> Option<u32> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // The name in brackets can contain anything, brackets too.
-        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
-    };
-    let mut all = HashSet::new();
-    let mut pid = std::process::id();
-    while pid > 1 && all.insert(pid) {
-        pid = parent(pid).unwrap_or(0);
-    }
-    all
+    crate::scan::procs::own_line().into_iter().collect()
 }
 
 fn pinned(world: &World, item: &Item) -> Option<String> {
@@ -887,6 +877,7 @@ fn disturbs(unit: &Unit) -> Option<String> {
         Kind::Agent => "an agent. Stopping it ends its conversation",
         Kind::Editor => "an editor. It may hold unsaved text",
         Kind::Service => "a service. Others may be using it",
+        _ if unit.is_service() => "a service. Others may be using it",
         _ => return None,
     };
     Some(format!("{} is {why}.", unit.title()))

@@ -645,6 +645,7 @@ fn all_kinds_of_changes_come_back() {
     git_at(&w, &["add", "-N", "announced.rs"]);
     write(&w.join("-dash and\nline break"), "x");
     write(&w.join("über 🌿"), "x");
+    #[cfg(target_os = "linux")]
     fs::write(w.join(std::ffi::OsStr::from_bytes(b"latin \xe9")), b"\x00\xff").unwrap();
     write(&w.join(".env"), "SECRET=1");
     chmod(&w.join(".env"), 0o600);
@@ -1607,11 +1608,14 @@ fn give_to(path: &Path, user: &str) {
 fn as_nobody<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let root = is_root();
     let thread = std::thread::spawn(move || {
+        #[cfg(target_os = "linux")]
         if root {
             // SAFETY: no pointers. Called like this, and not through libc's own
             // function, it is about this thread only.
             assert_eq!(unsafe { libc::syscall(libc::SYS_setresuid, -1, 65534, -1) }, 0);
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = root;
         work()
     });
     thread.join().unwrap()
@@ -2019,6 +2023,103 @@ fn a_build_folder_has_to_be_one() {
     fails(&lab.main.join("build"), "there is a git repository in build");
     lab.git(&["init", "-q", "out/clone"]);
     fails(&lab.main.join("out"), "out/clone is a git repository with work");
+}
+
+#[test]
+fn a_build_folder_with_other_case_tracked_file_is_kept() {
+    let lab = Lab::new();
+    write(&lab.main.join("Target/user.txt"), "keep me");
+    lab.git(&["add", "-f", "--", "Target/user.txt"]);
+    lab.git(&["commit", "-q", "-m", "track Target"]);
+    if fs::symlink_metadata(lab.main.join("target")).is_err() {
+        // Case-sensitive filesystem: verify exact tracked folder is still refused.
+        let results = lab.run(&delete_builds(&lab, &[&lab.main.join("Target")]));
+        assert!(matches!(&results[..], [Err(e)] if e.contains("git keeps track of files")), "{results:?}");
+        return;
+    }
+    fs::rename(lab.main.join("Target"), lab.main.join("target-tmp")).unwrap();
+    fs::rename(lab.main.join("target-tmp"), lab.main.join("target")).unwrap();
+    let target = lab.main.join("target");
+    let results = lab.run(&delete_builds(&lab, &[&target]));
+    assert!(matches!(&results[..], [Err(e)] if e.contains("git keeps track of files")), "{results:?}");
+    assert_eq!(fs::read_to_string(target.join("user.txt")).unwrap(), "keep me");
+}
+
+#[test]
+fn symlinked_worktree_gitdir_matches_canonical_and_forgets_cleanly() {
+    let lab = Lab::new();
+    let real = lab.dir.join("real");
+    let alias = lab.dir.join("alias");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &alias).unwrap();
+
+    let via_alias = alias.join("w");
+    let canonical = real.join("w");
+    lab.git(&["worktree", "add", "-q", "-b", "wip/via-link", canonical.to_str().unwrap()]);
+    let repo_id = lab.main.join(".git");
+    // Simulate a repo whose `gitdir` recorded a symlinked path (such as `/tmp/...` on macOS).
+    write(&repo_id.join("worktrees/w/gitdir"), &format!("{}\n", via_alias.join(".git").display()));
+
+    let linked = git::linked(&repo_id).unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].path, canonical);
+    assert_eq!(linked[0].recorded, via_alias);
+    assert_eq!(git::users_of(&repo_id, "wip/via-link").unwrap(), std::slice::from_ref(&canonical));
+
+    // After the folder is moved to trash, `forget_worktree` still removes git's record.
+    let trash = real.join(".cure-trash-test");
+    fs::rename(&canonical, &trash).unwrap();
+    undo::forget_worktree(&repo_id, &canonical).unwrap();
+    assert_eq!(git::linked(&repo_id).unwrap(), []);
+    let _ = fs::remove_dir_all(&trash);
+
+    // Full clear + restore flow through `Lab`.
+    let via_alias2 = alias.join("w2");
+    let canonical2 = real.join("w2");
+    lab.git(&["worktree", "add", "-q", "-b", "wip/via-link2", canonical2.to_str().unwrap()]);
+    write(&repo_id.join("worktrees/w2/gitdir"), &format!("{}\n", via_alias2.join(".git").display()));
+    write(&canonical2.join("note.txt"), "kept");
+    lab.clear(&[&canonical2]);
+    assert!(!canonical2.exists());
+    assert_eq!(git::linked(&repo_id).unwrap(), []);
+    lab.restore();
+    assert_eq!(fs::read_to_string(canonical2.join("note.txt")).unwrap(), "kept");
+}
+
+#[test]
+fn forget_worktree_refuses_symlink_to_another_worktree_and_duplicates() {
+    let lab = Lab::new();
+    let w1 = lab.worktree("w1");
+    let w2 = lab.worktree("w2");
+    write(&w2.join("precious.txt"), "keep me");
+
+    let repo_id = lab.main.join(".git");
+    let linked_w1 = undo::admin_of(&lab.repo(), &w1).unwrap();
+
+    // Move w1 to trash, then replace w1's old path with a symlink to w2.
+    let trash = lab.dir.join(".cure-trash-w1");
+    fs::rename(&w1, &trash).unwrap();
+    symlink(&w2, &w1).unwrap();
+
+    // Neither forget path may follow the symlink or touch w2.
+    undo::forget_worktree(&repo_id, &w1).unwrap_err();
+    undo::forget_worktree_recorded(&repo_id, &linked_w1).unwrap_err();
+    assert_eq!(fs::read_to_string(w2.join("precious.txt")).unwrap(), "keep me");
+    assert!(git::linked(&repo_id).unwrap().iter().any(|l| l.path == w2));
+
+    // Once the symlink is gone, forgetting w1 succeeds and leaves w2 intact.
+    fs::remove_file(&w1).unwrap();
+    undo::forget_worktree_recorded(&repo_id, &linked_w1).unwrap();
+    assert_eq!(fs::read_to_string(w2.join("precious.txt")).unwrap(), "keep me");
+    assert_eq!(
+        git::linked(&repo_id).unwrap().into_iter().map(|l| l.path).collect::<Vec<_>>(),
+        vec![w2.clone()]
+    );
+
+    // Duplicate worktree records for the same path are rejected.
+    write(&repo_id.join("worktrees/dup/gitdir"), &format!("{}\n", w2.join(".git").display()));
+    undo::admin_of(&lab.repo(), &w2).unwrap_err();
+    let _ = fs::remove_dir_all(&trash);
 }
 
 // --------------------------------------------------------------- bringing back

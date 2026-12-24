@@ -271,6 +271,10 @@ impl Unit {
     pub fn is_somebody(&self) -> bool {
         matches!(self.kind, Kind::Agent | Kind::Editor)
     }
+
+    pub fn is_service(&self) -> bool {
+        self.kind == Kind::Service || self.parent == Parent::Service
+    }
 }
 
 // ------------------------------------------------------------------ judgement

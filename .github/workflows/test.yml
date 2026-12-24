@@ -4,19 +4,157 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Macs that are free are rare, so the ones that test also package.
+        include:
+          - os: ubuntu-24.04
+          - os: ubuntu-24.04-arm
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify Darwin libproc ABI against Apple SDK headers
+        if: runner.os == 'macOS'
+        run: |
+          cc -x c - -o /tmp/abi_probe <<'EOF'
+          #include <assert.h>
+          #include <libproc.h>
+          #include <stddef.h>
+          #include <sys/proc_info.h>
+          #include <sys/resource.h>
+          #include <sys/qos.h>
+          int main(void) {
+            static_assert(sizeof(struct proc_fileinfo) == 24, "proc_fileinfo");
+            static_assert(sizeof(struct vnode_fdinfowithpath) == 1200, "vnode_fdinfowithpath");
+            static_assert(offsetof(struct vnode_fdinfowithpath, pvip) == 24, "pvip");
+            static_assert(sizeof(struct in_sockinfo) == 80, "in_sockinfo");
+            static_assert(sizeof(struct tcp_sockinfo) == 120, "tcp_sockinfo");
+            static_assert(offsetof(struct tcp_sockinfo, tcpsi_state) == 80, "tcpsi_state");
+            static_assert(sizeof(struct socket_info) == 768, "socket_info");
+            static_assert(offsetof(struct socket_info, soi_kind) == 232, "soi_kind");
+            static_assert(offsetof(struct socket_info, soi_proto) == 240, "soi_proto");
+            static_assert(sizeof(struct socket_fdinfo) == 792, "socket_fdinfo");
+            static_assert(offsetof(struct socket_fdinfo, psi) == 24, "psi");
+            static_assert(PROC_UID_ONLY == 4, "PROC_UID_ONLY");
+            static_assert(PROC_FLAG_SYSTEM == 1, "PROC_FLAG_SYSTEM");
+            static_assert(PROC_PIDFDVNODEPATHINFO == 2, "PROC_PIDFDVNODEPATHINFO");
+            static_assert(PROC_PIDFDSOCKETINFO == 3, "PROC_PIDFDSOCKETINFO");
+            static_assert(SOCKINFO_TCP == 2, "SOCKINFO_TCP");
+            static_assert(TSI_S_LISTEN == 1, "TSI_S_LISTEN");
+            static_assert(QOS_CLASS_UTILITY == 0x11, "QOS_CLASS_UTILITY");
+            static_assert(IOPOL_TYPE_DISK == 0, "IOPOL_TYPE_DISK");
+            static_assert(IOPOL_SCOPE_THREAD == 1, "IOPOL_SCOPE_THREAD");
+            static_assert(IOPOL_THROTTLE == 3, "IOPOL_THROTTLE");
+            return 0;
+          }
+          EOF
+          /tmp/abi_probe
+          rm -f /tmp/abi_probe
       # Pinned, so that a new linter cannot fail old code.
-      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy --no-self-update
       - run: cargo +1.100.1 clippy --locked --all-targets -- -D warnings
       # The oldest Rust that Cargo.toml promises.
-      - run: rustup toolchain install 1.90 --profile minimal
-      - run: cargo +1.90 test --locked
+      - run: rustup toolchain install 1.90 --profile minimal --no-self-update
+      - run: cargo +1.90 test --locked --no-fail-fast
+      - name: Build, package and try the packaged program
+        if: matrix.target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo +1.100.1 build --release --locked --target "$TARGET"
+          scripts/package.sh "$TARGET"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: matrix.target
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  package:
+    name: package (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            image: manylinux_2_28_x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            image: manylinux_2_28_aarch64
+    runs-on: ${{ matrix.os }}
+    # Built against glibc 2.28, so that it runs on most Linux systems since 2018.
+    container: quay.io/pypa/${{ matrix.image }}:2026.12.19-1
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          installer="$(mktemp)"
+          trap 'rm -f "$installer"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$installer"
+          sh "$installer" -y --profile minimal --default-toolchain 1.100.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build, package and try the packaged program
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.100.1 build --release --locked --target "$TARGET"
+          scripts/package.sh "$TARGET"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  formula:
+    name: formula syntax check
+    needs: [test, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Generate and syntax-check formula
+        run: |
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          scripts/formula.sh dist/SHA256SUMS > cure.rb
+          ruby -c cure.rb

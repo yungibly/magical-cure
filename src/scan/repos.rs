@@ -67,7 +67,13 @@ impl Places {
         let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
         let home = folder("HOME").unwrap_or_default();
         let state = folder("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
-        let temp = vec![canonical(&std::env::temp_dir()), "/tmp".into(), "/var/tmp".into()];
+        let mut temp = vec![
+            canonical(&std::env::temp_dir()),
+            canonical(Path::new("/tmp")),
+            canonical(Path::new("/var/tmp")),
+        ];
+        temp.sort();
+        temp.dedup();
         Places { home, state: state.join("cure"), here: std::env::current_dir().unwrap_or_default(), temp }
     }
 
@@ -234,15 +240,42 @@ fn walk(top: &Path, depth: usize, report: &mut dyn FnMut(PathBuf)) {
 /// False for what is on somebody else's machine, where each look takes long, and
 /// for what is made up, like `/proc`.
 fn is_on_a_disk(path: &Path) -> bool {
-    // ext, xfs, btrfs, zfs, f2fs, bcachefs, and what containers have.
-    const DISKS: &[u32] = &[0xEF53, 0x5846_5342, 0x9123_683E, 0x2FC1_2FC1, 0xF2F5_2010, 0xCA45_1A4E, 0x794C_7630];
     let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
-    // SAFETY: all fields of statfs are numbers, for which zero is fine.
+    // SAFETY: all fields of statfs are numbers (or C char arrays), for which zero is fine.
     let mut info: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: a C string and a struct that both outlive the call.
-    unsafe { libc::statfs(name.as_ptr(), &mut info) == 0 && DISKS.contains(&(info.f_type as u32)) }
+    if unsafe { libc::statfs(name.as_ptr(), &mut info) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // ext, xfs, btrfs, zfs, f2fs, bcachefs, and what containers have.
+        const DISKS: &[u32] = &[0xEF53, 0x5846_5342, 0x9123_683E, 0x2FC1_2FC1, 0xF2F5_2010, 0xCA45_1A4E, 0x794C_7630];
+        DISKS.contains(&(info.f_type as u32))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const VIRTUAL: &[&[u8]] = &[b"devfs", b"autofs", b"fdesc", b"volfs"];
+        if info.f_flags & (libc::MNT_LOCAL as u32) == 0 {
+            return false;
+        }
+        let kind = c_str_bytes(&info.f_fstypename);
+        !VIRTUAL.contains(&kind.as_slice())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = info;
+        true
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn c_str_bytes(raw: &[libc::c_char]) -> Vec<u8> {
+    let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    #[allow(clippy::unnecessary_cast)]
+    raw[..len].iter().map(|&b| b as u8).collect()
 }
 
 /// The repo that contains `path`.
@@ -366,5 +399,13 @@ mod tests {
         kit.git(&kit.shop, &["submodule", "add", "-q", "../library.git", "library"]);
         assert_eq!(repo_at(&kit.shop.join("library")), Some(id.join("modules/library")));
         assert_eq!(repo_at(&kit.shop.join("not/there/yet")), Some(id));
+    }
+
+    #[test]
+    fn bounded_c_str_bytes_stops_at_nul_or_len() {
+        let nul: [libc::c_char; 6] = [b'a' as _, b'p' as _, b'f' as _, b's' as _, 0, b'x' as _];
+        assert_eq!(c_str_bytes(&nul), b"apfs");
+        let full: [libc::c_char; 4] = [b'a' as _, b'p' as _, b'f' as _, b's' as _];
+        assert_eq!(c_str_bytes(&full), b"apfs");
     }
 }

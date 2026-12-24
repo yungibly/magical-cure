@@ -6,9 +6,10 @@
 //! counts. A file we do not know is a reason to ask, not a reason to be quiet.
 
 use super::nested::is_download;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::fs::{self, Metadata};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -67,13 +68,19 @@ pub fn hand_made(
     worktrees: &[PathBuf],
     tracked: &HashSet<&Path>,
 ) -> Vec<PathBuf> {
-    let look = Look { root, main, worktrees };
+    if ignored.is_empty() {
+        return Vec::new();
+    }
+    let tracked_dirs = TrackedDirs::new(root, tracked);
+    let look = Look { root, main, worktrees, tracked: &tracked_dirs };
     let mut found = vec![];
     for path in ignored {
         // `build/*` in .gitignore gives us the files, not the folder. But if the
         // project keeps files of its own in `build`, then no tool fills it.
-        let is_generated =
-            |folder: &Path| folder.file_name().is_some_and(|name| is_one_of(name, GENERATED_FOLDERS)) && !tracked.contains(folder);
+        let is_generated = |folder: &Path| {
+            folder.file_name().is_some_and(|name| is_one_of(name, GENERATED_FOLDERS))
+                && !tracked_dirs.contains(folder)
+        };
         if path.ancestors().skip(1).any(is_generated) {
             continue;
         }
@@ -94,6 +101,64 @@ pub fn hand_made(
     }
     found.sort();
     found
+}
+
+/// Directories that contain tracked files, matched by exact path as well as by
+/// `(dev, ino)` so case or Unicode differences (such as APFS `Target` vs
+/// `target`) cannot misclassify a tracked folder as generated.
+struct TrackedDirs<'a> {
+    root: &'a Path,
+    paths: &'a HashSet<&'a Path>,
+    /// Lazily populated `(dev, ino)` of every tracked directory, plus whether
+    /// any metadata lookup failed unexpectedly (fail closed).
+    ids: OnceCell<(HashSet<(u64, u64)>, bool)>,
+}
+
+impl<'a> TrackedDirs<'a> {
+    fn new(root: &'a Path, paths: &'a HashSet<&'a Path>) -> Self {
+        TrackedDirs { root, paths, ids: OnceCell::new() }
+    }
+
+    fn ids(&self) -> &(HashSet<(u64, u64)>, bool) {
+        self.ids.get_or_init(|| {
+            let mut ids = HashSet::new();
+            let mut uncertain = false;
+            for &dir in self.paths {
+                if dir.as_os_str().is_empty() {
+                    continue;
+                }
+                match self.root.join(dir).symlink_metadata() {
+                    Ok(meta) => {
+                        ids.insert((meta.dev(), meta.ino()));
+                    }
+                    Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+                    Err(_) => {
+                        uncertain = true;
+                    }
+                }
+            }
+            (ids, uncertain)
+        })
+    }
+
+    fn contains(&self, folder: &Path) -> bool {
+        if self.paths.contains(folder) {
+            return true;
+        }
+        let (ids, uncertain) = self.ids();
+        if *uncertain {
+            return true;
+        }
+        if ids.is_empty() {
+            return false;
+        }
+        match self.root.join(folder).symlink_metadata() {
+            Ok(meta) => ids.contains(&(meta.dev(), meta.ino())),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => false,
+            // Cannot read metadata: fail conservatively and treat as tracked.
+            Err(_) => true,
+        }
+    }
 }
 
 /// True if `main` has the same file with the same content.
@@ -119,13 +184,16 @@ struct Look<'a> {
     root: &'a Path,
     main: Option<&'a Path>,
     worktrees: &'a [PathBuf],
+    tracked: &'a TrackedDirs<'a>,
 }
 
 impl Look<'_> {
     /// Look through an ignored folder. False if there is too much in it.
     fn search(&self, folder: &Path, found: &mut Vec<PathBuf>, seen: &mut usize) -> bool {
         let full = self.root.join(folder);
-        if self.worktrees.contains(&full) || is_generated_folder(&full) {
+        if self.worktrees.contains(&full)
+            || (is_generated_folder(&full) && !self.tracked.contains(folder))
+        {
             return true;
         }
         if full.join(".git").symlink_metadata().is_ok() {
@@ -210,4 +278,49 @@ fn is_compiled(full: &Path) -> bool {
 
 fn is_one_of(name: &std::ffi::OsStr, list: &[&str]) -> bool {
     list.iter().any(|l| name == *l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{write, Kit};
+    use super::*;
+
+    #[test]
+    fn tracked_dir_protects_ignored_files_by_path_and_inode() {
+        let kit = Kit::empty();
+        let root = &kit.dir;
+        write(root, "target/data.db", "important");
+        write(root, "target/keep.txt", "tracked");
+
+        // Untracked `target` is treated as generated, whether listed as file or folder.
+        let empty = HashSet::new();
+        assert!(hand_made(root, &[PathBuf::from("target/data.db")], None, &[], &empty).is_empty());
+        assert!(hand_made(root, &[PathBuf::from("target")], None, &[], &empty).is_empty());
+
+        // Tracked `target` preserves `target/data.db` in both ancestor and folder-search paths.
+        let tracked = HashSet::from([Path::new("target")]);
+        assert_eq!(
+            hand_made(root, &[PathBuf::from("target/data.db")], None, &[], &tracked),
+            vec![PathBuf::from("target/data.db")]
+        );
+        assert!(hand_made(root, &[PathBuf::from("target")], None, &[], &tracked)
+            .contains(&PathBuf::from("target/data.db")));
+
+        // Inode match protects even when the tracked path has different spelling/casing (APFS).
+        let meta = root.join("target").symlink_metadata().unwrap();
+        let by_inode = TrackedDirs {
+            root,
+            paths: &empty,
+            ids: OnceCell::from((HashSet::from([(meta.dev(), meta.ino())]), false)),
+        };
+        assert!(by_inode.contains(Path::new("target")));
+
+        // Metadata lookup failure fails closed (treats folder as tracked/non-generated).
+        let uncertain = TrackedDirs {
+            root,
+            paths: &empty,
+            ids: OnceCell::from((HashSet::new(), true)),
+        };
+        assert!(uncertain.contains(Path::new("target")));
+    }
 }
