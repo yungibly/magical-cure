@@ -6,9 +6,27 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-struct Home(PathBuf);
+/// The real python3 binary and its `PYTHONHOME`, so changing `argv[0]` or
+/// running with a cleared environment works even when `/usr/bin/python3` is an
+/// `xcrun` shim on macOS.
+fn python() -> &'static (String, String) {
+    static PYTHON: OnceLock<(String, String)> = OnceLock::new();
+    PYTHON.get_or_init(|| {
+        let out = Command::new("python3")
+            .args(["-c", "import os, sys; print(os.path.realpath(sys.executable)); print(sys.base_prefix)"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "python3: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8(out.stdout).unwrap();
+        let mut lines = text.lines();
+        (lines.next().unwrap().to_owned(), lines.next().unwrap().to_owned())
+    })
+}
+
+struct Home(PathBuf, RefCell<Vec<u32>>);
 
 impl Home {
     /// `shop` with four worktrees: `done` is merged, `open` has a commit of its
@@ -17,7 +35,7 @@ impl Home {
         let home = std::env::temp_dir().join(format!("cure-commands-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("shop")).unwrap();
-        let home = Home(home.canonicalize().unwrap());
+        let home = Home(home.canonicalize().unwrap(), RefCell::new(Vec::new()));
         let shop = home.0.join("shop");
         home.git(&shop, &["init", "-b", "main"]);
         std::fs::write(shop.join(".gitignore"), ".claude\n").unwrap();
@@ -33,6 +51,14 @@ impl Home {
         std::fs::write(home.worktree("draft").join("notes.txt"), "keep me").unwrap();
         std::fs::remove_dir_all(home.worktree("gone")).unwrap();
         home
+    }
+
+    fn track(&self, pid: u32) {
+        self.1.borrow_mut().push(pid);
+    }
+
+    fn untrack(&self, pid: u32) {
+        self.1.borrow_mut().retain(|&p| p != pid);
     }
 
     fn worktree(&self, name: &str) -> PathBuf {
@@ -93,6 +119,15 @@ impl Home {
 impl Drop for Home {
     fn drop(&mut self) {
         // What a failed test has left running in there.
+        for &pid in self.1.borrow().iter() {
+            if let Ok(raw) = libc::pid_t::try_from(pid) {
+                if raw > 1 && is_our_worker(pid, &self.0) {
+                    // SAFETY: confirmed to be a worker started by this test.
+                    unsafe { libc::kill(raw, libc::SIGKILL) };
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
         for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else { continue };
             if std::fs::read_link(entry.path().join("cwd")).is_ok_and(|c| c.starts_with(&self.0)) {
@@ -101,6 +136,61 @@ impl Drop for Home {
             }
         }
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_our_worker(pid: u32, home: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| c.starts_with(home))
+            && std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|cmd| String::from_utf8_lossy(&cmd).contains("worker"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = home;
+        Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "command="])
+            .output()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("worker.py"))
+    }
+}
+
+/// Ensures a spawned child is killed and reaped if a test panics, and never
+/// signals an already-reaped PID.
+struct Guard(Option<Child>);
+
+impl Guard {
+    fn new(child: Child) -> Self {
+        Guard(Some(child))
+    }
+
+    fn id(&self) -> u32 {
+        self.0.as_ref().unwrap().id()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let Some(child) = self.0.as_mut() else {
+            return Ok(None);
+        };
+        let status = child.try_wait()?;
+        if status.is_some() {
+            self.0 = None;
+        }
+        Ok(status)
+    }
+
+    fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.take().unwrap().wait()
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -113,8 +203,9 @@ struct Server {
 impl Server {
     fn new(folder: &Path) -> Server {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let mut python = Command::new("python3");
-        python.args(["-m", "http.server", "--bind", "127.0.0.1", &port.to_string()]);
+        let (exe, py_home) = python();
+        let mut python = Command::new(exe);
+        python.env("PYTHONHOME", py_home).args(["-m", "http.server", "--bind", "127.0.0.1", &port.to_string()]);
         let child = python.current_dir(folder).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let end = Instant::now() + Duration::from_secs(10);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -234,9 +325,14 @@ fn work_that_is_only_here_needs_force() {
 fn an_agent_in_the_main_checkout() {
     let home = Home::new("agent");
     let shop = home.0.join("shop");
-    let mut agent = Command::new("python3");
-    agent.arg0("claude").args(["-c", "import time; time.sleep(60)"]).current_dir(&shop);
-    let mut agent = agent.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let (exe, py_home) = python();
+    let mut agent = Command::new(exe);
+    agent
+        .arg0("claude")
+        .env("PYTHONHOME", py_home)
+        .args(["-c", "import time; time.sleep(60)"])
+        .current_dir(&shop);
+    let mut agent = Guard::new(agent.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
     let path = shop.to_str().unwrap();
     let (code, said) = home.cure(&["clear", path, "-y"]);
     assert!(code == 2 && said.contains("claude is an agent."), "{said}");
@@ -277,17 +373,32 @@ fn a_removal_is_not_cut_in_the_middle() {
     }
     let mut cure = Command::new(env!("CARGO_BIN_EXE_cure"));
     home.env(cure.current_dir(&home.0).args(["sweep", "-y", "shop"]).stdout(Stdio::null()));
-    let mut cure = cure.spawn().unwrap();
+    let mut cure = Guard::new(cure.spawn().unwrap());
     let names = || -> Vec<String> {
         std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()
     };
     let is_half_way = || names().iter().any(|n| n.starts_with(".cure-trash") && folder.join(n).join("node_modules").exists());
-    while !is_half_way() && cure.try_wait().unwrap().is_none() {
+    let mut exited = None;
+    while !is_half_way() {
+        if let Some(status) = cure.try_wait().unwrap() {
+            exited = Some(status);
+            break;
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
-    // SAFETY: a program of ours that has not been waited for.
-    unsafe { libc::kill(cure.id() as libc::pid_t, libc::SIGTERM) };
-    assert_eq!(cure.wait().unwrap().code(), Some(1));
+    let status = match exited {
+        Some(status) => status,
+        None => {
+            if let Some(status) = cure.try_wait().unwrap() {
+                status
+            } else {
+                // SAFETY: a program of ours that has not been waited for.
+                unsafe { libc::kill(cure.id() as libc::pid_t, libc::SIGTERM) };
+                cure.wait().unwrap()
+            }
+        }
+    };
+    assert_eq!(status.code(), Some(1));
     let left = names();
     assert!(!left.iter().any(|n| n.starts_with(".cure-trash")), "{left:?}");
     assert!(left.len() > 2, "{left:?}");
@@ -298,49 +409,113 @@ fn closing_the_terminal_ends_it() {
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let (mut ours, mut theirs) = (0, 0);
+    #[cfg(target_os = "macos")]
+    let mut size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+    #[cfg(not(target_os = "macos"))]
     let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
     let none = std::ptr::null_mut();
     // SAFETY: two places for two descriptors, which then belong to us.
     let (mut ours, theirs) = unsafe {
-        assert_eq!(libc::openpty(&mut ours, &mut theirs, none, none.cast(), &size), 0);
-        libc::fcntl(ours, libc::F_SETFD, libc::FD_CLOEXEC);
-        (std::fs::File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
+        #[cfg(target_os = "macos")]
+        let rc = libc::openpty(&mut ours, &mut theirs, none, none.cast(), &mut size);
+        #[cfg(not(target_os = "macos"))]
+        let rc = libc::openpty(&mut ours, &mut theirs, none, none.cast(), &size);
+        assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+        let ours = std::fs::File::from_raw_fd(ours);
+        let theirs = OwnedFd::from_raw_fd(theirs);
+        assert_eq!(
+            libc::fcntl(ours.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC),
+            0,
+            "fcntl(ours) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(
+            libc::fcntl(theirs.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC),
+            0,
+            "fcntl(theirs) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        (ours, theirs)
     };
+    let slave_ctl = theirs.try_clone().unwrap();
     let mut cure = Command::new(env!("CARGO_BIN_EXE_cure"));
     cure.args(["--demo", "--calm"]).env("TERM", "xterm-256color");
     cure.stdin(theirs.try_clone().unwrap()).stdout(theirs.try_clone().unwrap()).stderr(theirs);
-    let mut cure = cure.spawn().map(|child| (child, drop(cure))).unwrap().0;
+    // SAFETY: `setsid` and `ioctl(TIOCSCTTY)` are async-signal-safe and give
+    // the child a real controlling terminal on macOS as well as Linux.
+    unsafe {
+        cure.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[allow(clippy::unnecessary_cast)]
+            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut cure = Guard::new(cure.spawn().map(|child| (child, drop(cure))).unwrap().0);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut seen = String::new();
     while !seen.contains("Can go") {
-        let mut some = [0; 4096];
-        let n = ours.read(&mut some).unwrap();
-        seen += &String::from_utf8_lossy(&some[..n]);
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "timed out waiting for TUI output: {seen:?}");
+        let mut pfd = libc::pollfd { fd: ours.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let timeout = left.as_millis().min(100) as libc::c_int;
+        // SAFETY: `pfd` lives for the duration of the `poll` call.
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("poll failed: {err}");
+        }
+        if ready == 0 {
+            if let Some(status) = cure.try_wait().unwrap() {
+                panic!("cure exited before drawing ({status}): {seen:?}");
+            }
+            continue;
+        }
+        if pfd.revents & libc::POLLIN != 0 {
+            let mut some = [0; 4096];
+            match ours.read(&mut some) {
+                Ok(0) => panic!("pty closed before drawing: {seen:?}"),
+                Ok(n) => seen += &String::from_utf8_lossy(&some[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => panic!("pty read failed: {e}; seen: {seen:?}"),
+            }
+        } else if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            panic!("pty hung up before drawing (revents={}): {seen:?}", pfd.revents);
+        }
     }
     // Before that it is stopped from outside, and the shell makes the terminal its own.
+    // macOS/BSD requires termios ioctls on the slave side of the pty.
     let mut mode: libc::termios = unsafe { std::mem::zeroed() };
-    let (pid, fd) = (cure.id() as libc::pid_t, ours.as_raw_fd());
+    let (pid, fd) = (cure.id() as libc::pid_t, slave_ctl.as_raw_fd());
     let mut is_raw = || unsafe { libc::tcgetattr(fd, &mut mode) == 0 && mode.c_lflag & libc::ICANON == 0 };
     assert!(is_raw());
     // SAFETY: a program and a terminal of ours.
     unsafe {
         libc::kill(pid, libc::SIGSTOP);
         let mut usual: libc::termios = std::mem::zeroed();
-        libc::tcgetattr(fd, &mut usual);
+        assert_eq!(libc::tcgetattr(fd, &mut usual), 0);
         usual.c_lflag |= libc::ICANON | libc::ECHO;
-        libc::tcsetattr(fd, libc::TCSANOW, &usual);
+        assert_eq!(libc::tcsetattr(fd, libc::TCSANOW, &usual), 0);
         libc::kill(pid, libc::SIGCONT);
     }
     let takes_keys = (0..100).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(20));
         is_raw()
     });
+    drop(slave_ctl);
     ours.write_all(b"j").unwrap();
     drop(ours);
     let ended = (0..100).any(|_| {
         std::thread::sleep(Duration::from_millis(50));
         cure.try_wait().unwrap().is_some()
     });
-    let _ = cure.kill();
     assert!(takes_keys && ended, "{takes_keys} {ended}");
 }
 
@@ -364,17 +539,48 @@ fn stopping_what_is_on_a_port() {
 fn a_worker_goes_with_its_worktree() {
     let home = Home::new("worker");
     let (done, open) = (home.worktree("done"), home.worktree("open"));
+    let (exe, py_home) = python();
     let start = |folder: &Path| -> u32 {
         std::fs::write(home.0.join("worker.py"), "import time; time.sleep(60)").unwrap();
-        let line = "python3 ../../../../worker.py >/dev/null 2>&1 & echo $!";
-        let mut shell = Command::new("setsid");
+        let mut shell = Command::new("sh");
         // An agent that runs this test would count as its owner. This one has ended.
-        shell.env_clear().env("PATH", std::env::var("PATH").unwrap()).env("CLAUDE_PID", "4194303");
-        let out = shell.args(["sh", "-c", line]).current_dir(folder).output().unwrap();
-        String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
+        shell
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap())
+            .env("PYTHONHOME", py_home)
+            .env("CLAUDE_PID", "4194303")
+            .args(["-c", r#""$1" ../../../../worker.py >/dev/null 2>&1 & echo $!"#, "_", exe])
+            .current_dir(folder);
+        // SAFETY: `setsid` is async-signal-safe.
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = shell.output().unwrap();
+        let pid = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
+        home.track(pid);
+        pid
     };
     let (pid, other) = (start(&done), start(&open));
-    let runs = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.contains("worker"));
+    let runs = |pid: u32| -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.contains("worker"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let alive = libc::pid_t::try_from(pid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, 0) } == 0);
+            alive
+                && Command::new("ps")
+                    .args(["-p", &pid.to_string(), "-o", "command="])
+                    .output()
+                    .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("worker"))
+        }
+    };
     let end = Instant::now() + Duration::from_secs(10);
     while !(runs(pid) && runs(other)) {
         assert!(Instant::now() < end, "it does not start");
@@ -386,8 +592,10 @@ fn a_worker_goes_with_its_worktree() {
     assert_eq!((home.cure(&["clear", done.to_str().unwrap(), "-y"]).0, runs(pid)), (2, true));
     let (code, said) = home.cure(&["clear", done.to_str().unwrap(), "--force"]);
     assert_eq!((code, done.exists(), runs(pid), runs(other)), (0, false, false, true), "{said}");
+    home.untrack(pid);
     assert_eq!(home.cure(&["stop", open.to_str().unwrap(), "-y"]).0, 0);
     assert!(!runs(other) && open.exists());
+    home.untrack(other);
 }
 
 #[test]

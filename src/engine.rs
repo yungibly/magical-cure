@@ -773,14 +773,33 @@ fn traces(id: &Path) -> u64 {
 
 /// Let everything else on the machine go first: the processor and the disk. Not
 /// all the way back: with three agents building, that would mean never.
-fn step_back() {
-    const WHO_PROCESS: libc::c_int = 1;
-    const LAST_IN_LINE: libc::c_int = 2 << 13 | 7;
-    // On Linux both mean this thread only, and those it starts.
-    unsafe {
-        let me = libc::syscall(libc::SYS_gettid) as libc::id_t;
-        libc::setpriority(libc::PRIO_PROCESS, me, 10);
-        libc::syscall(libc::SYS_ioprio_set, WHO_PROCESS, 0, LAST_IN_LINE);
+pub(crate) fn step_back() {
+    #[cfg(target_os = "linux")]
+    {
+        const WHO_PROCESS: libc::c_int = 1;
+        const LAST_IN_LINE: libc::c_int = 2 << 13 | 7;
+        // On Linux both mean this thread only, and those it starts.
+        unsafe {
+            let me = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            libc::setpriority(libc::PRIO_PROCESS, me, 10);
+            libc::syscall(libc::SYS_ioprio_set, WHO_PROCESS, 0, LAST_IN_LINE);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const QOS_CLASS_UTILITY: libc::c_uint = 0x11;
+        const IOPOL_TYPE_DISK: libc::c_int = 0;
+        const IOPOL_SCOPE_THREAD: libc::c_int = 1;
+        const IOPOL_THROTTLE: libc::c_int = 3;
+        extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: libc::c_uint, relative_priority: libc::c_int) -> libc::c_int;
+            fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+        }
+        // SAFETY: both affect the calling thread only and touch no memory.
+        unsafe {
+            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+            setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE);
+        }
     }
 }
 

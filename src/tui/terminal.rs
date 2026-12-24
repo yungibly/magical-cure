@@ -151,12 +151,31 @@ fn listen_for_signals() {
 pub fn poll(patience: Duration) -> io::Result<bool> {
     let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
     // Rounded up, so that we do not go round and round in the last millisecond.
-    let patience = patience.as_micros().div_ceil(1000) as libc::c_int;
-    // Safe: one descriptor.
-    unsafe { libc::poll(&mut fd, 1, patience) };
-    if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-        ENDING.store(true, Ordering::Relaxed);
-        return Ok(false);
+    let ms = patience.as_micros().div_ceil(1000).min(libc::c_int::MAX as u128) as libc::c_int;
+    // SAFETY: one descriptor.
+    let ready = unsafe { libc::poll(&mut fd, 1, ms) };
+    if ready < 0 {
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            ENDING.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
+    } else if ready > 0 {
+        if fd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            ENDING.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
+        if fd.revents & libc::POLLNVAL != 0 {
+            // On macOS `/dev/tty` can report `POLLNVAL` to `poll(2)` even while open.
+            // SAFETY: queries descriptor flags on fd 0.
+            if unsafe { libc::fcntl(0, libc::F_GETFD) } < 0 {
+                ENDING.store(true, Ordering::Relaxed);
+                return Ok(false);
+            }
+            return crossterm::event::poll(patience.max(Duration::from_millis(1))).or_else(|_| {
+                ENDING.store(true, Ordering::Relaxed);
+                Ok(false)
+            });
+        }
     }
     // It also knows about a new size, which is a signal.
     // With no time at all it would not even look.
@@ -216,15 +235,17 @@ fn ask_colours() -> Colours {
     let until = Instant::now() + PATIENCE;
     let mut got = Vec::new();
     while let Some(left) = until.checked_duration_since(Instant::now()) {
-        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        match wait_stdin(left) {
+            Some(true) => {}
+            Some(false) => continue,
+            None => break,
+        }
         let mut buf = [0u8; 512];
-        // Safe: one descriptor, and a buffer of the length given.
-        let n = unsafe {
-            if libc::poll(&mut fd, 1, left.as_millis() as libc::c_int + 1) <= 0 {
-                break;
-            }
-            libc::read(0, buf.as_mut_ptr().cast(), buf.len())
-        };
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+        let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
         if n <= 0 {
             break;
         }
@@ -235,6 +256,46 @@ fn ask_colours() -> Colours {
         }
     }
     read_colours(&got).0
+}
+
+/// Wait for stdin to become readable: `Some(true)` if ready, `Some(false)` on
+/// `EINTR`, `None` on timeout or error.
+#[cfg(target_os = "macos")]
+fn wait_stdin(left: Duration) -> Option<bool> {
+    // `select(2)` works on both PTYs and `/dev/tty` on macOS.
+    // SAFETY: fd 0 is within `0..FD_SETSIZE`; `set` and `timeout` live through the call.
+    unsafe {
+        let mut set: libc::fd_set = std::mem::zeroed();
+        libc::FD_ZERO(&mut set);
+        libc::FD_SET(0, &mut set);
+        let mut timeout = libc::timeval {
+            tv_sec: left.as_secs() as libc::time_t,
+            tv_usec: left.subsec_micros() as libc::suseconds_t,
+        };
+        let ready = libc::select(1, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &mut timeout);
+        if ready > 0 && libc::FD_ISSET(0, &set) {
+            Some(true)
+        } else if ready < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wait_stdin(left: Duration) -> Option<bool> {
+    let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+    let ms = left.as_micros().div_ceil(1000).min(libc::c_int::MAX as u128) as libc::c_int;
+    // SAFETY: one descriptor.
+    let ready = unsafe { libc::poll(&mut fd, 1, ms) };
+    if ready > 0 && fd.revents & libc::POLLIN != 0 {
+        Some(true)
+    } else if ready < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Pick the answers out of what came in; the rest was typed. True if the last

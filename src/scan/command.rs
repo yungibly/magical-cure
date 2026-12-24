@@ -6,7 +6,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
@@ -202,16 +202,52 @@ fn listen(child: &mut Child, until: Instant) -> Option<(i32, Vec<u8>, Vec<u8>)> 
     }
 }
 
-/// A file that exists only in memory. Unlike a pipe it takes any amount before
-/// git starts to read.
+/// A file that exists only in memory (or an unlinked private temp file elsewhere).
+/// Unlike a pipe it takes any amount before git starts to read.
 fn in_memory(content: &[u8]) -> std::io::Result<File> {
-    // SAFETY: the name is a C string; the descriptor is checked and has no other owner.
-    let mut file = unsafe {
-        let fd = libc::memfd_create(c"cure".as_ptr(), libc::MFD_CLOEXEC);
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::FromRawFd;
+        // SAFETY: the name is a C string; the descriptor is checked and has no other owner.
+        let mut file = unsafe {
+            let fd = libc::memfd_create(c"cure".as_ptr(), libc::MFD_CLOEXEC);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            File::from_raw_fd(fd)
+        };
+        file.write_all(content)?;
+        file.seek(SeekFrom::Start(0))?;
+        Ok(file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        unlinked_temp(content)
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn unlinked_temp(content: &[u8]) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir();
+    let mut tries = 0;
+    let mut file = loop {
+        tries += 1;
+        let name = format!(".cure-in-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(file) => {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                break file;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 64 => continue,
+            Err(e) => return Err(e),
         }
-        File::from_raw_fd(fd)
     };
     file.write_all(content)?;
     file.seek(SeekFrom::Start(0))?;
@@ -259,10 +295,32 @@ pub(super) fn sweep(temp: &Path) {
         let is_old = about.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600);
         // SAFETY: a plain question that cannot fail.
         let is_ours = about.is_dir() && about.uid() == unsafe { libc::geteuid() };
-        if is_ours && is_old && !Path::new("/proc").join(pid.to_string()).exists() {
+        if is_ours && is_old && !pid_exists(pid) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+fn pid_exists(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        kill_exists(pid)
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn kill_exists(pid: u32) -> bool {
+    libc::pid_t::try_from(pid).is_ok_and(|p| {
+        p > 0 && {
+            // SAFETY: signal 0 checks existence without sending a signal.
+            let r = unsafe { libc::kill(p, 0) };
+            r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    })
 }
 
 impl Drop for Scratch {
@@ -296,4 +354,24 @@ pub fn version() -> (u32, u32) {
         let mut numbers = text.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok());
         (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlinked_temp_reads_back_written_bytes() {
+        let mut file = unlinked_temp(b"hello\0world").unwrap();
+        let mut got = Vec::new();
+        file.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"hello\0world");
+    }
+
+    #[test]
+    fn kill_exists_checks_pid_safely() {
+        assert!(!kill_exists(0));
+        assert!(!kill_exists(4_294_967_290));
+        assert!(kill_exists(std::process::id()));
+    }
 }

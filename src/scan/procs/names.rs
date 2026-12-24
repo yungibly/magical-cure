@@ -64,7 +64,19 @@ fn own(file: &str, label: String) -> Class {
 /// `comm` is the kernel's name for the process, `exe` the path of its program,
 /// empty if unknown.
 pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
-    let words = words(args);
+    let fallback;
+    let words = match words(args) {
+        w if !w.is_empty() => w,
+        _ if !exe.is_empty() => {
+            fallback = [exe];
+            fallback.to_vec()
+        }
+        _ if !comm.is_empty() => {
+            fallback = [comm];
+            fallback.to_vec()
+        }
+        _ => return class(Role::Unknown, Kind::Other, comm.to_string()),
+    };
     let Some((first, rest)) = words.split_first() else {
         return class(Role::Unknown, Kind::Other, comm.to_string());
     };
@@ -89,20 +101,61 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
         return class(Role::Part, Kind::Other, name);
     }
 
+    let bundle = app_bundle(exe);
+    let editor_bundle = bundle.as_ref().and_then(|(app, helper)| Some((bundle_editor(app)?, *helper)));
+
     // Editors run their extensions' scripts with their own binary.
-    let own_script = |a: &&&str| a.contains("/resources/app/") || a.contains("/extensions/");
+    // Match actual editor resource/extension roots (never a user repo named `extensions/`).
+    let own_script = |a: &&&str| {
+        a.contains("/resources/app/")
+            || a.contains("/Resources/app/")
+            || a.contains("/.vscode/extensions/")
+            || a.contains("/.vscode-insiders/extensions/")
+            || a.contains("/.cursor/extensions/")
+            || a.contains("/.windsurf/extensions/")
+            || a.contains("/.vscode-server/extensions/")
+            || a.contains("/.cursor-server/extensions/")
+            || a.contains("/.windsurf-server/extensions/")
+            || a.contains("/.editor/extensions/")
+    };
     let script = rest.iter().filter(own_script).find(|a| a.starts_with('/') && has_script_ending(a));
-    if let (Some(path), Some(_)) = (script, either(EDITORS)) {
+    if let (Some(path), true) = (script, either(EDITORS).is_some() || editor_bundle.is_some()) {
         let found = by_script(path, &[]);
         let role = if found.role == Role::Lsp { Role::Lsp } else { Role::Part };
         return Class { role, ..found };
     }
 
-    if either(BROWSERS).is_some() {
+    let browser_bundle = bundle.as_ref().filter(|(app, _)| is_bundle_browser(app));
+    if either(BROWSERS).is_some() || browser_bundle.is_some() || is_spaced_browser(&name) || is_spaced_browser(&exe_name) {
+        let is_helper = browser_bundle.is_some_and(|(_, helper)| *helper);
+        if is_helper && !is_driven(exe, rest) {
+            return class(Role::Part, Kind::Other, name);
+        }
         return match is_driven(exe, rest) {
+            true if is_helper => class(Role::Part, Kind::Other, name),
             true => class(Role::Helper, Kind::Test, browser_label(&name, rest)),
             false => class(Role::Outside, Kind::Other, name),
         };
+    }
+
+    // macOS `.app` bundles: identify editors and desktop apps before generic
+    // interpreter/agent/tool rules (`Visual Studio Code.app/.../Electron`,
+    // `Claude.app/.../Claude`, `Warp.app/.../stable`).
+    if let Some((label, is_helper)) = editor_bundle {
+        return if is_helper {
+            class(Role::Part, Kind::Other, label)
+        } else {
+            class(Role::Editor, Kind::Editor, label)
+        };
+    }
+    if let Some((app, is_helper)) = &bundle {
+        if let Some(label) = bundle_outside(app) {
+            return if *is_helper {
+                class(Role::Part, Kind::Other, label)
+            } else {
+                class(Role::Outside, Kind::Other, label)
+            };
+        }
     }
 
     let language = language(&name).or_else(|| match tool(&name, rest) {
@@ -142,6 +195,139 @@ pub fn classify(comm: &str, exe: &str, args: &[String]) -> Class {
         None if exe.is_empty() || is_installed(Path::new(exe)) => class(Role::Unknown, Kind::Other, shown),
         None => own(exe, shown),
     }
+}
+
+/// Extract `(outer_app_lowercase, is_helper)` from a macOS `.app` bundle path.
+///
+/// Only matches actual app entry points (`Contents/MacOS/<binary>`) and bundle
+/// helper directories (`Contents/Frameworks/`, `Contents/Helpers/`,
+/// `Contents/PlugIns/`, `Contents/XPCServices/`). Bundled developer/CLI tools
+/// (`Contents/Developer/`, `Contents/jbr/`, `Contents/Resources/bin/`, etc.)
+/// return `None` so they are classified normally as tools/interpreters/agents.
+fn app_bundle(exe: &str) -> Option<(String, bool)> {
+    let idx = exe.find(".app/")?;
+    let before = &exe[..idx];
+    let outer = before.rsplit('/').next()?;
+    if outer.is_empty() || outer.eq_ignore_ascii_case("python") {
+        return None;
+    }
+    let after = &exe[idx + ".app/".len()..];
+    let outer = outer.to_ascii_lowercase();
+    let fname = file_name(exe).to_ascii_lowercase();
+    if let Some(rest) = after.strip_prefix("Contents/MacOS/") {
+        if rest.contains('/') {
+            return None;
+        }
+        let is_helper = fname.contains("helper") || fname.contains("crashpad");
+        return Some((outer, is_helper));
+    }
+    let in_helper_dir = after.starts_with("Contents/Frameworks/")
+        || after.starts_with("Contents/Helpers/")
+        || after.starts_with("Contents/PlugIns/")
+        || after.starts_with("Contents/XPCServices/");
+    in_helper_dir.then_some((outer, true))
+}
+
+fn bundle_editor(app: &str) -> Option<&'static str> {
+    match app {
+        "visual studio code" | "visual studio code - insiders" | "vscodium" => Some("vs code"),
+        "cursor" => Some("cursor"),
+        "windsurf" => Some("windsurf"),
+        "zed" | "zed preview" => Some("zed"),
+        "xcode" => Some("xcode"),
+        "sublime text" => Some("sublime text"),
+        "macvim" => Some("vim"),
+        "neovide" => Some("nvim"),
+        "emacs" => Some("emacs"),
+        "nova" => Some("nova"),
+        "kiro" => Some("kiro"),
+        "trae" => Some("trae"),
+        "positron" => Some("positron"),
+        "antigravity" => Some("antigravity"),
+        "android studio" => Some("android studio"),
+        a if a.starts_with("intellij idea") => Some("idea"),
+        a if a.starts_with("webstorm") => Some("webstorm"),
+        a if a.starts_with("pycharm") => Some("pycharm"),
+        a if a.starts_with("goland") => Some("goland"),
+        a if a.starts_with("rustrover") => Some("rustrover"),
+        a if a.starts_with("clion") => Some("clion"),
+        a if a.starts_with("phpstorm") => Some("phpstorm"),
+        a if a.starts_with("rubymine") => Some("rubymine"),
+        _ => None,
+    }
+}
+
+fn is_bundle_browser(app: &str) -> bool {
+    matches!(
+        app,
+        "google chrome"
+            | "google chrome canary"
+            | "google chrome for testing"
+            | "chromium"
+            | "firefox"
+            | "firefox developer edition"
+            | "firefox nightly"
+            | "librewolf"
+            | "zen"
+            | "zen browser"
+            | "brave browser"
+            | "microsoft edge"
+            | "opera"
+            | "vivaldi"
+            | "safari"
+            | "arc"
+            | "orion"
+            | "dia"
+    )
+}
+
+fn is_spaced_browser(name: &str) -> bool {
+    matches!(
+        name,
+        "google chrome" | "google chrome for testing" | "brave browser" | "microsoft edge" | "zen browser"
+    )
+}
+
+fn bundle_outside(app: &str) -> Option<&'static str> {
+    Some(match app {
+        "claude" => "claude-desktop",
+        "codex" => "codex-desktop",
+        "chatgpt" => "chatgpt",
+        "terminal" => "terminal",
+        "iterm" | "iterm2" => "iterm2",
+        "warp" => "warp",
+        "ghostty" => "ghostty",
+        "kitty" => "kitty",
+        "alacritty" => "alacritty",
+        "wezterm" => "wezterm",
+        "hyper" => "hyper",
+        "tabby" => "tabby",
+        "rio" => "rio",
+        "finder" => "finder",
+        "docker" | "docker desktop" => "docker-desktop",
+        "orbstack" => "orbstack",
+        "slack" => "slack",
+        "discord" => "discord",
+        "spotify" => "spotify",
+        "obsidian" => "obsidian",
+        "1password" => "1password",
+        "raycast" => "raycast",
+        "alfred" | "alfred 5" => "alfred",
+        "zoom.us" => "zoom",
+        "microsoft teams" => "teams",
+        "postman" => "postman",
+        "insomnia" => "insomnia",
+        "dbeaver" => "dbeaver",
+        "jetbrains toolbox" => "jetbrains-toolbox",
+        "signal" => "signal",
+        "telegram" => "telegram",
+        "dropbox" => "dropbox",
+        "vlc" => "vlc",
+        "blender" => "blender",
+        "gimp" => "gimp",
+        "thunderbird" => "thunderbird",
+        _ => return None,
+    })
 }
 
 /// The arguments, or the words of the title that was written over them.
@@ -247,12 +433,14 @@ fn agent_class(label: &'static str, rest: &[&str]) -> Class {
 const EDITORS: &str = "
     vs code: code code-insiders code-oss code-server codium vscodium
     zed: zed zed-editor zeditor zed-remote-server
-    vim: vim vi gvim vimx vim.basic vim.tiny vim.gtk3
+    vim: vim vi gvim mvim macvim vimx vim.basic vim.tiny vim.gtk3
     nvim: nvim nvim-qt neovide
     emacs: emacs emacs-gtk emacs-nox emacs-pgtk emacsclient
     helix: hx helix
     kakoune: kak
     sublime text: subl sublime_text
+    xcode: xcode
+    nova: nova
     idea: idea idea64 idea.sh
     webstorm: webstorm webstorm64
     pycharm: pycharm pycharm64
@@ -305,11 +493,12 @@ fn browser_label(name: &str, rest: &[&str]) -> &'static str {
 const OUTSIDE: &str = "
     gnome-terminal-server gnome-terminal kgx ptyxis ptyxis-agent kitty kitten alacritty wezterm wezterm-gui
     wezterm-mux-server foot footclient ghostty konsole xterm uxterm urxvt urxvtd st tilix terminator xfce4-terminal rio
-    warp warp-terminal tabby hyper contour tmux screen zellij dtach abduco ttyd
+    warp warp-terminal tabby hyper contour terminal iterm2 itermserver tmux screen zellij dtach abduco ttyd
     sshd sshd-session sshd-auth ssh ssh-agent autossh mosh-server mosh-client et etserver etterminal login su agetty
-    systemd init sd-pam tini dumb-init docker-init catatonit supervisord pm2 cron crond atd runsv runsvdir s6-svscan
+    systemd launchd init sd-pam tini dumb-init docker-init catatonit supervisord pm2 cron crond atd runsv runsvdir s6-svscan
     s6-supervise containerd-shim containerd-shim-runc-v2 conmon docker-proxy slirp4netns pasta rootlesskit
-    gnome-shell plasmashell kwin_wayland xorg xwayland sway hyprland nautilus dolphin thunderbird discord slack spotify
+    gnome-shell plasmashell kwin_wayland xorg xwayland sway hyprland nautilus dolphin finder windowserver loginwindow
+    orbstack safari arc raycast alfred thunderbird discord slack spotify
     steam obsidian signal-desktop telegram-desktop zoom teams 1password dropbox syncthing vlc mpv gimp blender
     soffice.bin oosplash claude-desktop chatgpt postman insomnia dbeaver docker-desktop jetbrains-toolbox";
 
@@ -627,7 +816,9 @@ fn by_script(path: &str, rest: &[&str]) -> Class {
         let vendored = package.is_some()
             || !has_script_ending(file)
             || is_installed(Path::new(path))
-            || ["/.yarn/", "/corepack/", "/extensions/", "/resources/app/"].iter().any(|p| path.contains(p));
+            || ["/.yarn/", "/corepack/", "/extensions/", "/resources/app/", "/Resources/app/"]
+                .iter()
+                .any(|p| path.contains(p));
         if let Some(found) = tool(&lower, rest).filter(|_| vendored) {
             return found;
         }
@@ -1160,6 +1351,77 @@ mod tests {
         assert_eq!(of("/h/.vscode-server/bin/1f/node /h/.vscode-server/bin/1f/out/server-main.js").role, Role::Editor);
         assert_eq!(of("nvim src/main.ts").role, Role::Editor);
         assert_eq!(of("/usr/share/code/code /w/index.js").role, Role::Editor);
+    }
+
+    #[test]
+    fn macos_bundles_and_empty_args() {
+        let code_exe = "/Applications/Visual Studio Code.app/Contents/MacOS/Electron";
+        let c = classify("Electron", code_exe, &[code_exe.into(), "/w/shop".into()]);
+        assert_eq!((c.role, c.label.as_ref()), (Role::Editor, "vs code"));
+
+        let helper_exe =
+            "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)";
+        let ts = classify(
+            "Code Helper",
+            helper_exe,
+            &[
+                helper_exe.into(),
+                "--ms-enable-electron-run-as-node".into(),
+                "/Applications/Visual Studio Code.app/Contents/Resources/app/extensions/node_modules/typescript/lib/tsserver.js"
+                    .into(),
+            ],
+        );
+        assert_eq!((ts.role, ts.label.as_ref()), (Role::Lsp, "tsserver"));
+        assert_eq!(classify("Code Helper", helper_exe, &[helper_exe.into()]).role, Role::Part);
+
+        let claude_app = "/Applications/Claude.app/Contents/MacOS/Claude";
+        assert_eq!(classify("Claude", claude_app, &[claude_app.into()]).role, Role::Outside);
+
+        let warp = "/Applications/Warp.app/Contents/MacOS/stable";
+        assert_eq!(classify("stable", warp, &[warp.into()]).role, Role::Outside);
+
+        let xcode = "/Applications/Xcode.app/Contents/MacOS/Xcode";
+        assert_eq!(classify("Xcode", xcode, &[xcode.into()]).role, Role::Editor);
+
+        let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+        assert_eq!(classify("Google Chrome", chrome, &[chrome.into()]).role, Role::Outside);
+        let driven = classify("Google Chrome", chrome, &[chrome.into(), "--headless=new".into()]);
+        assert_eq!((driven.role, driven.label.as_ref()), (Role::Helper, "headless chrome"));
+
+        // Framework Python stays Python, not a desktop app.
+        let py = "/opt/homebrew/Cellar/python@3.13/3.13.0/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python";
+        let http = classify("Python", py, &[py.into(), "-m".into(), "http.server".into()]);
+        assert_eq!((http.role, http.label.as_ref()), (Role::Tool, "http.server"));
+
+        // Unreadable argv (macOS EPERM on hardened /bin/zsh) still protects the shell.
+        assert_eq!(classify("zsh", "/bin/zsh", &[]).role, Role::Shell);
+        assert_eq!(classify("claude", "", &[]).role, Role::Agent);
+
+        // Bundled CLI tools / runtimes inside `.app` packages must NOT be hijacked.
+        let xcode_py =
+            "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python";
+        let py_http = classify("Python", xcode_py, &[xcode_py.into(), "-m".into(), "http.server".into()]);
+        assert_eq!((py_http.role, py_http.label.as_ref()), (Role::Tool, "http.server"));
+        let xcode_git = "/Applications/Xcode.app/Contents/Developer/usr/bin/git";
+        assert_eq!(classify("git", xcode_git, &[xcode_git.into(), "status".into()]).role, Role::Unknown);
+        let jbr_java = "/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home/bin/java";
+        let gradle = classify(
+            "java",
+            jbr_java,
+            &[jbr_java.into(), "-cp".into(), "a.jar".into(), "org.gradle.launcher.daemon.bootstrap.GradleDaemon".into()],
+        );
+        assert_eq!((gradle.role, gradle.kind), (Role::Tool, Kind::Service));
+        let docker_cli = "/Applications/Docker.app/Contents/Resources/bin/docker";
+        let compose = classify("docker", docker_cli, &[docker_cli.into(), "compose".into(), "up".into()]);
+        assert_eq!((compose.role, compose.label.as_ref()), (Role::Tool, "docker compose"));
+        let claude_cli = "/Applications/Claude.app/Contents/Resources/claude";
+        assert_eq!(classify("claude", claude_cli, &[claude_cli.into()]).role, Role::Agent);
+        let codex_app = "/Applications/Codex.app/Contents/MacOS/Codex";
+        assert_eq!(classify("Codex", codex_app, &[codex_app.into()]).role, Role::Outside);
+
+        // Opening a user's file inside a repo folder named `extensions/` must keep VS Code as Editor.
+        let editing = classify("Electron", code_exe, &[code_exe.into(), "/Users/t/repo/extensions/demo.js".into()]);
+        assert_eq!((editing.role, editing.label.as_ref()), (Role::Editor, "vs code"));
     }
 
     /// The names that used to match anywhere in a command line.

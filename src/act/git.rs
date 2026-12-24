@@ -19,6 +19,7 @@ const SETTINGS: &[&str] = &[
     "submodule.recurse=false",
     "gc.auto=0",
     "maintenance.auto=false",
+    "core.fsync=objects,reference",
 ];
 
 /// One git command, started in a certain folder.
@@ -154,9 +155,21 @@ pub fn list<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<u8> {
 /// A linked worktree as the repo has it on record. The folder may be gone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Linked {
+    /// Canonical path of the worktree folder.
     pub path: PathBuf,
+    /// Path as recorded in `gitdir` (needed when asking git to remove a moved or gone worktree).
+    pub recorded: PathBuf,
     /// Its own git folder: `<repo>/worktrees/<name>`.
     pub admin: PathBuf,
+}
+
+/// The worktree folder path as recorded in `<admin>/gitdir`.
+pub fn read_recorded(admin: &Path) -> io::Result<Option<PathBuf>> {
+    let text = std::fs::read(admin.join("gitdir"))?;
+    let text = text.strip_suffix(b"\n").unwrap_or(&text);
+    // Relative to the git folder if `worktree.useRelativePaths` is set.
+    let dot_git = plain(&admin.join(path(text)));
+    Ok(dot_git.parent().map(Path::to_owned))
 }
 
 /// All linked worktrees of a repo.
@@ -168,13 +181,12 @@ pub fn linked(repo: &Path) -> io::Result<Vec<Linked>> {
     let mut all = Vec::new();
     for entry in entries {
         let admin = entry?.path();
-        let Ok(text) = std::fs::read(admin.join("gitdir")) else { continue };
-        let text = text.strip_suffix(b"\n").unwrap_or(&text);
-        // Relative to the git folder if `worktree.useRelativePaths` is set.
-        let dot_git = plain(&admin.join(path(text)));
-        if let Some(folder) = dot_git.parent() {
-            all.push(Linked { path: folder.to_owned(), admin });
-        }
+        let Ok(Some(folder)) = read_recorded(&admin) else { continue };
+        all.push(Linked {
+            path: crate::scan::canonical(&folder),
+            recorded: folder,
+            admin,
+        });
     }
     Ok(all)
 }
@@ -212,7 +224,7 @@ pub fn users_of(repo: &Path, branch: &str) -> Result<Vec<PathBuf>, String> {
     let mut folder = PathBuf::new();
     for line in list.split(|b| *b == b'\n') {
         if let Some(p) = line.strip_prefix(b"worktree ") {
-            folder = path(p);
+            folder = crate::scan::canonical(&path(p));
         } else if line == b"bare" {
             // The list leaves out what the HEAD of a bare repo is.
             let head = Git::inside(repo).args(["symbolic-ref", "--quiet", "HEAD"]).line();
@@ -224,7 +236,7 @@ pub fn users_of(repo: &Path, branch: &str) -> Result<Vec<PathBuf>, String> {
         }
     }
     // Nor does it say that a branch is being rebased or bisected.
-    let mut places = vec![(repo.to_owned(), repo.to_owned())];
+    let mut places = vec![(repo.to_owned(), crate::scan::canonical(repo))];
     let linked = linked(repo).map_err(|e| format!("{}: {e}", repo.display()))?;
     places.extend(linked.into_iter().map(|l| (l.admin, l.path)));
     for (admin, folder) in places {

@@ -52,7 +52,7 @@ fn holds_home(checkout: &Path) -> bool {
 }
 
 /// Canonical, also for a path whose end does not exist (any more).
-fn canonical(path: &Path) -> PathBuf {
+pub(crate) fn canonical(path: &Path) -> PathBuf {
     if let Ok(path) = path.canonicalize() {
         return path;
     }

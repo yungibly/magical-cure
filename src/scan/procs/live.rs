@@ -1,10 +1,12 @@
 //! Real processes for tests: started in a folder of their own, away from the
 //! test itself, and ended with it.
 
-use super::{table, ProcId, Sampler, Unit};
+use super::{table, Identity, ProcId, Sampler, Unit};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Listens on a port the system picks and writes it to the file `port`.
@@ -14,8 +16,35 @@ open('port', 'w').write(str(s.getsockname()[1]))
 time.sleep(100)
 ";
 
+/// On macOS, `/usr/bin/python3` is an `xcrun` shim that fails when `argv[0]`
+/// is rewritten via `exec -a`. Resolve the real Mach-O interpreter and its
+/// `PYTHONHOME` once, then expose it via a private `.bin/python3` symlink on
+/// `PATH` so test scripts keep working even if paths contain spaces.
+fn real_python() -> &'static Option<(PathBuf, Option<String>)> {
+    static PY: OnceLock<Option<(PathBuf, Option<String>)>> = OnceLock::new();
+    PY.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let out = Command::new("python3")
+                .args(["-c", "import os, sys; print(os.path.realpath(sys.executable)); print(sys.base_prefix)"])
+                .output()
+                .ok()?;
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut lines = text.lines();
+                let exe = PathBuf::from(lines.next().filter(|s| !s.is_empty())?);
+                let home = lines.next().filter(|s| !s.is_empty()).map(str::to_owned);
+                return Some((exe, home));
+            }
+        }
+        None
+    })
+}
+
 pub struct Stage {
     pub dir: PathBuf,
+    bin: Option<PathBuf>,
+    spawned: Mutex<Vec<ProcId>>,
 }
 
 impl Stage {
@@ -27,7 +56,13 @@ impl Stage {
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::write(dir.join("serve.py"), SERVE).unwrap();
         std::fs::write(dir.join("wait.py"), "import time\ntime.sleep(100)\n").unwrap();
-        Stage { dir }
+        let bin = real_python().as_ref().map(|(exe, _)| {
+            let bin = dir.join(".bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::os::unix::fs::symlink(exe, bin.join("python3")).unwrap();
+            bin
+        });
+        Stage { dir, bin, spawned: Mutex::new(Vec::new()) }
     }
 
     pub fn folder(&self, name: &str) -> PathBuf {
@@ -40,15 +75,38 @@ impl Stage {
     /// way agents do. Its environment does not tell who started it.
     pub fn detach(&self, cwd: &Path, line: &str) -> ProcId {
         let line = line.replace('@', &self.dir.to_string_lossy());
-        let out = Command::new("setsid")
-            .args(["bash", "-c", "(exec bash -c \"$0\") >/dev/null 2>&1 </dev/null & echo $!", &line])
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        let path = match &self.bin {
+            Some(bin) => format!("{}:{base_path}", bin.display()),
+            None => base_path,
+        };
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "(exec bash -c \"$0\") >/dev/null 2>&1 </dev/null & echo $!", &line])
             .current_dir(cwd)
             .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .output()
-            .unwrap();
+            .env("PATH", path);
+        if let Some((_, Some(home))) = real_python() {
+            cmd.env("PYTHONHOME", home);
+        }
+        // SAFETY: `setsid` is async-signal-safe and called in the child before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "detach failed: {}", String::from_utf8_lossy(&out.stderr));
         let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        table::stat(pid).unwrap().id
+        if let Some(stat) = table::stat(pid) {
+            self.spawned.lock().unwrap().push(stat.id);
+            stat.id
+        } else {
+            // Fire-and-forget subshells (e.g. `(python3 serve.py &)`) can exit before stat().
+            ProcId { pid, start: 0 }
+        }
     }
 
     /// The unit with this process in it, once `ready` says yes.
@@ -73,22 +131,32 @@ impl Stage {
     }
 }
 
-/// Everything that came from the stage ends with it. It is found by its folder:
-/// what was started in the background has lost its parents by now.
+/// Everything that came from the stage ends with it. Found both by its folder
+/// and by validated tracked identities (since macOS may evict a deleted cwd path).
 impl Drop for Stage {
     fn drop(&mut self) {
+        let tracked: Vec<ProcId> = self.spawned.get_mut().unwrap().clone();
         // More than once, as one may have started another before it was killed.
         for _ in 0..1000 {
-            let pids = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-            let pids = pids.filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
-            let here: Vec<u32> =
-                pids.filter(|p| table::cwd_of(*p).0.is_some_and(|c| c.starts_with(&self.dir))).collect();
+            let stats = table::read_table().unwrap_or_default();
+            let mut here: Vec<ProcId> = stats
+                .iter()
+                .filter(|s| {
+                    tracked.contains(&s.id)
+                        || table::cwd_of(s.id.pid).0.is_some_and(|c| c.starts_with(&self.dir))
+                })
+                .map(|s| s.id)
+                .collect();
+            here.sort_unstable();
+            here.dedup();
             if here.is_empty() {
                 break;
             }
-            for pid in here {
-                // SAFETY: a process this test started, in a folder of its own.
-                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            for id in here {
+                if table::identity(id) == Identity::Mine {
+                    // SAFETY: validated same-process identity started in this test stage.
+                    unsafe { libc::kill(id.pid as libc::pid_t, libc::SIGKILL) };
+                }
             }
             std::thread::sleep(Duration::from_millis(5));
         }
